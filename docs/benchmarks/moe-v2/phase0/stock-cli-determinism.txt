@@ -1,0 +1,3 @@
+PASS: all three canonical Stock CLI outputs are byte-identical.
+Canonicalization removes exactly one per-run Prompt/Generation throughput line.
+Raw stdout and stderr files are retained unchanged.

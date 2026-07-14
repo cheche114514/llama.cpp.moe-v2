@@ -1,0 +1,3 @@
+b2cd02e9fd9efc353e1b5c0eb0261aa896e90dd014bcb940ca97a022aa6eeaa2  docs/benchmarks/moe-v2/phase0/stock-cli-run1-stdout.txt
+250baeef558746314809688c98885b291224e674c8c6e02ae37d847f58e832dd  docs/benchmarks/moe-v2/phase0/stock-cli-run2-stdout.txt
+505d686b3e59440e3a04b356d28ab6b412ab5a0d2cf86abc8da37245048b2eac  docs/benchmarks/moe-v2/phase0/stock-cli-run3-stdout.txt

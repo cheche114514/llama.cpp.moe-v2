@@ -1,0 +1,15 @@
+Internal ctest changing into directory: /workspace/build-stock
+Test project /workspace/build-stock
+    Start 16: test-tokenizers-ggml-vocabs
+1/1 Test #16: test-tokenizers-ggml-vocabs ......   Passed    6.32 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Label Time Summary:
+main    =   6.32 sec*proc (1 test)
+
+Total Test time (real) =   6.33 sec
+
+real	0m6.351s
+user	0m4.307s
+sys	0m2.115s

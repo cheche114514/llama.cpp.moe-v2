@@ -1,0 +1,3 @@
+ddb48576e9b29a71d55f5523edd11c147ad619ce21db68268973ccf2dbfdef92  docs/benchmarks/moe-v2/phase0/stock-cli-run1-canonical.txt
+ddb48576e9b29a71d55f5523edd11c147ad619ce21db68268973ccf2dbfdef92  docs/benchmarks/moe-v2/phase0/stock-cli-run2-canonical.txt
+ddb48576e9b29a71d55f5523edd11c147ad619ce21db68268973ccf2dbfdef92  docs/benchmarks/moe-v2/phase0/stock-cli-run3-canonical.txt

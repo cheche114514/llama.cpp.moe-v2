@@ -1,0 +1,145 @@
+# MoE Offload v2 Integration Map
+
+## Baseline
+
+- Repository: `https://github.com/ggml-org/llama.cpp.git`
+- Commit: `14d3ba45f3369e75a308212399cfada5d349883b`
+- Tag: `v2-upstream-baseline-20260714`
+- Initial target model: Qwen3.6-35B-A3B UD-Q4_K_M
+
+Line numbers in this document refer to the fixed baseline. They must be updated
+when the upstream baseline changes.
+
+## Primary upstream extension points
+
+| Area | Baseline location | Current behavior | v2 direction |
+| --- | --- | --- | --- |
+| Router logits and gating | `src/llama-graph.cpp:1830-1866` | Builds router logits and gating probabilities | Preserve numerical routing and expose a dedicated low-cost observation boundary |
+| Exact top-k | `src/llama-graph.cpp:1912-1918` | Produces `selected_experts` and names it `ffn_moe_topk` | Feed device-side unique IDs and token counts without a generic page-fault callback |
+| Routing weights | `src/llama-graph.cpp:1929-1957` | Selects and normalizes expert weights | Preserve weights for wave scatter-add and golden-logit parity |
+| Expert gate/up compute | `src/llama-graph.cpp:1975-2023` | Uses `MUL_MAT_ID` with fused expert tensors | Add a stable slot/page-table or explicit cached-MoE contract |
+| Expert down compute | `src/llama-graph.cpp:2098-2115` | Uses routed expert output and down weights | Keep the same logical expert mapping through a complete expert group |
+| Expert aggregation | `src/llama-graph.cpp:2117-2145` | Applies routing weights and sums experts | Prefill wave scatter-add must reproduce this result |
+| Scheduler backend assignment | `ggml/src/ggml-backend.cpp:1013-1015` | Selects node backend | Keep upstream scheduling authoritative when offload is disabled |
+| Scheduler split creation | `ggml/src/ggml-backend.cpp:1272-1316` | Splits graphs at cross-backend weight use | Extend the MoE-specific split instead of installing a generic eval callback |
+| Cross-backend tensor copy | `ggml/src/ggml-backend.cpp:1352-1370` | Creates copy tensors between backends | Investigate slot-sized allocation instead of full expert tensor mirrors |
+| MoE-specific active slice copy | `ggml/src/ggml-backend.cpp:1576-1660` | Reads selected IDs and asynchronously copies only used expert ranges | Replace broad synchronization with router and transfer tickets; add page table and waves |
+| Backend events | `ggml/include/ggml-backend.h:124-128` | Creates, records, waits, and synchronizes events | Use event waits for required expert tickets; avoid layer-wide synchronization |
+| Async tensor transfer | `ggml/include/ggml-backend.h:86-116` | Exposes async set/get/copy APIs | Reuse for compact router D2H and bounded H2D staging |
+| CUDA async upload | `ggml/src/ggml-cuda/ggml-cuda.cu:714-735` | Uses asynchronous CUDA copies where supported | Validate stream ownership and event ordering for the transfer scheduler |
+| CUDA event backend | `ggml/src/ggml-cuda/ggml-cuda.cu:4048-4064` | Records and waits on CUDA events | Build per-device ticket RAII around existing backend events where sufficient |
+
+## Existing CPU-MoE path
+
+| Area | Baseline location | Relevance |
+| --- | --- | --- |
+| CLI options | `common/arg.cpp:2471-2492` | `--cpu-moe` and `--n-cpu-moe` already express expert placement |
+| Expert regex helpers | `common/common.h:1055-1065` | Identifies fused expert tensors and creates CPU overrides |
+| Loader buffer override | `src/llama-model-loader.cpp:1164-1197` | Selects the CPU buffer type for matching expert weights |
+| CPU `MUL_MAT_ID` | `ggml/src/ggml-cpu/ggml-cpu.c:1534-1706` | Groups exact IDs and computes only active experts |
+
+The first implementation investigation must measure this path on the target
+model. Its tensor identification, active-expert grouping, and backend split are
+preferred foundations. v2 must not create a parallel generic loader before
+these mechanisms are proven insufficient.
+
+## Existing Direct-I/O and pinned upload path
+
+| Area | Baseline location | Current behavior and limitation |
+| --- | --- | --- |
+| Public model flag | `include/llama.h:323-329` | Exposes `use_direct_io` |
+| CLI flag | `common/arg.cpp:2413-2420` | Exposes `--direct-io` and `--no-direct-io` |
+| Direct-I/O setup | `src/llama-model-loader.cpp:518-577` | Direct-I/O takes precedence over mmap when supported |
+| Linux file open | `src/llama-mmap.cpp:183-212` | Uses `O_DIRECT` and records alignment constraints |
+| Aligned file read | `src/llama-mmap.cpp:320-347` | Handles alignment with a temporary buffer when needed |
+| Pinned upload resources | `src/llama-model-loader.cpp:1432-1521` | Allocates four host buffers, events, and an upload backend |
+| Pipelined initial upload | `src/llama-model-loader.cpp:1584-1637` | Reads aligned chunks and asynchronously uploads them |
+
+This code is an initial model-load pipeline, not a runtime expert store. Phase 2
+should reuse its file, alignment, host-buffer, and event semantics where they
+fit. Phase 6 must move transfer resources into model/device-scoped ownership and
+use an explicit byte budget.
+
+## Target model layout
+
+Qwen MoE tensor construction uses separate fused expert tensors:
+
+- `src/models/qwen35moe.cpp`
+- `src/models/qwen3moe.cpp:40-54`
+- `src/models/qwen3moe.cpp:136-151`
+
+The manifest investigation must use actual tensor metadata from the target
+Qwen3.6 model. It must not assume every architecture has separate gate/up/down
+tensors or that every expert axis is always represented identically.
+
+## Ownership candidates
+
+`llama_model::impl` in `src/llama-model.cpp:990-1020` is the initial ownership
+candidate for an optional model-scoped runtime. Device-specific state should be
+contained below that model owner. Context/request state belongs with the
+context, not in static locals.
+
+Before implementation, Phase 1 must verify that adding disabled configuration
+does not construct runtime state or alter the scheduler path.
+
+## Known baseline limitations to address by phase
+
+### Scheduler active-slice copy
+
+- `ggml-backend.cpp:1588` synchronizes the input backend.
+- `ggml-backend.cpp:1606-1607` reads IDs asynchronously and then synchronizes
+  the IDs backend.
+- The destination copy tensor still has the full fused expert layout.
+- The path has no fixed slots, page table, slot generation, or expert waves.
+- The path copies used ranges but does not expose request-level telemetry.
+
+These are investigation targets, not proof that a second scheduler should be
+created.
+
+### Loader pipeline
+
+- Pinned buffers and events are local to initial model load.
+- Buffer count and size are loader constants, not a runtime budget.
+- Direct-I/O alignment handling is file oriented and may allocate a temporary
+  buffer for non-aligned reads.
+- No runtime cancellation, demand priority, or slot generation exists.
+
+### Router boundary
+
+- The exact top-k tensor may be strided.
+- Existing top-k fusion can affect which intermediate tensor is materialized.
+- A production bridge must return compact IDs/counts without reading the full
+  `[top_k, n_tokens]` tensor synchronously.
+
+## v1 reference boundary
+
+The archived v1 code may be inspected for failure modes and local experiments,
+but no v1 patch is applied to this repository. In particular, v2 rejects these
+v1 patterns:
+
+- Generic eval callback page faults
+- Per-layer full backend/device synchronization
+- Slot-derived `n_ubatch=1`
+- Current-layer synchronous file demand called prefetch
+- Process-global runtime state
+- One EAMC entry per `llama_decode`
+- Deduplicated-set EAM counts
+- FIFO EAMC replacement
+- EAMC victim scoring presented as predictive prefetch
+
+## Required Phase 0 and Phase 1 probes
+
+1. Confirm target model tensor names, types, shapes, strides, and expert axis.
+2. Trace the scheduler split count and copied expert byte ranges for
+   `--cpu-moe` on prefill and decode.
+3. Confirm whether the current destination allocation reserves full expert
+   tensor bytes even when only selected ranges are copied.
+4. Measure top-k tensor contiguity and verify exact token counts for duplicate
+   expert selections.
+5. Confirm CUDA event support and determine whether backend events provide the
+   required transfer-stream to compute-stream dependency.
+6. Confirm Direct-I/O support and alignment on the model filesystem.
+7. Compare Stock and telemetry-disabled Patched-off with identical commands.
+
+Probe results must be saved as raw Phase artifacts before an integration choice
+is marked as complete.

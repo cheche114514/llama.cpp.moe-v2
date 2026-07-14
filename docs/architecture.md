@@ -1,0 +1,244 @@
+# MoE Expert Offload v2 Architecture
+
+## Purpose
+
+The v2 runtime adds bounded-GPU-memory MoE expert execution to llama.cpp while
+preserving the upstream path when disabled. The implementation is staged so
+that observation, storage correctness, slot correctness, demand scheduling,
+prefill execution, asynchronous overlap, and prediction are independently
+testable.
+
+This file defines the intended architecture and invariants. A component is not
+implemented merely because it is described here. Actual completion is recorded
+in `docs/v2-progress.md`.
+
+## Initial supported scope
+
+- One llama model in one process
+- One CUDA device selected for the model
+- One active semantic user request
+- Batch-1 decode for EAMC
+- One validated MoE architecture and quantization layout at first
+- Dense weights, attention, KV cache, and non-expert tensors use upstream
+  placement and execution
+- Expert weights are the only dynamically managed model weights
+- Host DRAM is the authoritative first backing store
+
+Unsupported device topologies, model layouts, or request concurrency must fail
+with a clear error. They must not silently enter an untested fallback.
+
+## Ownership and lifetime
+
+The runtime is owned by a loaded model and a concrete device. It is not a
+process-global singleton.
+
+```text
+llama_model
+  `- moe_runtime (optional, one per participating device)
+       |- expert manifest and HostRamStore
+       |- GPU slot cache and logical-to-physical page table
+       |- transfer scheduler and event tickets
+       |- decode EAMC corpus
+       `- metrics
+
+llama_context
+  `- moe_request_state (optional, one active semantic request)
+       |- prefill telemetry counters
+       |- current decode iEAM
+       `- accumulated decode rEAM
+```
+
+The runtime exists from model initialization until the final model owner is
+released. A request state begins once per user request, survives every prefill
+chunk and decode token, and ends once when generation is completed or canceled.
+Context destruction must not shut down resources still owned by another model
+or context.
+
+## Disabled path
+
+`offload=false` is the default. In that state:
+
+- No offload worker, event pool, profiler, corpus, or slot mapping is created.
+- No extra mutex or virtual dispatch is placed in the token hot path.
+- Upstream tensor placement and graph scheduling remain authoritative.
+- Public structure layout does not depend on a private build macro.
+- Stock and Patched-off are built from the same upstream commit and compared
+  with the same harness.
+
+## Core components
+
+### ExpertManifest
+
+The manifest binds expert slices to one exact model and schema. Each entry
+contains layer, logical expert, tensor kind, type, shape, stride, source offset,
+length, alignment, and checksum. Ragged expert counts and fused gate-up layouts
+must be represented explicitly.
+
+Invalid schema, model fingerprint, range, overlap, alignment, quant block, or
+checksum is a model-load error. A missing entry never becomes a zero-length
+expert.
+
+### HostRamStore
+
+The first store owns ordinary host DRAM copies of expert groups. A bounded set
+of pinned staging buffers is used for DMA. The full expert store is not pinned.
+
+SSD is deliberately absent from this component's first implementation. A later
+NvmeStore may feed a bounded host cache, but compute always consumes a host-ready
+expert before H2D begins.
+
+### GpuSlotCache
+
+GPU memory is a fixed byte budget divided into compatible slot classes. A
+logical expert group is installed atomically enough that gate/up/down cannot be
+observed as a partially updated group.
+
+Each slot tracks:
+
+```text
+ABSENT -> HOST_READY -> H2D_PENDING -> RESIDENT
+RESIDENT -> PINNED_FOR_COMPUTE -> RESIDENT -> EVICTABLE
+```
+
+An SSD tier may later add `READ_PENDING` before `HOST_READY`.
+
+Every reuse of physical storage increments a generation. A completion event is
+accepted only when its slot and generation still match. Inflight or referenced
+slots cannot be evicted. The page table becomes compute-visible only after the
+required H2D ticket completes.
+
+### RouterBridge
+
+The router boundary produces exact top-k IDs and token counts. The preferred
+data path compacts unique expert IDs and counts on the device, then performs an
+asynchronous D2H of only that small result. Strided tensors are read according
+to their `nb[]` layout.
+
+The generic graph eval callback is not a production page-fault mechanism. The
+implementation must extend the existing MoE scheduler split or use an explicit
+MoE operation/subgraph contract.
+
+### TransferScheduler
+
+The scheduler owns bounded queues and event tickets. Priority order starts with:
+
+1. Current required demand miss
+2. Near-future decode prefetch
+3. Far-future decode prefetch
+
+Stale speculative tasks can be canceled before starting or deprioritized after
+new router evidence. Demand waits only for its required tickets. A layer never
+uses a full backend or device synchronization as its dependency mechanism.
+
+### Metrics
+
+Default metrics are bounded counters and accumulated durations. Detailed event
+timelines require an explicit trace mode and are written in batches outside the
+token critical path. Overlapping durations are not summed and presented as a
+partition of wall time.
+
+## Prefill execution
+
+Prefill does not use EAMC in the first production version. It performs only:
+
+- Exact top-k and per-expert token-count telemetry
+- Active-expert compaction
+- Token grouping and gather maps
+- Expert-major batched compute
+- Router-weighted scatter-add
+- Expert waves when active experts exceed available slots
+- Double-buffered next-wave H2D and current-wave compute
+
+For one upstream-selected micro-batch:
+
+```text
+router top-k
+  -> compact active experts and token groups
+  -> partition active experts into slot-sized waves
+  -> for each wave:
+       make required experts resident
+       gather token rows
+       run batched expert GEMM
+       scatter-add with router weights
+```
+
+The implementation preserves the user's effective `n_ubatch`. Slot pressure is
+resolved by waves, not by setting `n_ubatch` to 1. Phase 5 establishes correct
+wave execution and the double-buffer structure. Phase 6 must provide timeline
+evidence before true H2D/compute overlap is claimed.
+
+The following operations are forbidden during prefill even when decode EAMC is
+enabled:
+
+- EAMC neighbor search
+- EAMC victim scoring
+- EAMC corpus insertion
+- Predictive EAMC prefetch task creation
+- EAMC sidecar persistence
+
+## Decode activation model
+
+For decode iteration `t`, `iEAM_t[l,e]` is the number of tokens routed to expert
+`e` at MoE layer `l`. The first version supports batch 1, so each row sums to
+the configured top-k after that row is observed. Counts are retained even when
+the same expert occurs in repeated observations; a boolean unique set is not an
+EAM.
+
+The complete decode request matrix is:
+
+```text
+rEAM_decode[l,e] = sum over all decode iterations t of iEAM_t[l,e]
+```
+
+Prefill counts never contribute to `rEAM_decode`. The decode request appends one
+complete `rEAM_decode` to the decode EAMC only at semantic request end.
+
+At a router boundary, the progressively observed current `iEAM_t` is matched
+against historical complete decode `rEAM` entries using only comparable rows.
+One query produces the future-layer probability data used until newer evidence
+arrives. Victim scoring must not repeat the corpus search.
+
+## Decode EAMC
+
+The decode EAMC has a fixed entry and byte capacity. Each entry stores token
+counts, a cached norm, schema information, and the model fingerprint.
+
+When the collection is full, a completed new request replaces the existing
+entry with the smallest cosine distance to the new request. This retains recent
+evidence while removing a redundant representative. FIFO replacement is not
+allowed.
+
+Prediction uses multiple valid neighbors:
+
+1. Match the observed current decode signal against complete historical decode
+   request EAMs.
+2. Aggregate neighbor token counts for future rows.
+3. Normalize each future row once to produce probabilities.
+4. Convert probabilities to a global transfer priority.
+5. Apply layer proximity exactly once in that priority conversion.
+6. Submit bounded future-layer prefetch tasks.
+
+EAMC-only means EAMC influences decode eviction but creates no prefetch tasks.
+EAMC+prefetch is valid only when future-layer tasks enter the transfer queue and
+their precision, recall, coverage, lateness, and wasted bytes are measured.
+
+Sidecar checkpoints occur in a background or explicit safe point. No token or
+router boundary performs synchronous sidecar persistence.
+
+## Phase dependency
+
+```text
+Phase 0 Stock baseline
+  -> Phase 1 telemetry only
+  -> Phase 2 manifest and HostRamStore
+  -> Phase 3 static slots
+  -> Phase 4 event-ticket LRU demand path
+  -> Phase 5 correct prefill waves
+  -> Phase 6 measured asynchronous overlap
+  -> Phase 7 credible LRU performance baseline
+  -> Phase 8 decode-only EAMC eviction
+  -> Phase 9 decode-only EAMC prefetch
+  -> Phase 10 optional SSD cold tier
+```
+
+No later phase may be used to hide a failed earlier gate.

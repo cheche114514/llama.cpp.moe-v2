@@ -1,0 +1,4 @@
+llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M-prompt.txt 274 bytes
+llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M-tokens.bin 84 bytes
+llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin 993280 bytes
+llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.txt 4097733 bytes

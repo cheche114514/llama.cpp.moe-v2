@@ -1,0 +1,3 @@
+# Preserve raw and derived tool text byte-for-byte, including tool-emitted spaces.
+/*.txt -whitespace
+/stock-golden/*.txt -whitespace

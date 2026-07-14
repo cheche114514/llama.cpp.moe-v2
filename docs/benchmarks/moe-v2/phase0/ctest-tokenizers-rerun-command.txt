@@ -1,0 +1,1 @@
+CUDA_VISIBLE_DEVICES=0 ctest --test-dir build-stock -R \^test-tokenizers-ggml-vocabs\$ --output-on-failure --timeout 900 -j 1 

@@ -1,0 +1,4 @@
+ef7c049b66de472895b9dc698c4db70a55f416ec3e280018d8e0ea7a3dd31861  build-stock/bin/llama-bench
+3eb7efa8df370083501685da5f135941d04c0f22f6ae05ee332a41d0b209be03  build-stock/bin/llama-cli
+797a5e9300f34d251bd0a1e98dcef417ffc770cdeb9e2583689664177d98a84d  build-stock/bin/llama-debug
+8ccee217c8712a44d4cddae2e71ab59d439e4176703ab92fc1aab77fd73ad1f4  build-stock/bin/test-backend-ops

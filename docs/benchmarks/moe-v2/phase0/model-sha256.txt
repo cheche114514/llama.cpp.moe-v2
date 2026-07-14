@@ -1,0 +1,2 @@
+ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  /models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+4674317e422518acafef023522768e25a42b58e22f960e5a83133bedd0cd14b4  /models/Qwen3.6-35B-A3B-UD-Q4_K_M.moe.gguf

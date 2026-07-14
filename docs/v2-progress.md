@@ -1,0 +1,163 @@
+# MoE Offload v2 Progress
+
+Last updated: 2026-07-14 UTC
+
+This document is the authoritative completion record for the v2 worktree. A
+phase is complete only after its implementation, required tests, raw results,
+and Git commit all exist in this repository. Plans and results from input
+directories are not completion evidence.
+
+## Fixed scope
+
+- Upstream baseline: `14d3ba45f3369e75a308212399cfada5d349883b`
+- Upstream subject: `metal : add Q2_0 support (#25419)`
+- Development branch: `moe-v2`
+- Baseline tag: `v2-upstream-baseline-20260714`
+- Initial target: one model, one process, one NVIDIA GPU, one active request
+- First EAMC target: batch-1 decode only
+- First backing store: host DRAM
+- Default state: offload disabled
+
+The source was cloned from `https://github.com/ggml-org/llama.cpp.git`. The
+archived `llama.cpp-master`, `llama.cpp.offload-master`, and
+`MoE-Infinity-main` trees are read-only inputs, not the v2 code baseline.
+
+## Non-negotiable invariants
+
+1. Prefill never queries, updates, or persists an EAMC corpus in the first
+   production version.
+2. Prefill records only low-overhead, exact router activation telemetry.
+3. Prefill capacity is handled with active-expert grouping and expert waves.
+   Slot capacity must not force `n_ubatch` to 1.
+4. Decode EAM state spans all decode tokens in one semantic user request.
+   One `llama_decode` call is not one request.
+5. EAM entries are token counts in an `L x E` layout, not a deduplicated set.
+6. Decode EAMC replacement removes the history entry most similar to the new
+   complete request, not the oldest entry.
+7. pEAM construction performs neighbor aggregation and per-row normalization
+   once. Layer proximity is applied once when queue priority is produced.
+8. EAMC prefetch means future-layer tasks are submitted to a priority queue.
+   Current-layer demand loading or victim selection alone is not prefetch.
+9. Demand work has higher priority than speculative prefetch, and stale
+   prefetch work can be canceled or deprioritized.
+10. No generic graph eval callback is used as the production page-fault path.
+11. No MoE layer performs a full backend or device synchronization.
+12. Runtime state is owned by a model and device. Request state is owned by a
+    semantic request. No process-global runtime singleton is allowed.
+13. `offload=false` must match Stock from the same upstream commit in behavior
+    and remain within the Phase 1 performance gate.
+14. SSD is not part of the first working path. It may be added only as an
+    `SSD -> DRAM -> GPU` cold tier after the host-DRAM path passes its gates.
+
+## Phase status
+
+| Phase | State | Gate evidence |
+| --- | --- | --- |
+| 0 - frozen Stock baseline | COMPLETE | Fixed commit/tag; CUDA Stock build 681/681; merged CTest gate 45/45; golden logits; three-run benchmark and deterministic CLI evidence |
+| 1 - router activation trace | NOT STARTED | Phase 0 must pass first |
+| 2 - strict manifest and HostRamStore | NOT STARTED | Phase 1 must pass first |
+| 3 - static GPU slots and page table | NOT STARTED | Phase 2 must pass first |
+| 4 - event-ticket LRU demand load | NOT STARTED | Phase 3 must pass first |
+| 5 - prefill expert waves | NOT STARTED | Phase 4 must pass first |
+| 6 - asynchronous transfer overlap | NOT STARTED | Phase 5 must pass first |
+| 7 - credible LRU baseline | NOT STARTED | Phase 6 must pass first |
+| 8 - decode-only EAMC eviction | NOT STARTED | Phases 0-7 must all pass first |
+| 9 - decode-only EAMC prefetch | NOT STARTED | Phase 8 must pass first |
+| 10 - optional SSD cold tier | NOT STARTED | Host DRAM path and Phase 9 gates must pass first |
+
+## Phase 0 record
+
+### Completed checks
+
+- Read the three required project documents to EOF.
+- Verified both supplied papers as arXiv:2401.14361v2 and v3.
+- Audited the archived v1 code and historical progress claims against source.
+- Verified that the supplied latest-source snapshot matches the fixed upstream
+  commit at the key integration files.
+- Created the v2 worktree with a real upstream clone.
+- Created an isolated Docker development container.
+- Mounted `/inputs` and `/models` read-only and `/workspace` read-write.
+- Pinned the container to one physical NVIDIA L20.
+- Located the original and v1-repacked Qwen MoE model files.
+- Wrote the initial architecture and integration map before building.
+
+### Verified container identity
+
+- Container name: `llama-moe-v2-dev`
+- Container ID: `2653f132afe1434e1fdf367a0b45fe5bd632753ca88d8bf5466293be66413e9b`
+- Image ID: `sha256:0fec1dff21d554c02573be65f48ebb302c36fbd4a0b67c7217573b2c2ee1a853`
+- Image label: `llama-moe-v2-dev:cuda12.8-phase0`
+- Base image ID: `sha256:a33d1602aab3aa7740698f87726dd80bbaba66aee4a797d60137d137d631cfa1`
+- CUDA toolkit: 12.8
+- GPU UUID: `GPU-76684970-c5fc-f3d7-8a03-cc1f3f58975e`
+- GPU PCI address: `00000000:5A:00.0`
+- GPU model: NVIDIA L20, 46068 MiB
+- Driver: 575.64.03
+
+The derived image adds Git LFS and small development utilities required by the
+upstream test suite. It does not copy or build project source.
+
+### Phase 0 gate result
+
+- Captured the full host, container, compiler, CUDA, GPU, filesystem, and model
+  identity record in `docs/benchmarks/moe-v2/phase0/`.
+- SHA-256 of the original model is
+  `ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61`.
+- Configured a Release CUDA build for compute capability 8.9 and built 681/681
+  targets. `GGML_NATIVE` is disabled.
+- The initial main-label CTest run passed 43/45. Its two preserved failures
+  were a missing Git LFS tokenizer fixture and the full backend operation
+  matrix reaching 900 seconds.
+- The tokenizer test passed unchanged in 6.32 seconds after installing Git LFS.
+  The unfiltered backend matrix passed in 1451.44 seconds after raising only
+  its timeout to 3600 seconds. The merged Phase 0 test gate is 45/45.
+- Saved fixed-prompt final logits and four SHA-256 checksums. The logits binary
+  hash is `d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff`.
+- Recorded three warm `llama-bench` samples. pp512 mean/stddev are
+  5130.822847/32.335429 tok/s; tg128 mean/stddev are
+  157.730140/2.713471 tok/s. Exact samples and variance are in
+  `phase0-summary.md` and `stock-bench.json`.
+- Recorded three independent fixed-seed greedy CLI runs. Raw stdout differs
+  only in the dynamic throughput line. Removing exactly that line produces
+  three byte-identical files with SHA-256
+  `ddb48576e9b29a71d55f5523edd11c147ad619ce21db68268973ccf2dbfdef92`.
+- The first model access is classified as page-cache-unclassified because this
+  shared server's host cache was not dropped. Benchmark and CLI runs after the
+  model load are classified as warm. No physical-cold result is claimed.
+- GPU utilization was 0% in both saved boundary snapshots. The after snapshot
+  was recovered about 9 minutes 33 seconds after CLI run 3 because the old
+  script exited at its raw-output comparison. It does not establish that the
+  GPU was uncontended at every point inside the run.
+
+### Phase 0 changed files and invariants
+
+- `.devops/moe-v2.Dockerfile` defines the pinned development/test additions;
+  it does not copy source or model data.
+- `scripts/moe-v2/phase0-*.sh` capture the environment, build, tests, reruns,
+  Stock model runs, and derived evidence without modifying input directories.
+- `docs/architecture.md` fixes ownership and phase semantics.
+- `docs/integration-map.md` records upstream scheduler, CPU-MoE, loader,
+  direct-I/O, pinned-upload, event, and router extension points.
+- `docs/benchmarks/moe-v2/phase0/` contains commands, raw output, checksums,
+  deterministic canonical output, GPU snapshots, and the generated summary.
+
+The Phase 0 source is identical to fixed upstream. The original GGUF is the
+only model used for Stock. `n_ubatch` remains 512. No v1 patch, EAMC corpus,
+SSD path, generic eval callback, or offload runtime is present. The Phase 0 Git
+commit is the commit containing this record.
+
+## Design corrections applied to the source documents
+
+The source execution recommendation allowed a separate prefill EAMC. The user
+requirement is stricter and has higher priority: the first production version
+does not create, query, update, evict from, or persist any prefill EAMC corpus.
+Prefill activation counts are telemetry only.
+
+Phase 8 and Phase 9 therefore mean decode-only EAMC. Their negative gate will
+require all of these prefill counters to remain zero:
+
+- EAMC neighbor queries
+- EAMC-driven evictions
+- EAMC prefetch tasks
+- EAMC corpus appends
+- synchronous EAMC sidecar writes
