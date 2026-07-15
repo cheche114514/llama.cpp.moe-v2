@@ -1,0 +1,27 @@
+0.00.081.326 I llama_completion: llama backend init
+0.00.081.345 I llama_completion: load the model and apply lora adapter, if any
+0.05.113.011 I llama_completion: llama threadpool init, n_threads = 16
+0.05.114.017 I 
+0.05.114.101 I system_info: n_threads = 16 (n_threads_batch = 16) / 128 | CUDA : ARCHS = 890 | USE_GRAPHS = 1 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.05.114.102 I 
+0.05.114.772 I sampler seed: 424242
+0.05.114.785 I sampler params: 
+	repeat_last_n = 64, repeat_penalty = 1.000, frequency_penalty = 0.000, presence_penalty = 0.000
+	dry_multiplier = 0.000, dry_base = 1.750, dry_allowed_length = 2, dry_penalty_last_n = -1
+	top_k = 20, top_p = 0.950, min_p = 0.050, xtc_probability = 0.000, xtc_threshold = 0.100, typical_p = 1.000, top_n_sigma = -1.000, temp = 0.000
+	mirostat = 0, mirostat_lr = 0.100, mirostat_ent = 5.000, adaptive_target = -1.000, adaptive_decay = 0.900
+0.05.114.791 I sampler chain: logits -> ?penalties -> ?dry -> ?top-n-sigma -> top-k -> ?typical -> top-p -> min-p -> ?xtc -> temp-ext -> dist 
+0.05.114.793 I generate: n_ctx = 2048, n_batch = 2048, n_predict = 8, n_keep = 0
+0.05.114.794 I 
+0.05.307.678 I common_perf_print:    sampling time =       4.96 ms
+0.05.307.681 I common_perf_print:    samplers time =       1.45 ms /    29 tokens
+0.05.307.686 I common_perf_print:        load time =    4696.19 ms
+0.05.307.687 I common_perf_print: prompt eval time =     119.86 ms /    21 tokens (    5.71 ms per token,   175.21 tokens per second)
+0.05.307.689 I common_perf_print:        eval time =      64.91 ms /     7 runs   (    9.27 ms per token,   107.85 tokens per second)
+0.05.307.691 I common_perf_print:       total time =     194.68 ms /    28 tokens
+0.05.307.692 I common_perf_print: unaccounted time =       4.96 ms /   2.5 %      (total - sampling - prompt eval - eval) / (total)
+0.05.307.693 I common_perf_print:    graphs reused =          6
+
+real	0m5.710s
+user	0m3.328s
+sys	0m2.346s

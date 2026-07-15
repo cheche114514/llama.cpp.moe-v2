@@ -1207,6 +1207,7 @@ void llm_graph_result::reset() {
 
     inputs.clear();
     fused_nodes.clear();
+    moe_routers.clear();
 
     buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
 
@@ -1269,6 +1270,16 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             ggml_set_output(t);
         }
     }
+    for (const auto & router : moe_routers) {
+        ggml_set_output(router.tensor);
+        if (router.tensor->view_src) {
+            ggml_set_output(router.tensor->view_src);
+        }
+    }
+}
+
+void llm_graph_result::add_moe_router(llm_graph_moe_router router) {
+    moe_routers.push_back(router);
 }
 
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
@@ -1924,6 +1935,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
     } else {
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+    }
+
+    if (cparams.moe_activation_trace && !cparams.warmup) {
+        res->add_moe_router({ selected_experts, il, (int32_t) n_expert });
     }
 
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]

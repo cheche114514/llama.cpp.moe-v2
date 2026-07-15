@@ -8,6 +8,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
+#include "llama-moe-telemetry.h"
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "llama.h"
@@ -100,6 +101,7 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
+    cparams.moe_activation_trace    = params.moe_activation_trace;
     cparams.warmup                  = false;
 
     cparams.embeddings_layer_inp.resize(hparams.n_layer(), false);
@@ -289,6 +291,16 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: n_rs_seq      = %u\n",   __func__, cparams.n_rs_seq);
     LLAMA_LOG_INFO("%s: n_outputs_max = %u\n",   __func__, cparams.n_outputs_max);
 
+    if (cparams.moe_activation_trace) {
+        if (hparams.n_expert == 0 || hparams.n_expert_used == 0) {
+            throw std::runtime_error("MoE activation trace requires a model with expert layers");
+        }
+        moe_activation_telemetry = std::make_unique<llama_moe_activation_telemetry>(
+            hparams.n_layer(), hparams.n_expert, hparams.n_expert_used, cparams.n_ubatch);
+        LLAMA_LOG_INFO("%s: MoE activation trace enabled (layers = %u, experts = %u, top-k = %u)\n",
+            __func__, hparams.n_layer(), hparams.n_expert, hparams.n_expert_used);
+    }
+
     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
         LLAMA_LOG_INFO("%s: n_ctx_seq (%u) < n_ctx_train (%u) -- the full capacity of the model will not be utilized\n",
                 __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
@@ -451,6 +463,10 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (moe_activation_telemetry && moe_activation_telemetry->has_pending()) {
+        synchronize();
+    }
+
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
@@ -670,6 +686,10 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    if (moe_activation_telemetry) {
+        moe_activation_telemetry->finish_pending();
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -695,6 +715,59 @@ void llama_context::synchronize() {
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
+}
+
+void llama_context::moe_activation_trace_set_phase(llama_moe_activation_phase phase) {
+    if (moe_activation_telemetry) {
+        moe_activation_telemetry->set_phase(phase);
+    }
+}
+
+void llama_context::moe_activation_trace_reset() {
+    if (!moe_activation_telemetry) {
+        return;
+    }
+    synchronize();
+    moe_activation_telemetry->reset();
+}
+
+int64_t llama_context::moe_activation_trace_get(
+        llama_moe_activation_phase phase,
+        llama_moe_activation_trace_meta * meta,
+        uint64_t * counts,
+        size_t counts_capacity,
+        uint64_t * tokens_per_layer,
+        size_t layer_capacity) {
+    if (!moe_activation_telemetry ||
+            (phase != LLAMA_MOE_ACTIVATION_PHASE_PREFILL && phase != LLAMA_MOE_ACTIVATION_PHASE_DECODE)) {
+        return -1;
+    }
+
+    synchronize();
+
+    const auto & snapshot = moe_activation_telemetry->snapshot(phase);
+    const size_t required = snapshot.counts.size();
+
+    if (meta) {
+        *meta = {
+            moe_activation_telemetry->n_layer(),
+            moe_activation_telemetry->n_expert(),
+            moe_activation_telemetry->n_expert_used(),
+            snapshot.n_router_observations,
+            snapshot.n_invalid_expert_ids,
+        };
+    }
+
+    if (counts == nullptr || tokens_per_layer == nullptr) {
+        return (int64_t) required;
+    }
+    if (counts_capacity < required || layer_capacity < snapshot.tokens_per_layer.size()) {
+        return -(int64_t) required;
+    }
+
+    std::copy(snapshot.counts.begin(), snapshot.counts.end(), counts);
+    std::copy(snapshot.tokens_per_layer.begin(), snapshot.tokens_per_layer.end(), tokens_per_layer);
+    return (int64_t) required;
 }
 
 const llama_model & llama_context::get_model() const {
@@ -1717,6 +1790,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+    const llama_moe_activation_phase moe_activation_phase = moe_activation_telemetry ?
+        moe_activation_telemetry->resolve_phase(n_tokens_all) : LLAMA_MOE_ACTIVATION_PHASE_AUTO;
 
     if (output_all) {
         // require that all tokens are output
@@ -1975,6 +2050,21 @@ int llama_context::decode(const llama_batch & batch_inp) {
             copy_tensor_async_floats    (res->t_sampled_logits, sampling.logits,     stride, sampling.logits_count,     seq_to_output_row, sched.get());
             copy_tensor_async_floats    (res->t_sampled_probs,  sampling.probs,      stride, sampling.probs_count,      seq_to_output_row, sched.get());
             copy_tensor_async_candidates(res->t_candidates,     sampling.candidates, stride, sampling.candidates_count, seq_to_output_row, sched.get());
+        }
+
+        if (moe_activation_telemetry) {
+            try {
+                if (!moe_activation_telemetry->enqueue(moe_activation_phase, res->get_moe_routers(), sched.get())) {
+                    synchronize();
+                    if (!moe_activation_telemetry->enqueue(moe_activation_phase, res->get_moe_routers(), sched.get())) {
+                        LLAMA_LOG_ERROR("%s: MoE activation trace staging budget is too small\n", __func__);
+                        return -3;
+                    }
+                }
+            } catch (const std::exception & e) {
+                LLAMA_LOG_ERROR("%s: failed to capture MoE activation trace: %s\n", __func__, e.what());
+                return -3;
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -3465,6 +3555,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.moe_activation_trace        =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -3641,6 +3732,38 @@ void llama_set_warmup(llama_context * ctx, bool warmup) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+void llama_moe_activation_trace_set_phase(
+        llama_context * ctx,
+        llama_moe_activation_phase phase) {
+    if (!ctx || (phase != LLAMA_MOE_ACTIVATION_PHASE_AUTO &&
+                 phase != LLAMA_MOE_ACTIVATION_PHASE_PREFILL &&
+                 phase != LLAMA_MOE_ACTIVATION_PHASE_DECODE)) {
+        return;
+    }
+    ctx->moe_activation_trace_set_phase(phase);
+}
+
+void llama_moe_activation_trace_reset(llama_context * ctx) {
+    if (ctx) {
+        ctx->moe_activation_trace_reset();
+    }
+}
+
+int64_t llama_moe_activation_trace_get(
+        llama_context * ctx,
+        llama_moe_activation_phase phase,
+        llama_moe_activation_trace_meta * meta,
+        uint64_t * counts,
+        size_t counts_capacity,
+        uint64_t * tokens_per_layer,
+        size_t layer_capacity) {
+    if (!ctx) {
+        return -1;
+    }
+    return ctx->moe_activation_trace_get(
+        phase, meta, counts, counts_capacity, tokens_per_layer, layer_capacity);
 }
 
 float * llama_get_logits(llama_context * ctx) {

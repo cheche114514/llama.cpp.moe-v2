@@ -517,6 +517,7 @@ struct common_params {
     // llama-debug specific options
     std::string logits_output_dir = "data"; // directory for saving logits output files                     // NOLINT
     bool        save_logits       = false;  // whether to save logits to files                              // NOLINT
+    std::string moe_activation_trace_path; // optional JSON MoE router activation trace output              // NOLINT
     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
 
     std::vector<std::string> in_files;   // all input files
@@ -907,6 +908,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
 struct llama_model_params     common_model_params_to_llama  (      common_params & params);
 struct llama_context_params   common_context_params_to_llama(const common_params & params);
+bool                          common_moe_activation_trace_write(llama_context * ctx, const std::string & path);
 struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params);
 
 // clear LoRA adapters from context, then apply new list of adapters

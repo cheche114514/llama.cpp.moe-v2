@@ -1,0 +1,5 @@
+5359b47d215e9a4284b1419135af701f2d09f760415ec231e3a1f678dc092edd  build-phase1/bin/llama-bench
+78d5ed94bbd29c3f12cfcd1ed8bb3afb497cb27456756577f63edb765869f794  build-phase1/bin/llama-cli
+78f4a83b377f2d49ca6268de96694cc91d4adb30ca0ee1bfd7202c0cc9273b4c  build-phase1/bin/llama-completion
+883740b7b747212ae0b03e48daad2f87a2bb0f457dd715068f91652c16c8c4d2  build-phase1/bin/llama-debug
+5892b30912a606c4994539aa201f2a9db56419bff3d262bcd661c426f25901bd  build-phase1/bin/test-moe-telemetry

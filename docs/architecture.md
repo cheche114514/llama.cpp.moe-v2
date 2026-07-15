@@ -118,6 +118,39 @@ The generic graph eval callback is not a production page-fault mechanism. The
 implementation must extend the existing MoE scheduler split or use an explicit
 MoE operation/subgraph contract.
 
+#### Phase 1 telemetry implementation
+
+Phase 1 implements observation only. A context created with
+`moe_activation_trace=false` has no telemetry owner and does not register
+router outputs or issue router copies. The opt-in path has these steps:
+
+```text
+final selected_experts view for each MoE layer
+  -> retain the view and its argsort view_src as graph outputs
+  -> submit the complete upstream graph
+  -> enqueue stride-aware D2H into a per-context pinned host group
+  -> finish at the context's normal synchronize point
+  -> accumulate exact prefill or decode L x E token counts
+```
+
+The `argsort_top_k` result is a view over a full argsort tensor. Retaining only
+the view does not protect its backing allocation, so both the view and
+`view_src` are graph outputs while telemetry is enabled. The D2H respects
+`nb[1]`; it never assumes token rows are adjacent.
+
+Pending router bytes are bounded per context. CUDA uses the device's host
+buffer type and asynchronous 2D copies on the graph backend stream. A backend
+without asynchronous device-to-host support synchronizes once for the whole
+backend group in an ubatch before copying all router rows; it does not
+synchronize once per MoE layer. Counts are accumulated after completion, not
+inside the per-layer graph path.
+
+Phase selection is explicit when the caller sets it. The default `AUTO` mode
+classifies a multi-token `llama_decode` call as prefill and a single-token call
+as decode; all ubatches produced by one logical call retain that phase. This
+classification is telemetry metadata only. It is not the semantic request
+lifecycle required by decode EAMC in Phase 8.
+
 ### TransferScheduler
 
 The scheduler owns bounded queues and event tickets. Priority order starts with:

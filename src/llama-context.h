@@ -16,6 +16,7 @@
 
 struct llama_model;
 class llama_batch_allocr;
+class llama_moe_activation_telemetry;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -56,6 +57,16 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+
+    void moe_activation_trace_set_phase(llama_moe_activation_phase phase);
+    void moe_activation_trace_reset();
+    int64_t moe_activation_trace_get(
+            llama_moe_activation_phase phase,
+            llama_moe_activation_trace_meta * meta,
+            uint64_t * counts,
+            size_t counts_capacity,
+            uint64_t * tokens_per_layer,
+            size_t layer_capacity);
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -342,6 +353,8 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    std::unique_ptr<llama_moe_activation_telemetry> moe_activation_telemetry;
 
     bool sched_need_reserve = true;
 

@@ -10,6 +10,8 @@
 #include "speculative.h"
 #include "unicode.h"
 
+#include "nlohmann/json.hpp"
+
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
@@ -1618,11 +1620,67 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.moe_activation_trace = !params.moe_activation_trace_path.empty();
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
     return cparams;
+}
+
+bool common_moe_activation_trace_write(llama_context * ctx, const std::string & path) {
+    if (ctx == nullptr || path.empty()) {
+        return false;
+    }
+
+    using json = nlohmann::ordered_json;
+
+    json root;
+    root["schema"] = "llama.cpp.moe-activation-trace.v1";
+    root["phases"] = json::object();
+
+    for (const auto & phase_info : {
+            std::pair<const char *, llama_moe_activation_phase>{"prefill", LLAMA_MOE_ACTIVATION_PHASE_PREFILL},
+            std::pair<const char *, llama_moe_activation_phase>{"decode", LLAMA_MOE_ACTIVATION_PHASE_DECODE},
+        }) {
+        llama_moe_activation_trace_meta meta = {};
+        const int64_t required = llama_moe_activation_trace_get(ctx, phase_info.second, &meta, nullptr, 0, nullptr, 0);
+        if (required < 0) {
+            return false;
+        }
+
+        std::vector<uint64_t> counts((size_t) required);
+        std::vector<uint64_t> tokens(meta.n_layer);
+        if (llama_moe_activation_trace_get(
+                    ctx, phase_info.second, &meta, counts.data(), counts.size(), tokens.data(), tokens.size()) < 0) {
+            return false;
+        }
+
+        json phase = json::object();
+        phase["n_router_observations"] = meta.n_router_observations;
+        phase["n_invalid_expert_ids"] = meta.n_invalid_expert_ids;
+        phase["tokens_per_layer"] = tokens;
+        phase["counts"] = json::array();
+        for (uint32_t layer = 0; layer < meta.n_layer; ++layer) {
+            json row = json::array();
+            for (uint32_t expert = 0; expert < meta.n_expert; ++expert) {
+                row.push_back(counts[(size_t) layer * meta.n_expert + expert]);
+            }
+            phase["counts"].push_back(std::move(row));
+        }
+
+        root["n_layer"] = meta.n_layer;
+        root["n_expert"] = meta.n_expert;
+        root["n_expert_used"] = meta.n_expert_used;
+        root["phases"][phase_info.first] = std::move(phase);
+    }
+
+    std::ofstream output(path);
+    if (!output) {
+        return false;
+    }
+    output << root.dump(2) << '\n';
+    return (bool) output;
 }
 
 struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params) {

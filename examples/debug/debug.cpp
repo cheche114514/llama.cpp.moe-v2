@@ -194,6 +194,11 @@ static bool run(llama_context * ctx, const common_params & params) {
         return false;
     }
 
+    if (!params.moe_activation_trace_path.empty()) {
+        llama_moe_activation_trace_reset(ctx);
+        llama_moe_activation_trace_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
+    }
+
     if (llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size()))) {
         LOG_ERR("%s : failed to eval\n", __func__);
         return false;
@@ -210,6 +215,13 @@ static bool run(llama_context * ctx, const common_params & params) {
         } catch (const std::exception & e) {
             LOG_ERR("%s : error saving logits: %s\n", __func__, e.what());
         }
+    }
+
+    if (!params.moe_activation_trace_path.empty() &&
+            !common_moe_activation_trace_write(ctx, params.moe_activation_trace_path)) {
+        LOG_ERR("%s : failed to save MoE activation trace to %s\n",
+            __func__, params.moe_activation_trace_path.c_str());
+        return false;
     }
 
     return true;

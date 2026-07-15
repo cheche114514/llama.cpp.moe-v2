@@ -187,6 +187,20 @@ extern "C" {
         LLAMA_ATTENTION_TYPE_NON_CAUSAL  = 1,
     };
 
+    enum llama_moe_activation_phase {
+        LLAMA_MOE_ACTIVATION_PHASE_AUTO    = 0,
+        LLAMA_MOE_ACTIVATION_PHASE_PREFILL = 1,
+        LLAMA_MOE_ACTIVATION_PHASE_DECODE  = 2,
+    };
+
+    struct llama_moe_activation_trace_meta {
+        uint32_t n_layer;
+        uint32_t n_expert;
+        uint32_t n_expert_used;
+        uint64_t n_router_observations;
+        uint64_t n_invalid_expert_ids;
+    };
+
     enum llama_flash_attn_type {
         LLAMA_FLASH_ATTN_TYPE_AUTO     = -1,
         LLAMA_FLASH_ATTN_TYPE_DISABLED = 0,
@@ -386,6 +400,7 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool moe_activation_trace; // collect exact MoE router token counts [EXPERIMENTAL]
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -1001,6 +1016,26 @@ extern "C" {
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+
+    // The trace is disabled by default. In AUTO mode, a llama_decode call with
+    // more than one token is classified as prefill and a one-token call as decode.
+    LLAMA_API void llama_moe_activation_trace_set_phase(
+            struct llama_context * ctx,
+            enum llama_moe_activation_phase phase);
+
+    LLAMA_API void llama_moe_activation_trace_reset(struct llama_context * ctx);
+
+    // Returns n_layer * n_expert on success. Passing null output buffers queries
+    // the required sizes. A negative return value reports a disabled trace or
+    // insufficient output capacity.
+    LLAMA_API int64_t llama_moe_activation_trace_get(
+            struct llama_context * ctx,
+            enum llama_moe_activation_phase phase,
+            struct llama_moe_activation_trace_meta * meta,
+            uint64_t * counts,
+            size_t counts_capacity,
+            uint64_t * tokens_per_layer,
+            size_t layer_capacity);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

@@ -1,0 +1,1 @@
+ctest --test-dir build-phase1 -R \^test-moe-telemetry\$ --output-on-failure 

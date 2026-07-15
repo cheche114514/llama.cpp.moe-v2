@@ -1,0 +1,1676 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 71118b308..3baa3f095 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4092,6 +4092,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.logits_output_dir = value;
+         }
+     ).set_examples({LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-activation-trace"}, "PATH",
++        "write opt-in MoE router activation token counts as JSON",
++        [](common_params & params, const std::string & value) {
++            params.moe_activation_trace_path = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+     add_opt(common_arg(
+         {"--tensor-filter"}, "REGEX",
+         "filter tensor names for debug output (regex pattern, can be specified multiple times)",
+diff --git a/common/common.cpp b/common/common.cpp
+index 8f13217ab..c594aaa3e 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -10,6 +10,8 @@
+ #include "speculative.h"
+ #include "unicode.h"
+ 
++#include "nlohmann/json.hpp"
++
+ #include <algorithm>
+ #include <cinttypes>
+ #include <climits>
+@@ -1618,6 +1620,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.op_offload        = !params.no_op_offload;
+     cparams.swa_full          = params.swa_full;
+     cparams.kv_unified        = params.kv_unified;
++    cparams.moe_activation_trace = !params.moe_activation_trace_path.empty();
+ 
+     cparams.type_k = params.cache_type_k;
+     cparams.type_v = params.cache_type_v;
+@@ -1625,6 +1628,61 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     return cparams;
+ }
+ 
++bool common_moe_activation_trace_write(llama_context * ctx, const std::string & path) {
++    if (ctx == nullptr || path.empty()) {
++        return false;
++    }
++
++    using json = nlohmann::ordered_json;
++
++    json root;
++    root["schema"] = "llama.cpp.moe-activation-trace.v1";
++    root["phases"] = json::object();
++
++    for (const auto & phase_info : {
++            std::pair<const char *, llama_moe_activation_phase>{"prefill", LLAMA_MOE_ACTIVATION_PHASE_PREFILL},
++            std::pair<const char *, llama_moe_activation_phase>{"decode", LLAMA_MOE_ACTIVATION_PHASE_DECODE},
++        }) {
++        llama_moe_activation_trace_meta meta = {};
++        const int64_t required = llama_moe_activation_trace_get(ctx, phase_info.second, &meta, nullptr, 0, nullptr, 0);
++        if (required < 0) {
++            return false;
++        }
++
++        std::vector<uint64_t> counts((size_t) required);
++        std::vector<uint64_t> tokens(meta.n_layer);
++        if (llama_moe_activation_trace_get(
++                    ctx, phase_info.second, &meta, counts.data(), counts.size(), tokens.data(), tokens.size()) < 0) {
++            return false;
++        }
++
++        json phase = json::object();
++        phase["n_router_observations"] = meta.n_router_observations;
++        phase["n_invalid_expert_ids"] = meta.n_invalid_expert_ids;
++        phase["tokens_per_layer"] = tokens;
++        phase["counts"] = json::array();
++        for (uint32_t layer = 0; layer < meta.n_layer; ++layer) {
++            json row = json::array();
++            for (uint32_t expert = 0; expert < meta.n_expert; ++expert) {
++                row.push_back(counts[(size_t) layer * meta.n_expert + expert]);
++            }
++            phase["counts"].push_back(std::move(row));
++        }
++
++        root["n_layer"] = meta.n_layer;
++        root["n_expert"] = meta.n_expert;
++        root["n_expert_used"] = meta.n_expert_used;
++        root["phases"][phase_info.first] = std::move(phase);
++    }
++
++    std::ofstream output(path);
++    if (!output) {
++        return false;
++    }
++    output << root.dump(2) << '\n';
++    return (bool) output;
++}
++
+ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params) {
+     struct ggml_threadpool_params tpp;
+ 
+diff --git a/common/common.h b/common/common.h
+index 7ed1a9827..76c2142b2 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -517,6 +517,7 @@ struct common_params {
+     // llama-debug specific options
+     std::string logits_output_dir = "data"; // directory for saving logits output files                     // NOLINT
+     bool        save_logits       = false;  // whether to save logits to files                              // NOLINT
++    std::string moe_activation_trace_path; // optional JSON MoE router activation trace output              // NOLINT
+     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
+ 
+     std::vector<std::string> in_files;   // all input files
+@@ -907,6 +908,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+ 
+ struct llama_model_params     common_model_params_to_llama  (      common_params & params);
+ struct llama_context_params   common_context_params_to_llama(const common_params & params);
++bool                          common_moe_activation_trace_write(llama_context * ctx, const std::string & path);
+ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params);
+ 
+ // clear LoRA adapters from context, then apply new list of adapters
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 36edff645..94eb08403 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -118,6 +118,39 @@ The generic graph eval callback is not a production page-fault mechanism. The
+ implementation must extend the existing MoE scheduler split or use an explicit
+ MoE operation/subgraph contract.
+ 
++#### Phase 1 telemetry implementation
++
++Phase 1 implements observation only. A context created with
++`moe_activation_trace=false` has no telemetry owner and does not register
++router outputs or issue router copies. The opt-in path has these steps:
++
++```text
++final selected_experts view for each MoE layer
++  -> retain the view and its argsort view_src as graph outputs
++  -> submit the complete upstream graph
++  -> enqueue stride-aware D2H into a per-context pinned host group
++  -> finish at the context's normal synchronize point
++  -> accumulate exact prefill or decode L x E token counts
++```
++
++The `argsort_top_k` result is a view over a full argsort tensor. Retaining only
++the view does not protect its backing allocation, so both the view and
++`view_src` are graph outputs while telemetry is enabled. The D2H respects
++`nb[1]`; it never assumes token rows are adjacent.
++
++Pending router bytes are bounded per context. CUDA uses the device's host
++buffer type and asynchronous 2D copies on the graph backend stream. A backend
++without asynchronous device-to-host support synchronizes once for the whole
++backend group in an ubatch before copying all router rows; it does not
++synchronize once per MoE layer. Counts are accumulated after completion, not
++inside the per-layer graph path.
++
++Phase selection is explicit when the caller sets it. The default `AUTO` mode
++classifies a multi-token `llama_decode` call as prefill and a single-token call
++as decode; all ubatches produced by one logical call retain that phase. This
++classification is telemetry metadata only. It is not the semantic request
++lifecycle required by decode EAMC in Phase 8.
++
+ ### TransferScheduler
+ 
+ The scheduler owns bounded queues and event tickets. Priority order starts with:
+diff --git a/docs/integration-map.md b/docs/integration-map.md
+index 317bf7989..bd1cef212 100644
+--- a/docs/integration-map.md
++++ b/docs/integration-map.md
+@@ -143,3 +143,29 @@ v1 patterns:
+ 
+ Probe results must be saved as raw Phase artifacts before an integration choice
+ is marked as complete.
++
++## Phase 1 integrated observation path
++
++Phase 1 adds no scheduler callback and does not modify `ggml-backend.cpp`.
++Instead, it uses the following narrow extension points:
++
++| Area | Phase 1 location | Implemented behavior |
++| --- | --- | --- |
++| Typed opt-in | `include/llama.h`, `src/llama-cparams.h` | Default-disabled context flag plus phase/reset/snapshot API |
++| Exact router boundary | `src/llama-graph.cpp:1912-1928` | Registers the final IDs actually consumed by routed expert operations |
++| Output lifetime | `llm_graph_result::set_outputs` | Retains both the strided top-k view and its full argsort `view_src` |
++| Backend ownership | `src/llama-moe-telemetry.cpp` | Resolves each router tensor's concrete scheduler backend and groups copies by backend |
++| CUDA capture | `src/llama-moe-telemetry.cpp` | Uses device host buffers and stride-aware async 2D D2H after graph submission |
++| Completion boundary | `llama_context::synchronize` | Accumulates pending IDs only after normal scheduler completion |
++| Bounded export | `common_moe_activation_trace_write` | Writes separate prefill/decode token-count matrices outside layer execution |
++
++The target Qwen3.6 model uses a top-k view with `nb[1]` inherited from a
++256-wide argsort tensor. A diagnostic that protected only the view produced
++overwritten rows. Protecting its `view_src` made all 40 layer rows satisfy
++`sum(counts) = n_tokens * top_k`; this is now covered by the model gate and is
++an invariant for later RouterBridge work.
++
++Phase 1 deliberately copies the complete `[top_k, n_tokens]` ID output because
++it is an observation phase. Phase 5 will add device-side active-expert
++compaction/counts for prefill planning. Phase 4 and later cannot turn this
++telemetry output into a generic callback page-fault mechanism.
+diff --git a/docs/v2-progress.md b/docs/v2-progress.md
+index f393b5bbf..30caeec50 100644
+--- a/docs/v2-progress.md
++++ b/docs/v2-progress.md
+@@ -1,6 +1,6 @@
+ # MoE Offload v2 Progress
+ 
+-Last updated: 2026-07-14 UTC
++Last updated: 2026-07-15 UTC
+ 
+ This document is the authoritative completion record for the v2 worktree. A
+ phase is complete only after its implementation, required tests, raw results,
+@@ -54,7 +54,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
+ | Phase | State | Gate evidence |
+ | --- | --- | --- |
+ | 0 - frozen Stock baseline | COMPLETE | Fixed commit/tag; CUDA Stock build 681/681; merged CTest gate 45/45; golden logits; three-run benchmark and deterministic CLI evidence |
+-| 1 - router activation trace | NOT STARTED | Phase 0 must pass first |
++| 1 - router activation trace | COMPLETE | Build 684/684; CTest 46/46; trace, golden, and performance gates passed |
+ | 2 - strict manifest and HostRamStore | NOT STARTED | Phase 1 must pass first |
+ | 3 - static GPU slots and page table | NOT STARTED | Phase 2 must pass first |
+ | 4 - event-ticket LRU demand load | NOT STARTED | Phase 3 must pass first |
+@@ -146,6 +146,88 @@ only model used for Stock. `n_ubatch` remains 512. No v1 patch, EAMC corpus,
+ SSD path, generic eval callback, or offload runtime is present. The Phase 0 Git
+ commit is the commit containing this record.
+ 
++## Phase 1 record
++
++### Completed scope
++
++Phase 1 adds only opt-in router activation telemetry. It exposes exact
++per-layer expert token counts from the router's final top-k IDs while leaving
++expert placement and computation unchanged.
++
++The Phase 1 gate establishes:
++
++- Telemetry is disabled by default and disabled mode does not allocate trace
++  state, add graph outputs, copy router IDs, or change scheduling.
++- Every selected top-k ID contributes one count. Repeated selections across
++  tokens are counted; the trace is not a deduplicated expert set.
++- Prefill and decode records are explicitly distinguished by execution mode.
++  Prefill counts never enter a decode request matrix or any EAMC corpus.
++- Router data is associated with the owning context/model and concrete
++  backend. No process-global singleton or static mutable trace state exists.
++- The production trace path does not use the generic graph eval callback and
++  does not introduce a backend/device synchronization at each MoE layer.
++- Trace output is bounded and written outside the per-layer execution path.
++- Unit tests cover exact counts, duplicate IDs, invalid IDs, reset/lifetime,
++  and prefill/decode separation.
++- The target CUDA model produces a valid `L x E` trace with each observed row
++  summing to `n_tokens * top_k`.
++- Telemetry-disabled Patched-off matches Phase 0 Stock golden logits and is
++  measured with the same pp512/tg128 benchmark contract.
++
++### Phase 1 implementation and evidence
++
++The implementation is context-owned and opt-in. It records the final
++`selected_experts` IDs consumed by each MoE layer, retains both a strided
++top-k view and its argsort backing tensor as graph outputs, and captures IDs
++after graph submission. CUDA uses a per-context host buffer and stride-aware
++asynchronous 2D D2H. Non-async backends synchronize once per backend group and
++ubatch. Counts are accumulated at normal context synchronization and exported
++later as separate prefill and decode `L x E` matrices.
++
++Changed source and test files:
++
++- `include/llama.h`, `src/llama-cparams.h`
++- `src/llama-context.{h,cpp}`, `src/llama-graph.{h,cpp}`
++- `src/llama-moe-telemetry.{h,cpp}`
++- `common/{arg.cpp,common.cpp,common.h}`
++- `examples/debug/debug.cpp`, `tools/completion/completion.cpp`
++- `tests/test-moe-telemetry.cpp`, `tests/CMakeLists.txt`, `src/CMakeLists.txt`
++- `docs/architecture.md`, `docs/integration-map.md`
++
++Gate commands were run inside `llama-moe-v2-dev` from `/workspace`:
++
++```sh
++scripts/moe-v2/phase1-build.sh
++scripts/moe-v2/phase1-test.sh
++scripts/moe-v2/phase1-run.sh
++scripts/moe-v2/phase1-finalize.sh
++scripts/moe-v2/phase1-audit.sh
++```
++
++The CUDA Release build completed 684/684 targets. The dedicated telemetry test
++passed 1/1 and the main CTest label passed 46/46 (including 1424.68 seconds
++for `test-backend-ops`; total CTest wall time 1521.25 seconds). The target
++Qwen3.6-35B-A3B-UD-Q4_K_M model produced 40 prefill router observations and
++280 decode router observations across 40 layers, with 256 experts and top-k 8.
++Every row has zero invalid IDs and sums to `tokens_per_layer * 8`; the
++prefill/decode token counts are 21 and 7 respectively for this fixed prompt.
++
++Telemetry-disabled Patched-off and telemetry-on logits, text, prompt, and
++token artifacts are byte-identical to Phase 0 Stock. The logits SHA-256 is
++`d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff`.
++Patched-off pp512 is 5122.966069 tok/s versus Stock 5130.822847
++(-0.153129%); tg128 is 157.727661 tok/s versus 157.730140 (-0.001572%).
++Both remain within the 2% regression gate. Exact raw outputs, checksums,
++commands, and validation files are in
++`docs/benchmarks/moe-v2/phase1/phase1-summary.md` and the files beside it.
++
++Phase 1 intentionally does not add a manifest, HostRamStore, GPU slots,
++demand loading, expert waves, transfer overlap, EAMC, prefetch, SSD I/O, or
++sidecar persistence. Prefill telemetry remains observation-only. Decode EAM
++request lifecycle and all eviction/prefetch behavior remain future phases.
++
++The independent Phase 1 commit is the commit that records this section.
++
+ ## Design corrections applied to the source documents
+ 
+ The source execution recommendation allowed a separate prefill EAMC. The user
+diff --git a/examples/debug/debug.cpp b/examples/debug/debug.cpp
+index 761e7a2db..5fd17bb0c 100644
+--- a/examples/debug/debug.cpp
++++ b/examples/debug/debug.cpp
+@@ -194,6 +194,11 @@ static bool run(llama_context * ctx, const common_params & params) {
+         return false;
+     }
+ 
++    if (!params.moe_activation_trace_path.empty()) {
++        llama_moe_activation_trace_reset(ctx);
++        llama_moe_activation_trace_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
++    }
++
+     if (llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size()))) {
+         LOG_ERR("%s : failed to eval\n", __func__);
+         return false;
+@@ -212,6 +217,13 @@ static bool run(llama_context * ctx, const common_params & params) {
+         }
+     }
+ 
++    if (!params.moe_activation_trace_path.empty() &&
++            !common_moe_activation_trace_write(ctx, params.moe_activation_trace_path)) {
++        LOG_ERR("%s : failed to save MoE activation trace to %s\n",
++            __func__, params.moe_activation_trace_path.c_str());
++        return false;
++    }
++
+     return true;
+ }
+ 
+diff --git a/include/llama.h b/include/llama.h
+index a311ac202..625f3c30d 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -187,6 +187,20 @@ extern "C" {
+         LLAMA_ATTENTION_TYPE_NON_CAUSAL  = 1,
+     };
+ 
++    enum llama_moe_activation_phase {
++        LLAMA_MOE_ACTIVATION_PHASE_AUTO    = 0,
++        LLAMA_MOE_ACTIVATION_PHASE_PREFILL = 1,
++        LLAMA_MOE_ACTIVATION_PHASE_DECODE  = 2,
++    };
++
++    struct llama_moe_activation_trace_meta {
++        uint32_t n_layer;
++        uint32_t n_expert;
++        uint32_t n_expert_used;
++        uint64_t n_router_observations;
++        uint64_t n_invalid_expert_ids;
++    };
++
+     enum llama_flash_attn_type {
+         LLAMA_FLASH_ATTN_TYPE_AUTO     = -1,
+         LLAMA_FLASH_ATTN_TYPE_DISABLED = 0,
+@@ -386,6 +400,7 @@ extern "C" {
+         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
+                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
+                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
++        bool moe_activation_trace; // collect exact MoE router token counts [EXPERIMENTAL]
+ 
+         // [EXPERIMENTAL]
+         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
+@@ -1002,6 +1017,26 @@ extern "C" {
+     // and is not necessary to call it explicitly in most cases
+     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+ 
++    // The trace is disabled by default. In AUTO mode, a llama_decode call with
++    // more than one token is classified as prefill and a one-token call as decode.
++    LLAMA_API void llama_moe_activation_trace_set_phase(
++            struct llama_context * ctx,
++            enum llama_moe_activation_phase phase);
++
++    LLAMA_API void llama_moe_activation_trace_reset(struct llama_context * ctx);
++
++    // Returns n_layer * n_expert on success. Passing null output buffers queries
++    // the required sizes. A negative return value reports a disabled trace or
++    // insufficient output capacity.
++    LLAMA_API int64_t llama_moe_activation_trace_get(
++            struct llama_context * ctx,
++            enum llama_moe_activation_phase phase,
++            struct llama_moe_activation_trace_meta * meta,
++            uint64_t * counts,
++            size_t counts_capacity,
++            uint64_t * tokens_per_layer,
++            size_t layer_capacity);
++
+     // Token logits obtained from the last call to llama_decode()
+     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
+     // in the order they have appeared in the batch.
+diff --git a/scripts/moe-v2/phase1-audit.sh b/scripts/moe-v2/phase1-audit.sh
+new file mode 100755
+index 000000000..cfc8ab61b
+--- /dev/null
++++ b/scripts/moe-v2/phase1-audit.sh
+@@ -0,0 +1,34 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase1}
++
++source_scope=(
++    ':!docs/benchmarks/moe-v2/phase1'
++    ':!build-phase1'
++)
++
++implementation_scope=(include src common examples tools tests)
++
++mkdir -p "${out_dir}"
++
++git status --short > "${out_dir}/source-status.txt"
++git diff HEAD --check -- . "${source_scope[@]}" > "${out_dir}/source-diff-check.txt"
++git diff HEAD --stat -- . "${source_scope[@]}" > "${out_dir}/source-diff-stat.txt"
++git diff HEAD --binary -- . "${source_scope[@]}" > "${out_dir}/source-diff.patch"
++
++{
++    printf 'Added generic eval callback or callback page fault lines:\n'
++    git diff HEAD --unified=0 -- "${implementation_scope[@]}" | rg '^\+.*(set_eval_callback|eval_callback|fread)' || true
++    printf '\nAdded n_ubatch assignments:\n'
++    git diff HEAD --unified=0 -- "${implementation_scope[@]}" | rg '^\+.*n_ubatch[[:space:]]*=' || true
++    printf '\nTelemetry synchronization sites:\n'
++    rg -n 'backend_synchronize|sched_synchronize' src/llama-moe-telemetry.cpp src/llama-context.cpp
++    printf '\nMutable static or singleton candidates in telemetry implementation:\n'
++    rg -n 'static.*(mutex|unique_ptr|shared_ptr|telemetry|runtime|instance)' \
++        src/llama-moe-telemetry.cpp src/llama-moe-telemetry.h src/llama-context.cpp || true
++    printf '\nEAMC, slot, prefetch, SSD, or manifest additions in Phase 1 implementation:\n'
++    rg -ni 'eamc|slot|prefetch|ssd|manifest' \
++        src/llama-moe-telemetry.cpp src/llama-moe-telemetry.h tests/test-moe-telemetry.cpp || true
++} > "${out_dir}/forbidden-path-audit.txt"
+diff --git a/scripts/moe-v2/phase1-build.sh b/scripts/moe-v2/phase1-build.sh
+new file mode 100755
+index 000000000..0c2335547
+--- /dev/null
++++ b/scripts/moe-v2/phase1-build.sh
+@@ -0,0 +1,60 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase1}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase1}
++jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-32}
++
++mkdir -p "${out_dir}"
++
++configure=(
++    cmake
++    -S .
++    -B "${build_dir}"
++    -G Ninja
++    -DCMAKE_BUILD_TYPE=Release
++    -DCMAKE_CUDA_ARCHITECTURES=89-real
++    -DGGML_CUDA=ON
++    -DGGML_CUDA_CUB_3DOT2=ON
++    -DGGML_NATIVE=OFF
++    -DLLAMA_BUILD_TESTS=ON
++    -DLLAMA_BUILD_TOOLS=ON
++    -DLLAMA_BUILD_EXAMPLES=ON
++    -DLLAMA_BUILD_SERVER=ON
++    -DLLAMA_BUILD_UI=OFF
++    -DLLAMA_BUILD_APP=OFF
++)
++
++{
++    printf '%q ' "${configure[@]}"
++    printf '\n'
++} | tee "${out_dir}/configure-command.txt"
++
++{
++    time "${configure[@]}"
++} 2>&1 | tee "${out_dir}/configure-output.txt"
++
++cmake -LA -N "${build_dir}" > "${out_dir}/cmake-cache.txt"
++
++build=(cmake --build "${build_dir}" --parallel "${jobs}")
++
++{
++    printf '%q ' "${build[@]}"
++    printf '\n'
++} | tee "${out_dir}/build-command.txt"
++
++{
++    time "${build[@]}"
++} 2>&1 | tee "${out_dir}/build-output.txt"
++
++find "${build_dir}/bin" -maxdepth 1 -type f -printf '%f %s bytes\n' \
++    | sort > "${out_dir}/build-artifacts.txt"
++
++sha256sum \
++    "${build_dir}/bin/llama-bench" \
++    "${build_dir}/bin/llama-cli" \
++    "${build_dir}/bin/llama-completion" \
++    "${build_dir}/bin/llama-debug" \
++    "${build_dir}/bin/test-moe-telemetry" \
++    > "${out_dir}/build-artifacts-sha256.txt"
+diff --git a/scripts/moe-v2/phase1-finalize.sh b/scripts/moe-v2/phase1-finalize.sh
+new file mode 100755
+index 000000000..070fb2305
+--- /dev/null
++++ b/scripts/moe-v2/phase1-finalize.sh
+@@ -0,0 +1,83 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase1}
++stock_dir=${STOCK_DIR:-docs/benchmarks/moe-v2/phase0}
++model_name=llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M
++
++for variant in patched-off telemetry-on; do
++    variant_dir="${out_dir}/${variant}-golden"
++    sha256sum "${variant_dir}"/* | sort > "${out_dir}/${variant}-golden-sha256.txt"
++done
++
++{
++    for suffix in .bin .txt -prompt.txt -tokens.bin; do
++        stock="${stock_dir}/stock-golden/${model_name}${suffix}"
++        patched="${out_dir}/patched-off-golden/${model_name}${suffix}"
++        telemetry="${out_dir}/telemetry-on-golden/${model_name}${suffix}"
++        cmp "${stock}" "${patched}"
++        cmp "${stock}" "${telemetry}"
++        printf '%s: Stock == Patched-off == telemetry-on\n' "${suffix}"
++    done
++} > "${out_dir}/golden-comparison.txt"
++
++validate_trace() {
++    local trace=$1
++    jq -e '
++        . as $root |
++        (["prefill", "decode"] | all(.[];
++            . as $phase |
++            ($root.phases[$phase].n_invalid_expert_ids == 0) and
++            all(range(0; $root.n_layer);
++                . as $layer |
++                (($root.phases[$phase].counts[$layer] | add) ==
++                 ($root.phases[$phase].tokens_per_layer[$layer] * $root.n_expert_used)))))
++    ' "${trace}"
++}
++
++validate_trace "${out_dir}/prefill-trace.json" > "${out_dir}/prefill-trace-validation.txt"
++validate_trace "${out_dir}/prefill-decode-trace.json" > "${out_dir}/prefill-decode-trace-validation.txt"
++
++jq '{
++    n_layer,
++    n_expert,
++    n_expert_used,
++    prefill_router_observations: .phases.prefill.n_router_observations,
++    prefill_invalid_expert_ids: .phases.prefill.n_invalid_expert_ids,
++    prefill_tokens_per_layer: .phases.prefill.tokens_per_layer,
++    decode_router_observations: .phases.decode.n_router_observations,
++    decode_invalid_expert_ids: .phases.decode.n_invalid_expert_ids,
++    decode_tokens_per_layer: .phases.decode.tokens_per_layer
++}' "${out_dir}/prefill-decode-trace.json" > "${out_dir}/trace-summary.json"
++
++jq -n \
++    --slurpfile stock "${stock_dir}/stock-bench.json" \
++    --slurpfile patched "${out_dir}/patched-off-bench.json" '
++    def test($rows; $prompt): $rows[0] | map(select(.n_prompt == $prompt))[0];
++    (test($stock; 512)) as $stock_pp |
++    (test($stock; 0)) as $stock_tg |
++    (test($patched; 512)) as $patched_pp |
++    (test($patched; 0)) as $patched_tg |
++    {
++        stock: { pp512: $stock_pp, tg128: $stock_tg },
++        patched_off: { pp512: $patched_pp, tg128: $patched_tg },
++        delta_percent: {
++            pp512: (100 * ($patched_pp.avg_ts / $stock_pp.avg_ts - 1)),
++            tg128: (100 * ($patched_tg.avg_ts / $stock_tg.avg_ts - 1))
++        },
++        gate: {
++            pp512_within_2_percent: ($patched_pp.avg_ts >= 0.98 * $stock_pp.avg_ts),
++            tg128_within_2_percent: ($patched_tg.avg_ts >= 0.98 * $stock_tg.avg_ts)
++        }
++    }
++' > "${out_dir}/performance-comparison.json"
++
++jq -e '.gate.pp512_within_2_percent and .gate.tg128_within_2_percent' \
++    "${out_dir}/performance-comparison.json" > "${out_dir}/performance-gate.txt"
++
++sha256sum \
++    "${out_dir}/prefill-trace.json" \
++    "${out_dir}/prefill-decode-trace.json" \
++    "${out_dir}/patched-off-bench.json" \
++    > "${out_dir}/raw-results-sha256.txt"
+diff --git a/scripts/moe-v2/phase1-run.sh b/scripts/moe-v2/phase1-run.sh
+new file mode 100755
+index 000000000..881570349
+--- /dev/null
++++ b/scripts/moe-v2/phase1-run.sh
+@@ -0,0 +1,138 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase1}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase1}
++model=${MODEL:-/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}
++prompt='Explain in one paragraph why overlapping host-to-device transfers with GPU compute can reduce MoE inference latency.'
++
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++nvidia-smi \
++    --query-gpu=timestamp,uuid,pci.bus_id,pstate,memory.total,memory.used,memory.free,utilization.gpu,power.draw,clocks.current.sm,clocks.current.memory \
++    --format=csv,noheader \
++    > "${out_dir}/gpu-before.txt"
++
++common_debug=(
++    -m "${model}"
++    -p "${prompt}"
++    -c 2048
++    -b 2048
++    -ub 512
++    -t 16
++    -tb 16
++    -ngl all
++    -sm none
++    -mg 0
++    -dev CUDA0
++    --fit off
++    --mmap
++    --no-direct-io
++    -fa auto
++    --offline
++    --save-logits
++)
++
++patched_off_dir="${out_dir}/patched-off-golden"
++telemetry_dir="${out_dir}/telemetry-on-golden"
++
++patched_off_command=("${build_dir}/bin/llama-debug" "${common_debug[@]}" --logits-output-dir "${patched_off_dir}")
++{
++    printf 'CUDA_VISIBLE_DEVICES=0 '
++    printf '%q ' "${patched_off_command[@]}"
++    printf '\n'
++} > "${out_dir}/patched-off-golden-command.txt"
++{
++    time "${patched_off_command[@]}"
++} > "${out_dir}/patched-off-golden-stdout.txt" 2> "${out_dir}/patched-off-golden-stderr.txt"
++
++telemetry_command=(
++    "${build_dir}/bin/llama-debug"
++    "${common_debug[@]}"
++    --logits-output-dir "${telemetry_dir}"
++    --moe-activation-trace "${out_dir}/prefill-trace.json"
++)
++{
++    printf 'CUDA_VISIBLE_DEVICES=0 '
++    printf '%q ' "${telemetry_command[@]}"
++    printf '\n'
++} > "${out_dir}/telemetry-golden-command.txt"
++{
++    time "${telemetry_command[@]}"
++} > "${out_dir}/telemetry-golden-stdout.txt" 2> "${out_dir}/telemetry-golden-stderr.txt"
++
++phase_trace_command=(
++    "${build_dir}/bin/llama-completion"
++    -m "${model}"
++    -p "${prompt}"
++    -c 2048
++    -n 8
++    -b 2048
++    -ub 512
++    -t 16
++    -tb 16
++    -ngl all
++    -sm none
++    -mg 0
++    -dev CUDA0
++    --fit off
++    --mmap
++    --no-direct-io
++    -fa auto
++    --offline
++    --seed 424242
++    --temp 0
++    --no-conversation
++    --no-display-prompt
++    --moe-activation-trace "${out_dir}/prefill-decode-trace.json"
++)
++{
++    printf 'CUDA_VISIBLE_DEVICES=0 '
++    printf '%q ' "${phase_trace_command[@]}"
++    printf '\n'
++} > "${out_dir}/prefill-decode-trace-command.txt"
++{
++    time "${phase_trace_command[@]}"
++} > "${out_dir}/prefill-decode-trace-stdout.txt" 2> "${out_dir}/prefill-decode-trace-stderr.txt"
++
++bench_command=(
++    "${build_dir}/bin/llama-bench"
++    -m "${model}"
++    -p 512
++    -n 128
++    -b 2048
++    -ub 512
++    -ctk f16
++    -ctv f16
++    -t 16
++    -ngl -1
++    -ncmoe 0
++    -sm none
++    -mg 0
++    -dev CUDA0
++    -nkvo 0
++    -fa auto
++    -mmp 1
++    -dio 0
++    -nopo 0
++    --no-host 0
++    -r 3
++    --delay 1
++    --offline
++    -o json
++)
++{
++    printf 'CUDA_VISIBLE_DEVICES=0 '
++    printf '%q ' "${bench_command[@]}"
++    printf '\n'
++} > "${out_dir}/patched-off-bench-command.txt"
++{
++    time "${bench_command[@]}"
++} > "${out_dir}/patched-off-bench.json" 2> "${out_dir}/patched-off-bench-stderr.txt"
++
++nvidia-smi \
++    --query-gpu=timestamp,uuid,pci.bus_id,pstate,memory.total,memory.used,memory.free,utilization.gpu,power.draw,clocks.current.sm,clocks.current.memory \
++    --format=csv,noheader \
++    > "${out_dir}/gpu-after.txt"
+diff --git a/scripts/moe-v2/phase1-test.sh b/scripts/moe-v2/phase1-test.sh
+new file mode 100755
+index 000000000..134725c60
+--- /dev/null
++++ b/scripts/moe-v2/phase1-test.sh
+@@ -0,0 +1,29 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase1}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase1}
++
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++unit_command=(ctest --test-dir "${build_dir}" -R '^test-moe-telemetry$' --output-on-failure)
++{
++    printf '%q ' "${unit_command[@]}"
++    printf '\n'
++} > "${out_dir}/unit-test-command.txt"
++{
++    time "${unit_command[@]}"
++} > "${out_dir}/unit-test-output.txt" 2>&1
++
++ctest --test-dir "${build_dir}" --show-only=json-v1 > "${out_dir}/ctest-list.json"
++
++regression_command=(ctest --test-dir "${build_dir}" --label-regex main --timeout 3600 --output-on-failure)
++{
++    printf '%q ' "${regression_command[@]}"
++    printf '\n'
++} > "${out_dir}/ctest-command.txt"
++{
++    time "${regression_command[@]}"
++} > "${out_dir}/ctest-output.txt" 2>&1
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 320784c3a..40be86688 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -34,6 +34,7 @@ add_library(llama
+             llama-model-loader.cpp
+             llama-model-saver.cpp
+             llama-model.cpp
++            llama-moe-telemetry.cpp
+             llama-quant.cpp
+             llama-sampler.cpp
+             llama-vocab.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 3a469bc90..fcbf4cf76 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -8,6 +8,7 @@
+ #include "llama-io.h"
+ #include "llama-memory.h"
+ #include "llama-mmap.h"
++#include "llama-moe-telemetry.h"
+ #include "llama-model.h"
+ #include "llama-ext.h"
+ #include "llama.h"
+@@ -100,6 +101,7 @@ llama_context::llama_context(
+     cparams.embeddings_nextn_masked = false;
+     cparams.offload_kqv             = params.offload_kqv;
+     cparams.no_perf                 = params.no_perf;
++    cparams.moe_activation_trace    = params.moe_activation_trace;
+     cparams.warmup                  = false;
+ 
+     cparams.embeddings_layer_inp.resize(hparams.n_layer(), false);
+@@ -289,6 +291,16 @@ llama_context::llama_context(
+     LLAMA_LOG_INFO("%s: n_rs_seq      = %u\n",   __func__, cparams.n_rs_seq);
+     LLAMA_LOG_INFO("%s: n_outputs_max = %u\n",   __func__, cparams.n_outputs_max);
+ 
++    if (cparams.moe_activation_trace) {
++        if (hparams.n_expert == 0 || hparams.n_expert_used == 0) {
++            throw std::runtime_error("MoE activation trace requires a model with expert layers");
++        }
++        moe_activation_telemetry = std::make_unique<llama_moe_activation_telemetry>(
++            hparams.n_layer(), hparams.n_expert, hparams.n_expert_used, cparams.n_ubatch);
++        LLAMA_LOG_INFO("%s: MoE activation trace enabled (layers = %u, experts = %u, top-k = %u)\n",
++            __func__, hparams.n_layer(), hparams.n_expert, hparams.n_expert_used);
++    }
++
+     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
+         LLAMA_LOG_INFO("%s: n_ctx_seq (%u) < n_ctx_train (%u) -- the full capacity of the model will not be utilized\n",
+                 __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
+@@ -451,6 +463,10 @@ llama_context::llama_context(
+ }
+ 
+ llama_context::~llama_context() {
++    if (moe_activation_telemetry && moe_activation_telemetry->has_pending()) {
++        synchronize();
++    }
++
+     if (!model.hparams.no_alloc) {
+         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+             ggml_backend_t             backend = backend_ptrs[i];
+@@ -670,6 +686,10 @@ void llama_context::synchronize() {
+ 
+     ggml_backend_sched_synchronize(sched.get());
+ 
++    if (moe_activation_telemetry) {
++        moe_activation_telemetry->finish_pending();
++    }
++
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+     // the stats will be added to the prompt evaluation stats
+     // this should only happen when using batch size 1 to evaluate a batch
+@@ -697,6 +717,59 @@ void llama_context::synchronize() {
+     t_compute_start_us = 0;
+ }
+ 
++void llama_context::moe_activation_trace_set_phase(llama_moe_activation_phase phase) {
++    if (moe_activation_telemetry) {
++        moe_activation_telemetry->set_phase(phase);
++    }
++}
++
++void llama_context::moe_activation_trace_reset() {
++    if (!moe_activation_telemetry) {
++        return;
++    }
++    synchronize();
++    moe_activation_telemetry->reset();
++}
++
++int64_t llama_context::moe_activation_trace_get(
++        llama_moe_activation_phase phase,
++        llama_moe_activation_trace_meta * meta,
++        uint64_t * counts,
++        size_t counts_capacity,
++        uint64_t * tokens_per_layer,
++        size_t layer_capacity) {
++    if (!moe_activation_telemetry ||
++            (phase != LLAMA_MOE_ACTIVATION_PHASE_PREFILL && phase != LLAMA_MOE_ACTIVATION_PHASE_DECODE)) {
++        return -1;
++    }
++
++    synchronize();
++
++    const auto & snapshot = moe_activation_telemetry->snapshot(phase);
++    const size_t required = snapshot.counts.size();
++
++    if (meta) {
++        *meta = {
++            moe_activation_telemetry->n_layer(),
++            moe_activation_telemetry->n_expert(),
++            moe_activation_telemetry->n_expert_used(),
++            snapshot.n_router_observations,
++            snapshot.n_invalid_expert_ids,
++        };
++    }
++
++    if (counts == nullptr || tokens_per_layer == nullptr) {
++        return (int64_t) required;
++    }
++    if (counts_capacity < required || layer_capacity < snapshot.tokens_per_layer.size()) {
++        return -(int64_t) required;
++    }
++
++    std::copy(snapshot.counts.begin(), snapshot.counts.end(), counts);
++    std::copy(snapshot.tokens_per_layer.begin(), snapshot.tokens_per_layer.end(), tokens_per_layer);
++    return (int64_t) required;
++}
++
+ const llama_model & llama_context::get_model() const {
+     return model;
+ }
+@@ -1717,6 +1790,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
+ 
+     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+     const uint32_t n_outputs_all = balloc->get_n_outputs();
++    const llama_moe_activation_phase moe_activation_phase = moe_activation_telemetry ?
++        moe_activation_telemetry->resolve_phase(n_tokens_all) : LLAMA_MOE_ACTIVATION_PHASE_AUTO;
+ 
+     if (output_all) {
+         // require that all tokens are output
+@@ -1977,6 +2052,21 @@ int llama_context::decode(const llama_batch & batch_inp) {
+             copy_tensor_async_candidates(res->t_candidates,     sampling.candidates, stride, sampling.candidates_count, seq_to_output_row, sched.get());
+         }
+ 
++        if (moe_activation_telemetry) {
++            try {
++                if (!moe_activation_telemetry->enqueue(moe_activation_phase, res->get_moe_routers(), sched.get())) {
++                    synchronize();
++                    if (!moe_activation_telemetry->enqueue(moe_activation_phase, res->get_moe_routers(), sched.get())) {
++                        LLAMA_LOG_ERROR("%s: MoE activation trace staging budget is too small\n", __func__);
++                        return -3;
++                    }
++                }
++            } catch (const std::exception & e) {
++                LLAMA_LOG_ERROR("%s: failed to capture MoE activation trace: %s\n", __func__, e.what());
++                return -3;
++            }
++        }
++
+         n_outputs_prev += n_outputs;
+         n_tokens_prev  += ubatch.n_tokens;
+     } while (mctx->next());
+@@ -3465,6 +3555,7 @@ llama_context_params llama_context_default_params() {
+         /*.op_offload                  =*/ true,
+         /*.swa_full                    =*/ true,
+         /*.kv_unified                  =*/ false,
++        /*.moe_activation_trace        =*/ false,
+         /*.sampler                     =*/ nullptr,
+         /*.n_sampler                   =*/ 0,
+         /*.ctx_other                   =*/ nullptr,
+@@ -3643,6 +3734,38 @@ void llama_synchronize(llama_context * ctx) {
+     ctx->synchronize();
+ }
+ 
++void llama_moe_activation_trace_set_phase(
++        llama_context * ctx,
++        llama_moe_activation_phase phase) {
++    if (!ctx || (phase != LLAMA_MOE_ACTIVATION_PHASE_AUTO &&
++                 phase != LLAMA_MOE_ACTIVATION_PHASE_PREFILL &&
++                 phase != LLAMA_MOE_ACTIVATION_PHASE_DECODE)) {
++        return;
++    }
++    ctx->moe_activation_trace_set_phase(phase);
++}
++
++void llama_moe_activation_trace_reset(llama_context * ctx) {
++    if (ctx) {
++        ctx->moe_activation_trace_reset();
++    }
++}
++
++int64_t llama_moe_activation_trace_get(
++        llama_context * ctx,
++        llama_moe_activation_phase phase,
++        llama_moe_activation_trace_meta * meta,
++        uint64_t * counts,
++        size_t counts_capacity,
++        uint64_t * tokens_per_layer,
++        size_t layer_capacity) {
++    if (!ctx) {
++        return -1;
++    }
++    return ctx->moe_activation_trace_get(
++        phase, meta, counts, counts_capacity, tokens_per_layer, layer_capacity);
++}
++
+ float * llama_get_logits(llama_context * ctx) {
+     ctx->synchronize();
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index bf91daa8b..a4c34c619 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -16,6 +16,7 @@
+ 
+ struct llama_model;
+ class llama_batch_allocr;
++class llama_moe_activation_telemetry;
+ 
+ class llama_io_read_i;
+ class llama_io_write_i;
+@@ -57,6 +58,16 @@ struct llama_context {
+ 
+     void synchronize();
+ 
++    void moe_activation_trace_set_phase(llama_moe_activation_phase phase);
++    void moe_activation_trace_reset();
++    int64_t moe_activation_trace_get(
++            llama_moe_activation_phase phase,
++            llama_moe_activation_trace_meta * meta,
++            uint64_t * counts,
++            size_t counts_capacity,
++            uint64_t * tokens_per_layer,
++            size_t layer_capacity);
++
+     const llama_model   & get_model()   const;
+     const llama_cparams & get_cparams() const;
+ 
+@@ -343,6 +354,8 @@ private:
+ 
+     ggml_backend_sched_ptr sched;
+ 
++    std::unique_ptr<llama_moe_activation_telemetry> moe_activation_telemetry;
++
+     bool sched_need_reserve = true;
+ 
+     ggml_backend_t backend_cpu = nullptr;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 58520caa3..bc61b8d00 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -48,6 +48,7 @@ struct llama_cparams {
+     bool op_offload;
+     bool kv_unified;
+     bool pipeline_parallel;
++    bool moe_activation_trace;
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c8ecb0a28..f09c5a171 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1207,6 +1207,7 @@ void llm_graph_result::reset() {
+ 
+     inputs.clear();
+     fused_nodes.clear();
++    moe_routers.clear();
+ 
+     buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
+ 
+@@ -1269,6 +1270,16 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+             ggml_set_output(t);
+         }
+     }
++    for (const auto & router : moe_routers) {
++        ggml_set_output(router.tensor);
++        if (router.tensor->view_src) {
++            ggml_set_output(router.tensor->view_src);
++        }
++    }
++}
++
++void llm_graph_result::add_moe_router(llm_graph_moe_router router) {
++    moe_routers.push_back(router);
+ }
+ 
+ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
+@@ -1926,6 +1937,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+     }
+ 
++    if (cparams.moe_activation_trace && !cparams.warmup) {
++        res->add_moe_router({ selected_experts, il, (int32_t) n_expert });
++    }
++
+     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+     cb(weights, "ffn_moe_weights", il);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index c84cb6a45..7baff84e7 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -788,6 +788,12 @@ struct llm_graph_fused_node {
+     int il;
+ };
+ 
++struct llm_graph_moe_router {
++    ggml_tensor * tensor;
++    int32_t layer;
++    int32_t n_expert;
++};
++
+ class llm_graph_result {
+ public:
+     llm_graph_result(int64_t max_nodes);
+@@ -825,6 +831,10 @@ public:
+ 
+     const std::vector<llm_graph_fused_node> & get_fused_nodes() const { return fused_nodes; }
+ 
++    void add_moe_router(llm_graph_moe_router router);
++
++    const std::vector<llm_graph_moe_router> & get_moe_routers() const { return moe_routers; }
++
+     void set_params(const llm_graph_params & params);
+ 
+     // important graph nodes
+@@ -844,6 +854,7 @@ public:
+ 
+     std::vector<llm_graph_input_ptr> inputs;
+     std::vector<llm_graph_fused_node> fused_nodes;
++    std::vector<llm_graph_moe_router> moe_routers;
+ 
+     ggml_context_ptr ctx_compute;
+ 
+diff --git a/src/llama-moe-telemetry.cpp b/src/llama-moe-telemetry.cpp
+new file mode 100644
+index 000000000..3143b2438
+--- /dev/null
++++ b/src/llama-moe-telemetry.cpp
+@@ -0,0 +1,273 @@
++#include "llama-moe-telemetry.h"
++
++#include "llama-graph.h"
++
++#include <algorithm>
++#include <cstring>
++#include <iterator>
++#include <stdexcept>
++
++namespace {
++
++constexpr size_t MIN_PENDING_BYTES = 16u * 1024u * 1024u;
++
++bool is_data_phase(llama_moe_activation_phase phase) {
++    return phase == LLAMA_MOE_ACTIVATION_PHASE_PREFILL ||
++           phase == LLAMA_MOE_ACTIVATION_PHASE_DECODE;
++}
++
++} // namespace
++
++llama_moe_activation_telemetry::llama_moe_activation_telemetry(
++        uint32_t n_layer,
++        uint32_t n_expert,
++        uint32_t n_expert_used,
++        uint32_t n_ubatch) :
++    n_layer_(n_layer),
++    n_expert_(n_expert),
++    n_expert_used_(n_expert_used) {
++    if (n_layer == 0 || n_expert == 0 || n_expert_used == 0 || n_expert_used > n_expert) {
++        throw std::invalid_argument("invalid MoE activation telemetry dimensions");
++    }
++
++    const size_t matrix_size = (size_t) n_layer * n_expert;
++    prefill_.counts.resize(matrix_size);
++    prefill_.tokens_per_layer.resize(n_layer);
++    decode_.counts.resize(matrix_size);
++    decode_.tokens_per_layer.resize(n_layer);
++
++    const size_t bytes_per_graph = (size_t) n_layer * n_expert_used * n_ubatch * sizeof(int32_t);
++    max_pending_bytes_ = std::max(MIN_PENDING_BYTES, 2 * bytes_per_graph);
++}
++
++void llama_moe_activation_telemetry::set_phase(llama_moe_activation_phase phase) {
++    if (phase != LLAMA_MOE_ACTIVATION_PHASE_AUTO && !is_data_phase(phase)) {
++        throw std::invalid_argument("invalid MoE activation phase");
++    }
++    phase_ = phase;
++}
++
++llama_moe_activation_phase llama_moe_activation_telemetry::resolve_phase(uint32_t n_tokens) const {
++    if (phase_ != LLAMA_MOE_ACTIVATION_PHASE_AUTO) {
++        return phase_;
++    }
++    return n_tokens > 1 ? LLAMA_MOE_ACTIVATION_PHASE_PREFILL : LLAMA_MOE_ACTIVATION_PHASE_DECODE;
++}
++
++bool llama_moe_activation_telemetry::enqueue(
++        llama_moe_activation_phase phase,
++        const std::vector<llm_graph_moe_router> & routers,
++        ggml_backend_sched_t sched) {
++    if (!is_data_phase(phase) || routers.empty()) {
++        return true;
++    }
++
++    size_t bytes = 0;
++    for (const auto & router : routers) {
++        const ggml_tensor * tensor = router.tensor;
++        if (tensor == nullptr || tensor->type != GGML_TYPE_I32 || tensor->ne[2] != 1 || tensor->ne[3] != 1 ||
++                tensor->nb[0] != sizeof(int32_t)) {
++            throw std::runtime_error("invalid MoE router trace tensor layout");
++        }
++        bytes += (size_t) tensor->ne[0] * tensor->ne[1] * sizeof(int32_t);
++    }
++
++    if (!pending_.empty() && pending_bytes_ + bytes > max_pending_bytes_) {
++        return false;
++    }
++
++    std::vector<pending_group> groups;
++    groups.reserve(2);
++
++    for (const auto & router : routers) {
++        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, router.tensor);
++        if (backend == nullptr) {
++            throw std::runtime_error("MoE router trace tensor has no backend");
++        }
++
++        auto it = std::find_if(groups.begin(), groups.end(), [&](const pending_group & group) {
++            return group.backend == backend;
++        });
++        if (it == groups.end()) {
++            groups.push_back({});
++            it = std::prev(groups.end());
++            it->phase = phase;
++            it->backend = backend;
++        }
++
++        const size_t size = (size_t) router.tensor->ne[0] * router.tensor->ne[1] * sizeof(int32_t);
++        it->records.push_back({
++            router.tensor,
++            router.layer,
++            router.n_expert,
++            (size_t) router.tensor->ne[0],
++            (size_t) router.tensor->ne[1],
++            it->size,
++        });
++        it->size += size;
++    }
++
++    for (auto & group : groups) {
++        ggml_backend_dev_t dev = ggml_backend_get_device(group.backend);
++        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
++
++        bool use_async = false;
++        if (dev && host_buft && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            ggml_backend_dev_props props;
++            ggml_backend_dev_get_props(dev, &props);
++            use_async = props.caps.async;
++        }
++
++        if (use_async) {
++            group.buffer.reset(ggml_backend_buft_alloc_buffer(host_buft, group.size));
++            use_async = group.buffer != nullptr;
++        }
++
++        uint8_t * dst = nullptr;
++        if (use_async) {
++            dst = static_cast<uint8_t *>(ggml_backend_buffer_get_base(group.buffer.get()));
++        } else {
++            group.fallback.resize(group.size);
++            dst = group.fallback.data();
++            ggml_backend_synchronize(group.backend);
++        }
++
++        for (const auto & record : group.records) {
++            const size_t row_size = record.n_selected * sizeof(int32_t);
++            if (use_async) {
++                ggml_backend_tensor_get_2d_async(
++                    group.backend,
++                    record.tensor,
++                    dst + record.offset,
++                    0,
++                    row_size,
++                    record.n_tokens,
++                    record.tensor->nb[1],
++                    row_size);
++            } else {
++                for (size_t token = 0; token < record.n_tokens; ++token) {
++                    ggml_backend_tensor_get(
++                        record.tensor,
++                        dst + record.offset + token * row_size,
++                        token * record.tensor->nb[1],
++                        row_size);
++                }
++            }
++        }
++    }
++
++    pending_bytes_ += bytes;
++    for (auto & group : groups) {
++        pending_.push_back(std::move(group));
++    }
++    return true;
++}
++
++void llama_moe_activation_telemetry::finish_pending() {
++    for (const auto & group : pending_) {
++        const uint8_t * src = group.buffer ?
++            static_cast<const uint8_t *>(ggml_backend_buffer_get_base(group.buffer.get())) :
++            group.fallback.data();
++
++        for (const auto & record : group.records) {
++            observe_ids(
++                group.phase,
++                record.layer,
++                record.n_expert,
++                reinterpret_cast<const int32_t *>(src + record.offset),
++                record.n_selected,
++                record.n_tokens,
++                sizeof(int32_t),
++                record.n_selected * sizeof(int32_t));
++        }
++    }
++
++    pending_.clear();
++    pending_bytes_ = 0;
++}
++
++bool llama_moe_activation_telemetry::has_pending() const {
++    return !pending_.empty();
++}
++
++void llama_moe_activation_telemetry::reset() {
++    if (has_pending()) {
++        throw std::runtime_error("cannot reset MoE activation telemetry with pending copies");
++    }
++
++    prefill_ = {};
++    decode_ = {};
++
++    const size_t matrix_size = (size_t) n_layer_ * n_expert_;
++    prefill_.counts.resize(matrix_size);
++    prefill_.tokens_per_layer.resize(n_layer_);
++    decode_.counts.resize(matrix_size);
++    decode_.tokens_per_layer.resize(n_layer_);
++}
++
++const llama_moe_activation_telemetry::phase_snapshot & llama_moe_activation_telemetry::snapshot(
++        llama_moe_activation_phase phase) const {
++    if (phase == LLAMA_MOE_ACTIVATION_PHASE_PREFILL) {
++        return prefill_;
++    }
++    if (phase == LLAMA_MOE_ACTIVATION_PHASE_DECODE) {
++        return decode_;
++    }
++    throw std::invalid_argument("snapshot requires a concrete MoE activation phase");
++}
++
++uint32_t llama_moe_activation_telemetry::n_layer() const {
++    return n_layer_;
++}
++
++uint32_t llama_moe_activation_telemetry::n_expert() const {
++    return n_expert_;
++}
++
++uint32_t llama_moe_activation_telemetry::n_expert_used() const {
++    return n_expert_used_;
++}
++
++void llama_moe_activation_telemetry::observe_ids(
++        llama_moe_activation_phase phase,
++        int32_t layer,
++        int32_t n_expert,
++        const int32_t * ids,
++        size_t n_selected,
++        size_t n_tokens,
++        size_t selected_stride,
++        size_t token_stride) {
++    phase_snapshot & data = mutable_snapshot(phase);
++    data.n_router_observations++;
++
++    if (layer < 0 || (uint32_t) layer >= n_layer_ || n_expert <= 0 || (uint32_t) n_expert > n_expert_) {
++        data.n_invalid_expert_ids += n_selected * n_tokens;
++        return;
++    }
++
++    data.tokens_per_layer[layer] += n_tokens;
++    const uint8_t * base = reinterpret_cast<const uint8_t *>(ids);
++
++    for (size_t token = 0; token < n_tokens; ++token) {
++        for (size_t selected = 0; selected < n_selected; ++selected) {
++            int32_t id;
++            std::memcpy(&id, base + token * token_stride + selected * selected_stride, sizeof(id));
++            if (id < 0 || id >= n_expert) {
++                data.n_invalid_expert_ids++;
++                continue;
++            }
++            data.counts[(size_t) layer * n_expert_ + id]++;
++        }
++    }
++}
++
++llama_moe_activation_telemetry::phase_snapshot & llama_moe_activation_telemetry::mutable_snapshot(
++        llama_moe_activation_phase phase) {
++    if (phase == LLAMA_MOE_ACTIVATION_PHASE_PREFILL) {
++        return prefill_;
++    }
++    if (phase == LLAMA_MOE_ACTIVATION_PHASE_DECODE) {
++        return decode_;
++    }
++    throw std::invalid_argument("observation requires a concrete MoE activation phase");
++}
+diff --git a/src/llama-moe-telemetry.h b/src/llama-moe-telemetry.h
+new file mode 100644
+index 000000000..b78ff0187
+--- /dev/null
++++ b/src/llama-moe-telemetry.h
+@@ -0,0 +1,90 @@
++#pragma once
++
++#include "llama.h"
++
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++struct llm_graph_moe_router;
++
++class llama_moe_activation_telemetry {
++public:
++    struct phase_snapshot {
++        std::vector<uint64_t> counts;
++        std::vector<uint64_t> tokens_per_layer;
++        uint64_t n_router_observations = 0;
++        uint64_t n_invalid_expert_ids = 0;
++    };
++
++    llama_moe_activation_telemetry(
++            uint32_t n_layer,
++            uint32_t n_expert,
++            uint32_t n_expert_used,
++            uint32_t n_ubatch);
++
++    void set_phase(llama_moe_activation_phase phase);
++    llama_moe_activation_phase resolve_phase(uint32_t n_tokens) const;
++
++    bool enqueue(
++            llama_moe_activation_phase phase,
++            const std::vector<llm_graph_moe_router> & routers,
++            ggml_backend_sched_t sched);
++
++    void finish_pending();
++    bool has_pending() const;
++
++    void reset();
++
++    const phase_snapshot & snapshot(llama_moe_activation_phase phase) const;
++
++    uint32_t n_layer() const;
++    uint32_t n_expert() const;
++    uint32_t n_expert_used() const;
++
++    void observe_ids(
++            llama_moe_activation_phase phase,
++            int32_t layer,
++            int32_t n_expert,
++            const int32_t * ids,
++            size_t n_selected,
++            size_t n_tokens,
++            size_t selected_stride,
++            size_t token_stride);
++
++private:
++    struct pending_record {
++        ggml_tensor * tensor;
++        int32_t layer;
++        int32_t n_expert;
++        size_t n_selected;
++        size_t n_tokens;
++        size_t offset;
++    };
++
++    struct pending_group {
++        llama_moe_activation_phase phase;
++        ggml_backend_t backend;
++        ggml_backend_buffer_ptr buffer;
++        std::vector<uint8_t> fallback;
++        std::vector<pending_record> records;
++        size_t size = 0;
++    };
++
++    phase_snapshot & mutable_snapshot(llama_moe_activation_phase phase);
++
++    uint32_t n_layer_;
++    uint32_t n_expert_;
++    uint32_t n_expert_used_;
++    size_t max_pending_bytes_;
++    size_t pending_bytes_ = 0;
++
++    llama_moe_activation_phase phase_ = LLAMA_MOE_ACTIVATION_PHASE_AUTO;
++
++    phase_snapshot prefill_;
++    phase_snapshot decode_;
++    std::vector<pending_group> pending_;
++};
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 855295c15..988821b44 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -196,6 +196,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+ endif()
+ 
+ llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)
++llama_build(test-moe-telemetry.cpp)
++target_include_directories(test-moe-telemetry PRIVATE ${PROJECT_SOURCE_DIR}/src)
++llama_test(test-moe-telemetry)
+ llama_build_and_test(test-jinja.cpp)
+ llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
+ llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+diff --git a/tests/test-moe-telemetry.cpp b/tests/test-moe-telemetry.cpp
+new file mode 100644
+index 000000000..f3579b82f
+--- /dev/null
++++ b/tests/test-moe-telemetry.cpp
+@@ -0,0 +1,144 @@
++#include "llama-moe-telemetry.h"
++
++#include <cstdlib>
++#include <cstdint>
++
++static void require(bool condition) {
++    if (!condition) {
++        std::abort();
++    }
++}
++
++static void test_exact_counts_and_phase_isolation() {
++    llama_moe_activation_telemetry telemetry(3, 4, 2, 8);
++
++    const int32_t prefill_ids[] = {
++        0, 1,
++        1, 3,
++        1, 2,
++    };
++    telemetry.observe_ids(
++        LLAMA_MOE_ACTIVATION_PHASE_PREFILL,
++        0,
++        4,
++        prefill_ids,
++        2,
++        3,
++        sizeof(int32_t),
++        2 * sizeof(int32_t));
++
++    const auto & prefill = telemetry.snapshot(LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
++    require(prefill.counts[0] == 1);
++    require(prefill.counts[1] == 3);
++    require(prefill.counts[2] == 1);
++    require(prefill.counts[3] == 1);
++    require(prefill.tokens_per_layer[0] == 3);
++    require(prefill.n_router_observations == 1);
++    require(prefill.n_invalid_expert_ids == 0);
++
++    const int32_t decode_ids[] = { 3, 3 };
++    telemetry.observe_ids(
++        LLAMA_MOE_ACTIVATION_PHASE_DECODE,
++        0,
++        4,
++        decode_ids,
++        2,
++        1,
++        sizeof(int32_t),
++        2 * sizeof(int32_t));
++
++    const auto & decode = telemetry.snapshot(LLAMA_MOE_ACTIVATION_PHASE_DECODE);
++    require(decode.counts[3] == 2);
++    require(decode.counts[0] == 0);
++    require(decode.tokens_per_layer[0] == 1);
++    require(prefill.counts[3] == 1);
++}
++
++static void test_strides_and_invalid_ids() {
++    llama_moe_activation_telemetry telemetry(3, 4, 2, 8);
++
++    struct strided_id {
++        int32_t id;
++        int32_t padding;
++    };
++    struct strided_token {
++        strided_id selected[2];
++        int32_t padding[2];
++    };
++
++    const strided_token ids[] = {
++        {{{-1, 11}, {4, 12}}, {13, 14}},
++        {{{ 2, 21}, {2, 22}}, {23, 24}},
++    };
++
++    telemetry.observe_ids(
++        LLAMA_MOE_ACTIVATION_PHASE_PREFILL,
++        2,
++        4,
++        &ids[0].selected[0].id,
++        2,
++        2,
++        sizeof(strided_id),
++        sizeof(strided_token));
++
++    const auto & snapshot = telemetry.snapshot(LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
++    require(snapshot.counts[2 * 4 + 2] == 2);
++    require(snapshot.tokens_per_layer[2] == 2);
++    require(snapshot.n_invalid_expert_ids == 2);
++
++    const int32_t invalid_layer_ids[] = { 0, 1 };
++    telemetry.observe_ids(
++        LLAMA_MOE_ACTIVATION_PHASE_PREFILL,
++        5,
++        4,
++        invalid_layer_ids,
++        2,
++        1,
++        sizeof(int32_t),
++        2 * sizeof(int32_t));
++    require(snapshot.n_invalid_expert_ids == 4);
++}
++
++static void test_reset_lifetime_and_mode() {
++    llama_moe_activation_telemetry first(2, 4, 2, 4);
++    llama_moe_activation_telemetry second(2, 4, 2, 4);
++
++    require(first.resolve_phase(8) == LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
++    require(first.resolve_phase(1) == LLAMA_MOE_ACTIVATION_PHASE_DECODE);
++    first.set_phase(LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
++    require(first.resolve_phase(1) == LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
++
++    const int32_t ids[] = { 1, 1 };
++    first.observe_ids(
++        LLAMA_MOE_ACTIVATION_PHASE_PREFILL,
++        0,
++        4,
++        ids,
++        2,
++        1,
++        sizeof(int32_t),
++        2 * sizeof(int32_t));
++
++    require(first.snapshot(LLAMA_MOE_ACTIVATION_PHASE_PREFILL).counts[1] == 2);
++    require(second.snapshot(LLAMA_MOE_ACTIVATION_PHASE_PREFILL).counts[1] == 0);
++
++    first.reset();
++    const auto & reset = first.snapshot(LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
++    require(reset.counts[1] == 0);
++    require(reset.tokens_per_layer[0] == 0);
++    require(reset.n_router_observations == 0);
++    require(reset.n_invalid_expert_ids == 0);
++}
++
++static void test_public_default_is_disabled() {
++    const llama_context_params params = llama_context_default_params();
++    require(!params.moe_activation_trace);
++}
++
++int main() {
++    test_exact_counts_and_phase_isolation();
++    test_strides_and_invalid_ids();
++    test_reset_lifetime_and_mode();
++    test_public_default_is_disabled();
++    return 0;
++}
+diff --git a/tools/completion/completion.cpp b/tools/completion/completion.cpp
+index 6747558fc..0dae7ffdc 100644
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -151,6 +151,11 @@ int llama_completion(int argc, char ** argv) {
+         return 1;
+     }
+ 
++    if (!params.moe_activation_trace_path.empty()) {
++        llama_moe_activation_trace_reset(ctx);
++        llama_moe_activation_trace_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_AUTO);
++    }
++
+     llama_memory_t mem = llama_get_memory(ctx);
+     const llama_vocab * vocab = llama_model_get_vocab(model);
+ 
+@@ -989,6 +994,12 @@ int llama_completion(int argc, char ** argv) {
+     }
+ 
+     LOG("\n\n");
++    if (!params.moe_activation_trace_path.empty() &&
++            !common_moe_activation_trace_write(ctx, params.moe_activation_trace_path)) {
++        LOG_ERR("%s: failed to save MoE activation trace to %s\n",
++            __func__, params.moe_activation_trace_path.c_str());
++        return 1;
++    }
+     common_perf_print(ctx, smpl);
+ 
+     llama_backend_free();

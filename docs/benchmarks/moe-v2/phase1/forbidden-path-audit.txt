@@ -1,0 +1,12 @@
+Added generic eval callback or callback page fault lines:
+
+Added n_ubatch assignments:
+
+Telemetry synchronization sites:
+src/llama-context.cpp:687:    ggml_backend_sched_synchronize(sched.get());
+src/llama-context.cpp:1380:            ggml_backend_sched_synchronize(sched.get());
+src/llama-moe-telemetry.cpp:132:            ggml_backend_synchronize(group.backend);
+
+Mutable static or singleton candidates in telemetry implementation:
+
+EAMC, slot, prefetch, SSD, or manifest additions in Phase 1 implementation:

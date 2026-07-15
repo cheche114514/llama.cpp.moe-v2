@@ -1,6 +1,6 @@
 # MoE Offload v2 Progress
 
-Last updated: 2026-07-14 UTC
+Last updated: 2026-07-15 UTC
 
 This document is the authoritative completion record for the v2 worktree. A
 phase is complete only after its implementation, required tests, raw results,
@@ -54,7 +54,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
 | Phase | State | Gate evidence |
 | --- | --- | --- |
 | 0 - frozen Stock baseline | COMPLETE | Fixed commit/tag; CUDA Stock build 681/681; merged CTest gate 45/45; golden logits; three-run benchmark and deterministic CLI evidence |
-| 1 - router activation trace | NOT STARTED | Phase 0 must pass first |
+| 1 - router activation trace | COMPLETE | Build 684/684; CTest 46/46; trace, golden, and performance gates passed |
 | 2 - strict manifest and HostRamStore | NOT STARTED | Phase 1 must pass first |
 | 3 - static GPU slots and page table | NOT STARTED | Phase 2 must pass first |
 | 4 - event-ticket LRU demand load | NOT STARTED | Phase 3 must pass first |
@@ -145,6 +145,88 @@ The Phase 0 source is identical to fixed upstream. The original GGUF is the
 only model used for Stock. `n_ubatch` remains 512. No v1 patch, EAMC corpus,
 SSD path, generic eval callback, or offload runtime is present. The Phase 0 Git
 commit is the commit containing this record.
+
+## Phase 1 record
+
+### Completed scope
+
+Phase 1 adds only opt-in router activation telemetry. It exposes exact
+per-layer expert token counts from the router's final top-k IDs while leaving
+expert placement and computation unchanged.
+
+The Phase 1 gate establishes:
+
+- Telemetry is disabled by default and disabled mode does not allocate trace
+  state, add graph outputs, copy router IDs, or change scheduling.
+- Every selected top-k ID contributes one count. Repeated selections across
+  tokens are counted; the trace is not a deduplicated expert set.
+- Prefill and decode records are explicitly distinguished by execution mode.
+  Prefill counts never enter a decode request matrix or any EAMC corpus.
+- Router data is associated with the owning context/model and concrete
+  backend. No process-global singleton or static mutable trace state exists.
+- The production trace path does not use the generic graph eval callback and
+  does not introduce a backend/device synchronization at each MoE layer.
+- Trace output is bounded and written outside the per-layer execution path.
+- Unit tests cover exact counts, duplicate IDs, invalid IDs, reset/lifetime,
+  and prefill/decode separation.
+- The target CUDA model produces a valid `L x E` trace with each observed row
+  summing to `n_tokens * top_k`.
+- Telemetry-disabled Patched-off matches Phase 0 Stock golden logits and is
+  measured with the same pp512/tg128 benchmark contract.
+
+### Phase 1 implementation and evidence
+
+The implementation is context-owned and opt-in. It records the final
+`selected_experts` IDs consumed by each MoE layer, retains both a strided
+top-k view and its argsort backing tensor as graph outputs, and captures IDs
+after graph submission. CUDA uses a per-context host buffer and stride-aware
+asynchronous 2D D2H. Non-async backends synchronize once per backend group and
+ubatch. Counts are accumulated at normal context synchronization and exported
+later as separate prefill and decode `L x E` matrices.
+
+Changed source and test files:
+
+- `include/llama.h`, `src/llama-cparams.h`
+- `src/llama-context.{h,cpp}`, `src/llama-graph.{h,cpp}`
+- `src/llama-moe-telemetry.{h,cpp}`
+- `common/{arg.cpp,common.cpp,common.h}`
+- `examples/debug/debug.cpp`, `tools/completion/completion.cpp`
+- `tests/test-moe-telemetry.cpp`, `tests/CMakeLists.txt`, `src/CMakeLists.txt`
+- `docs/architecture.md`, `docs/integration-map.md`
+
+Gate commands were run inside `llama-moe-v2-dev` from `/workspace`:
+
+```sh
+scripts/moe-v2/phase1-build.sh
+scripts/moe-v2/phase1-test.sh
+scripts/moe-v2/phase1-run.sh
+scripts/moe-v2/phase1-finalize.sh
+scripts/moe-v2/phase1-audit.sh
+```
+
+The CUDA Release build completed 684/684 targets. The dedicated telemetry test
+passed 1/1 and the main CTest label passed 46/46 (including 1424.68 seconds
+for `test-backend-ops`; total CTest wall time 1521.25 seconds). The target
+Qwen3.6-35B-A3B-UD-Q4_K_M model produced 40 prefill router observations and
+280 decode router observations across 40 layers, with 256 experts and top-k 8.
+Every row has zero invalid IDs and sums to `tokens_per_layer * 8`; the
+prefill/decode token counts are 21 and 7 respectively for this fixed prompt.
+
+Telemetry-disabled Patched-off and telemetry-on logits, text, prompt, and
+token artifacts are byte-identical to Phase 0 Stock. The logits SHA-256 is
+`d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff`.
+Patched-off pp512 is 5122.966069 tok/s versus Stock 5130.822847
+(-0.153129%); tg128 is 157.727661 tok/s versus 157.730140 (-0.001572%).
+Both remain within the 2% regression gate. Exact raw outputs, checksums,
+commands, and validation files are in
+`docs/benchmarks/moe-v2/phase1/phase1-summary.md` and the files beside it.
+
+Phase 1 intentionally does not add a manifest, HostRamStore, GPU slots,
+demand loading, expert waves, transfer overlap, EAMC, prefetch, SSD I/O, or
+sidecar persistence. Prefill telemetry remains observation-only. Decode EAM
+request lifecycle and all eviction/prefetch behavior remain future phases.
+
+The independent Phase 1 commit is the commit that records this section.
 
 ## Design corrections applied to the source documents
 

@@ -1,0 +1,25 @@
+ common/arg.cpp                    |   7 +
+ common/common.cpp                 |  58 ++++++++
+ common/common.h                   |   2 +
+ docs/architecture.md              |  33 +++++
+ docs/integration-map.md           |  26 ++++
+ docs/v2-progress.md               |  86 +++++++++++-
+ examples/debug/debug.cpp          |  12 ++
+ include/llama.h                   |  35 +++++
+ scripts/moe-v2/phase1-audit.sh    |  34 +++++
+ scripts/moe-v2/phase1-build.sh    |  60 +++++++++
+ scripts/moe-v2/phase1-finalize.sh |  83 ++++++++++++
+ scripts/moe-v2/phase1-run.sh      | 138 +++++++++++++++++++
+ scripts/moe-v2/phase1-test.sh     |  29 ++++
+ src/CMakeLists.txt                |   1 +
+ src/llama-context.cpp             | 123 +++++++++++++++++
+ src/llama-context.h               |  13 ++
+ src/llama-cparams.h               |   1 +
+ src/llama-graph.cpp               |  15 +++
+ src/llama-graph.h                 |  11 ++
+ src/llama-moe-telemetry.cpp       | 273 ++++++++++++++++++++++++++++++++++++++
+ src/llama-moe-telemetry.h         |  90 +++++++++++++
+ tests/CMakeLists.txt              |   3 +
+ tests/test-moe-telemetry.cpp      | 144 ++++++++++++++++++++
+ tools/completion/completion.cpp   |  11 ++
+ 24 files changed, 1286 insertions(+), 2 deletions(-)

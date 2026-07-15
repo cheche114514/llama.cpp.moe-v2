@@ -1,0 +1,4 @@
+.bin: Stock == Patched-off == telemetry-on
+.txt: Stock == Patched-off == telemetry-on
+-prompt.txt: Stock == Patched-off == telemetry-on
+-tokens.bin: Stock == Patched-off == telemetry-on

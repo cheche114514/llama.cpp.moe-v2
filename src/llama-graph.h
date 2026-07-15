@@ -788,6 +788,12 @@ struct llm_graph_fused_node {
     int il;
 };
 
+struct llm_graph_moe_router {
+    ggml_tensor * tensor;
+    int32_t layer;
+    int32_t n_expert;
+};
+
 class llm_graph_result {
 public:
     llm_graph_result(int64_t max_nodes);
@@ -825,6 +831,10 @@ public:
 
     const std::vector<llm_graph_fused_node> & get_fused_nodes() const { return fused_nodes; }
 
+    void add_moe_router(llm_graph_moe_router router);
+
+    const std::vector<llm_graph_moe_router> & get_moe_routers() const { return moe_routers; }
+
     void set_params(const llm_graph_params & params);
 
     // important graph nodes
@@ -844,6 +854,7 @@ public:
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
+    std::vector<llm_graph_moe_router> moe_routers;
 
     ggml_context_ptr ctx_compute;
 

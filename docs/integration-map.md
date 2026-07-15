@@ -143,3 +143,29 @@ v1 patterns:
 
 Probe results must be saved as raw Phase artifacts before an integration choice
 is marked as complete.
+
+## Phase 1 integrated observation path
+
+Phase 1 adds no scheduler callback and does not modify `ggml-backend.cpp`.
+Instead, it uses the following narrow extension points:
+
+| Area | Phase 1 location | Implemented behavior |
+| --- | --- | --- |
+| Typed opt-in | `include/llama.h`, `src/llama-cparams.h` | Default-disabled context flag plus phase/reset/snapshot API |
+| Exact router boundary | `src/llama-graph.cpp:1912-1928` | Registers the final IDs actually consumed by routed expert operations |
+| Output lifetime | `llm_graph_result::set_outputs` | Retains both the strided top-k view and its full argsort `view_src` |
+| Backend ownership | `src/llama-moe-telemetry.cpp` | Resolves each router tensor's concrete scheduler backend and groups copies by backend |
+| CUDA capture | `src/llama-moe-telemetry.cpp` | Uses device host buffers and stride-aware async 2D D2H after graph submission |
+| Completion boundary | `llama_context::synchronize` | Accumulates pending IDs only after normal scheduler completion |
+| Bounded export | `common_moe_activation_trace_write` | Writes separate prefill/decode token-count matrices outside layer execution |
+
+The target Qwen3.6 model uses a top-k view with `nb[1]` inherited from a
+256-wide argsort tensor. A diagnostic that protected only the view produced
+overwritten rows. Protecting its `view_src` made all 40 layer rows satisfy
+`sum(counts) = n_tokens * top_k`; this is now covered by the model gate and is
+an invariant for later RouterBridge work.
+
+Phase 1 deliberately copies the complete `[top_k, n_tokens]` ID output because
+it is an observation phase. Phase 5 will add device-side active-expert
+compaction/counts for prefill planning. Phase 4 and later cannot turn this
+telemetry output into a generic callback page-fault mechanism.

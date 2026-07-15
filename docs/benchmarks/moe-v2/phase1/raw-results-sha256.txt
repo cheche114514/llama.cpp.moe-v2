@@ -1,0 +1,3 @@
+82058bf3359da491dfc80e9fe9dac58d9864fed32fb9dd03bcf8ae1254578993  docs/benchmarks/moe-v2/phase1/prefill-trace.json
+62d8723a0d1cdb22ee7c583d08cbdadf6710e4eb2ae8a3382cd1d35af036ee42  docs/benchmarks/moe-v2/phase1/prefill-decode-trace.json
+cc4706f87f11194b1b35cf040747cdb1bb7a9cfc59b0a37e24f5ced93a61f705  docs/benchmarks/moe-v2/phase1/patched-off-bench.json

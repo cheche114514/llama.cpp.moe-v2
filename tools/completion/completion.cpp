@@ -151,6 +151,11 @@ int llama_completion(int argc, char ** argv) {
         return 1;
     }
 
+    if (!params.moe_activation_trace_path.empty()) {
+        llama_moe_activation_trace_reset(ctx);
+        llama_moe_activation_trace_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_AUTO);
+    }
+
     llama_memory_t mem = llama_get_memory(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -989,6 +994,12 @@ int llama_completion(int argc, char ** argv) {
     }
 
     LOG("\n\n");
+    if (!params.moe_activation_trace_path.empty() &&
+            !common_moe_activation_trace_write(ctx, params.moe_activation_trace_path)) {
+        LOG_ERR("%s: failed to save MoE activation trace to %s\n",
+            __func__, params.moe_activation_trace_path.c_str());
+        return 1;
+    }
     common_perf_print(ctx, smpl);
 
     llama_backend_free();
