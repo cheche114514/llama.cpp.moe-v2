@@ -1,0 +1,6 @@
+[1/2] Building CXX object tests/CMakeFiles/test-moe-store.dir/test-moe-store.cpp.o
+[2/2] Linking CXX executable bin/test-moe-store
+
+real	0m1.669s
+user	0m1.464s
+sys	0m0.205s

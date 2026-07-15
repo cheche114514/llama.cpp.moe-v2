@@ -1,0 +1,9 @@
+mode=repack
+store=build-phase2-data/Qwen3.6-35B-A3B-UD-Q4_K_M.moev2
+architecture=qwen35moe layers=40 experts=256 top_k=8 entries=30720
+alignment=4096 data_offset=9834496 file_size=19578359808 host_bytes=19578359808
+source_sha256=ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61
+entries_sha256=af7bb037c558d2e5fefad5dc0b2d6cf21a0f9bf9f058231036028655cdba6fca
+entry_types=q4_K:20480,q5_K:9472,q6_K:768
+entry_kinds=gate:10240,up:10240,down:10240
+source_round_trip_samples=256

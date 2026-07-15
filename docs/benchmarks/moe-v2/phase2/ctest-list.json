@@ -1,0 +1,2279 @@
+{
+  "backtraceGraph" : 
+  {
+    "commands" : 
+    [
+      "add_test",
+      "llama_test",
+      "llama_test_cmd",
+      "llama_build_and_test"
+    ],
+    "files" : 
+    [
+      "/workspace/tests/CMakeLists.txt",
+      "/workspace/examples/eval-callback/CMakeLists.txt"
+    ],
+    "nodes" : 
+    [
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 122,
+        "parent" : 0
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 1
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 123,
+        "parent" : 3
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 4
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 124,
+        "parent" : 6
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 7
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 125,
+        "parent" : 9
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 10
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 126,
+        "parent" : 12
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 13
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 127,
+        "parent" : 15
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 16
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 128,
+        "parent" : 18
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 19
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 129,
+        "parent" : 21
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 22
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 130,
+        "parent" : 24
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 25
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 131,
+        "parent" : 27
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 28
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 132,
+        "parent" : 30
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 31
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 133,
+        "parent" : 33
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 34
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 134,
+        "parent" : 36
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 37
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 135,
+        "parent" : 39
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 40
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 136,
+        "parent" : 42
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 43
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 2,
+        "file" : 0,
+        "line" : 139,
+        "parent" : 45
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 68,
+        "parent" : 46
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 153,
+        "parent" : 48
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 49
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 154,
+        "parent" : 51
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 52
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 155,
+        "parent" : 54
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 55
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 156,
+        "parent" : 57
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 58
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 157,
+        "parent" : 60
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 61
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 158,
+        "parent" : 63
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 64
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 159,
+        "parent" : 66
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 67
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 164,
+        "parent" : 69
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 70
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 190,
+        "parent" : 72
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 73
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 195,
+        "parent" : 75
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 76
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 198,
+        "parent" : 78
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 79
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 201,
+        "parent" : 81
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 82
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 204,
+        "parent" : 84
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 85
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 205,
+        "parent" : 87
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 88
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 206,
+        "parent" : 90
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 91
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 207,
+        "parent" : 93
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 94
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 208,
+        "parent" : 96
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 97
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 209,
+        "parent" : 99
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 100
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 210,
+        "parent" : 102
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 103
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 231,
+        "parent" : 105
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 239,
+        "parent" : 107
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 108
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 242,
+        "parent" : 110
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 111
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 246,
+        "parent" : 113
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 114
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 248,
+        "parent" : 116
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 117
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 250,
+        "parent" : 119
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 120
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 251,
+        "parent" : 122
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 123
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 252,
+        "parent" : 125
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 126
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 256,
+        "parent" : 128
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 129
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 259,
+        "parent" : 131
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 132
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 263,
+        "parent" : 134
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 135
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 268,
+        "parent" : 137
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 138
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 269,
+        "parent" : 140
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 141
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 270,
+        "parent" : 143
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 144
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 271,
+        "parent" : 146
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 147
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 272,
+        "parent" : 149
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 150
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 277,
+        "parent" : 152
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 153
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 292,
+        "parent" : 155
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 40,
+        "parent" : 156
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 295,
+        "parent" : 158
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 159
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 309,
+        "parent" : 161
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 162
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 3,
+        "file" : 0,
+        "line" : 312,
+        "parent" : 164
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 110,
+        "parent" : 165
+      },
+      {
+        "file" : 1
+      },
+      {
+        "command" : 0,
+        "file" : 1,
+        "line" : 17,
+        "parent" : 167
+      },
+      {
+        "file" : 1
+      },
+      {
+        "command" : 0,
+        "file" : 1,
+        "line" : 24,
+        "parent" : 169
+      }
+    ]
+  },
+  "kind" : "ctestInfo",
+  "tests" : 
+  [
+    {
+      "backtrace" : 2,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-bert-bge.gguf"
+      ],
+      "name" : "test-tokenizer-0-bert-bge",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 5,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-command-r.gguf"
+      ],
+      "name" : "test-tokenizer-0-command-r",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 8,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-deepseek-coder.gguf"
+      ],
+      "name" : "test-tokenizer-0-deepseek-coder",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 11,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-deepseek-llm.gguf"
+      ],
+      "name" : "test-tokenizer-0-deepseek-llm",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 14,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-falcon.gguf"
+      ],
+      "name" : "test-tokenizer-0-falcon",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 17,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-gemma-4.gguf"
+      ],
+      "name" : "test-tokenizer-0-gemma-4",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 20,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-gpt-2.gguf"
+      ],
+      "name" : "test-tokenizer-0-gpt-2",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 23,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-llama-bpe.gguf"
+      ],
+      "name" : "test-tokenizer-0-llama-bpe",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 26,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-llama-spm.gguf"
+      ],
+      "name" : "test-tokenizer-0-llama-spm",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 29,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-mpt.gguf"
+      ],
+      "name" : "test-tokenizer-0-mpt",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 32,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-phi-3.gguf"
+      ],
+      "name" : "test-tokenizer-0-phi-3",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 35,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-qwen2.gguf"
+      ],
+      "name" : "test-tokenizer-0-qwen2",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 38,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-qwen35.gguf"
+      ],
+      "name" : "test-tokenizer-0-qwen35",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 41,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-refact.gguf"
+      ],
+      "name" : "test-tokenizer-0-refact",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 44,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-0",
+        "/workspace/models/ggml-vocab-starcoder.gguf"
+      ],
+      "name" : "test-tokenizer-0-starcoder",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 47,
+      "command" : 
+      [
+        "/workspace/tests/test-tokenizers-repo.sh",
+        "https://huggingface.co/ggml-org/vocabs",
+        "/workspace/models/ggml-vocabs"
+      ],
+      "name" : "test-tokenizers-ggml-vocabs",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "/workspace/build-phase2/bin"
+        }
+      ]
+    },
+    {
+      "backtrace" : 50,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-sampling"
+      ],
+      "name" : "test-sampling",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 53,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-reasoning-budget"
+      ],
+      "name" : "test-reasoning-budget",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 56,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-grammar-parser"
+      ],
+      "name" : "test-grammar-parser",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 59,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-grammar-integration"
+      ],
+      "name" : "test-grammar-integration",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 62,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-llama-grammar"
+      ],
+      "name" : "test-llama-grammar",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 65,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-batch-alloc"
+      ],
+      "name" : "test-batch-alloc",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 68,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-chat"
+      ],
+      "name" : "test-chat",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "/workspace"
+        }
+      ]
+    },
+    {
+      "backtrace" : 71,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-json-schema-to-grammar"
+      ],
+      "name" : "test-json-schema-to-grammar",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "/workspace"
+        }
+      ]
+    },
+    {
+      "backtrace" : 74,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-tokenizer-1-spm",
+        "/workspace/models/ggml-vocab-llama-spm.gguf"
+      ],
+      "name" : "test-tokenizer-1-llama-spm",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 77,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-llama-archs"
+      ],
+      "name" : "test-llama-archs",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 80,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-chat-peg-parser"
+      ],
+      "name" : "test-chat-peg-parser",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 83,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-moe-telemetry"
+      ],
+      "name" : "test-moe-telemetry",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 86,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-moe-store"
+      ],
+      "name" : "test-moe-store",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 89,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-jinja"
+      ],
+      "name" : "test-jinja",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 92,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-jinja",
+        "-py"
+      ],
+      "name" : "test-jinja-py",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "python"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 95,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-chat-auto-parser"
+      ],
+      "name" : "test-chat-auto-parser",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "/workspace"
+        }
+      ]
+    },
+    {
+      "backtrace" : 98,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-chat-template"
+      ],
+      "name" : "test-chat-template",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 101,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-log"
+      ],
+      "name" : "test-log",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 104,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-peg-parser"
+      ],
+      "name" : "test-peg-parser",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 106,
+      "command" : 
+      [
+        "/usr/bin/cmake",
+        "-DDEST=/workspace/build-phase2/tinyllamas/stories15M-q4_0.gguf",
+        "-DNAME=tinyllamas/stories15M-q4_0.gguf",
+        "-DHASH=SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739",
+        "-P",
+        "/workspace/cmake/download-models.cmake"
+      ],
+      "name" : "test-download-model",
+      "properties" : 
+      [
+        {
+          "name" : "FIXTURES_SETUP",
+          "value" : 
+          [
+            "test-download-model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "/workspace/build-phase2/tests"
+        }
+      ]
+    },
+    {
+      "backtrace" : 109,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-thread-safety",
+        "-m",
+        "/workspace/build-phase2/tinyllamas/stories15M-q4_0.gguf",
+        "-ngl",
+        "99",
+        "-p",
+        "The meaning of life is",
+        "-n",
+        "128",
+        "-c",
+        "256",
+        "-ub",
+        "32",
+        "-np",
+        "4",
+        "-t",
+        "2"
+      ],
+      "name" : "test-thread-safety",
+      "properties" : 
+      [
+        {
+          "name" : "DEPENDS",
+          "value" : 
+          [
+            "test-download-model"
+          ]
+        },
+        {
+          "name" : "FIXTURES_REQUIRED",
+          "value" : 
+          [
+            "test-download-model"
+          ]
+        },
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 112,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-arg-parser"
+      ],
+      "name" : "test-arg-parser",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 115,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-opt"
+      ],
+      "name" : "test-opt",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 118,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-backend-ops"
+      ],
+      "name" : "test-backend-ops",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 121,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-model-load-cancel"
+      ],
+      "name" : "test-model-load-cancel",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 124,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-autorelease"
+      ],
+      "name" : "test-autorelease",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 127,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-backend-sampler"
+      ],
+      "name" : "test-backend-sampler",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 130,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-state-restore-fragmented",
+        "-m",
+        "/workspace/build-phase2/tinyllamas/stories15M-q4_0.gguf"
+      ],
+      "name" : "test-state-restore-fragmented",
+      "properties" : 
+      [
+        {
+          "name" : "DEPENDS",
+          "value" : 
+          [
+            "test-download-model"
+          ]
+        },
+        {
+          "name" : "FIXTURES_REQUIRED",
+          "value" : 
+          [
+            "test-download-model"
+          ]
+        },
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 133,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-recurrent-state-rollback",
+        "-m",
+        "/workspace/build-phase2/tinyllamas/stories15M-q4_0.gguf"
+      ],
+      "name" : "test-recurrent-state-rollback",
+      "properties" : 
+      [
+        {
+          "name" : "DEPENDS",
+          "value" : 
+          [
+            "test-download-model"
+          ]
+        },
+        {
+          "name" : "FIXTURES_REQUIRED",
+          "value" : 
+          [
+            "test-download-model"
+          ]
+        },
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 136,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-save-load-state",
+        "-m",
+        "/workspace/build-phase2/tinyllamas/stories15M-q4_0.gguf"
+      ],
+      "name" : "test-save-load-state",
+      "properties" : 
+      [
+        {
+          "name" : "DEPENDS",
+          "value" : 
+          [
+            "test-download-model"
+          ]
+        },
+        {
+          "name" : "FIXTURES_REQUIRED",
+          "value" : 
+          [
+            "test-download-model"
+          ]
+        },
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 139,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-barrier"
+      ],
+      "name" : "test-barrier",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 142,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-quantize-fns"
+      ],
+      "name" : "test-quantize-fns",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 145,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-quantize-perf"
+      ],
+      "name" : "test-quantize-perf",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 148,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-rope"
+      ],
+      "name" : "test-rope",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 151,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-col2im-1d"
+      ],
+      "name" : "test-col2im-1d",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 154,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-mtmd-c-api"
+      ],
+      "name" : "test-mtmd-c-api",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 157,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-gguf-model-data"
+      ],
+      "name" : "test-gguf-model-data",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 160,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-quant-type-selection"
+      ],
+      "name" : "test-quant-type-selection",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 163,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-gguf"
+      ],
+      "name" : "test-gguf",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 166,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/test-alloc"
+      ],
+      "name" : "test-alloc",
+      "properties" : 
+      [
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "main"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "."
+        }
+      ]
+    },
+    {
+      "backtrace" : 168,
+      "command" : 
+      [
+        "/usr/bin/cmake",
+        "-DDEST=/workspace/build-phase2/tinyllamas/stories15M-q4_0.gguf",
+        "-DNAME=tinyllamas/stories15M-q4_0.gguf",
+        "-DHASH=SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739",
+        "-P",
+        "/workspace/cmake/download-models.cmake"
+      ],
+      "name" : "test-eval-callback-download-model",
+      "properties" : 
+      [
+        {
+          "name" : "FIXTURES_SETUP",
+          "value" : 
+          [
+            "test-eval-callback-download-model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "/workspace/build-phase2/examples/eval-callback"
+        }
+      ]
+    },
+    {
+      "backtrace" : 170,
+      "command" : 
+      [
+        "/workspace/build-phase2/bin/llama-eval-callback",
+        "-m",
+        "/workspace/build-phase2/tinyllamas/stories15M-q4_0.gguf",
+        "--prompt",
+        "hello",
+        "--seed",
+        "42",
+        "-ngl",
+        "0"
+      ],
+      "name" : "test-eval-callback",
+      "properties" : 
+      [
+        {
+          "name" : "DEPENDS",
+          "value" : 
+          [
+            "test-eval-callback-download-model"
+          ]
+        },
+        {
+          "name" : "FIXTURES_REQUIRED",
+          "value" : 
+          [
+            "test-eval-callback-download-model"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "/workspace/build-phase2/examples/eval-callback"
+        }
+      ]
+    }
+  ],
+  "version" : 
+  {
+    "major" : 1,
+    "minor" : 0
+  }
+}

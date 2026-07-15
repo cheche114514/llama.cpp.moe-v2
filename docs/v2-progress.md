@@ -55,7 +55,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
 | --- | --- | --- |
 | 0 - frozen Stock baseline | COMPLETE | Fixed commit/tag; CUDA Stock build 681/681; merged CTest gate 45/45; golden logits; three-run benchmark and deterministic CLI evidence |
 | 1 - router activation trace | COMPLETE | Build 684/684; CTest 46/46; trace, golden, and performance gates passed |
-| 2 - strict manifest and HostRamStore | NOT STARTED | Phase 1 must pass first |
+| 2 - strict manifest and HostRamStore | COMPLETE | Build 689/689; CTest 47/47; sanitizer, corruption, target repack, golden, and performance gates passed |
 | 3 - static GPU slots and page table | NOT STARTED | Phase 2 must pass first |
 | 4 - event-ticket LRU demand load | NOT STARTED | Phase 3 must pass first |
 | 5 - prefill expert waves | NOT STARTED | Phase 4 must pass first |
@@ -227,6 +227,98 @@ sidecar persistence. Prefill telemetry remains observation-only. Decode EAM
 request lifecycle and all eviction/prefetch behavior remain future phases.
 
 The independent Phase 1 commit is the commit that records this section.
+
+## Phase 2 record
+
+### Completed scope
+
+Phase 2 implements storage correctness only. It adds an offline repack tool,
+a strict embedded manifest, and an ordinary-DRAM HostRamStore. It does not
+change model tensor placement or execute from the store.
+
+The Phase 2 format and ownership invariants are:
+
+- The source is the original GGUF. Input directories and model files remain
+  read-only.
+- Every routed expert slice is keyed by `(layer, expert, kind)` and is
+  physically copied into its own aligned range. Accepted layouts are either
+  `gate + up + down` or `gate_up + down`; incomplete or mixed layers fail.
+- The manifest records magic, schema version, endian marker, architecture,
+  layer/expert dimensions, source model SHA-256, source tensor identity,
+  dtype, full tensor shape/stride, source/store offsets, length, alignment,
+  and per-slice SHA-256.
+- Header/table sizes, integer ranges, quantization block layout, duplicate
+  keys, missing experts, range overlap, alignment, file size, manifest hash,
+  model fingerprint, and slice checksums are validated before access.
+- HostRamStore owns one exact-size ordinary host allocation. It is an object
+  with explicit lifetime, not a process-global singleton, and it never pins
+  the full expert store.
+- Direct I/O may be used only for the initial bounded file-to-DRAM load through
+  the existing llama file abstraction. Phase 2 adds no SSD tier, worker,
+  H2D, GPU slot, page table, eviction, prefetch, or EAMC behavior.
+- Default inference does not construct or query the store. Patched-off must
+  remain functionally and performance equivalent to Phase 0 Stock.
+
+The target gate covers Q4_K, Q5_K, and Q6_K separate expert tensors from
+Qwen3.6-35B-A3B, plus a synthetic fused `gate_up + down` layout. Tests must
+include exact repack/store/source round-trip and deliberate corruption of
+magic, version, endian, fingerprint, alignment, ranges, manifest table,
+payload checksum, truncation, missing kind, and inconsistent expert counts.
+
+Completion requires the CUDA Release build, all Phase 2 unit/fault tests, a
+real target-model repack and sampled byte-for-byte source comparison, main
+CTest, Stock golden parity, the disabled-path performance gate, raw evidence,
+and one independent Phase 2 Git commit.
+
+### Phase 2 implementation and evidence
+
+The implementation is standalone and explicit-lifetime. It adds a physically
+repacked expert store with an embedded strict manifest, an ordinary-DRAM
+HostRamStore, and an offline repack/verification tool. Default model loading
+and inference do not construct or query the store.
+
+Changed source and test files:
+
+- `src/llama-moe-store.{h,cpp}`, `src/CMakeLists.txt`
+- `tools/moe-repack/{CMakeLists.txt,main.cpp}`, `tools/CMakeLists.txt`
+- `tests/test-moe-store.cpp`, `tests/CMakeLists.txt`
+- `docs/architecture.md`, `docs/integration-map.md`
+
+Gate commands were run inside `llama-moe-v2-dev` from `/workspace`:
+
+```sh
+scripts/moe-v2/phase2-build.sh
+scripts/moe-v2/phase2-test.sh
+scripts/moe-v2/phase2-sanitize.sh
+scripts/moe-v2/phase2-repack.sh
+scripts/moe-v2/phase2-run.sh
+scripts/moe-v2/phase2-finalize.sh
+scripts/moe-v2/phase2-audit.sh
+```
+
+The CUDA Release build completed 689/689 targets. The dedicated Phase 1/2
+tests passed 2/2; the final zero-layer fault-test rebuild and rerun passed 1/1;
+ASan+UBSan passed 1/1; and the main CTest label passed 47/47. The real target
+repack produced 30,720 independently aligned slices in a 19,578,359,808-byte
+store. Its SHA-256 is
+`7c4f01d63cc5b8f2b215557488694d9ca509e2f0424b7211a961be02816280a0`.
+All 256 deterministic source byte comparisons passed in both buffered repack
+and direct-I/O verification.
+
+Patched-off logits, text, prompt, and tokens are byte-identical to Phase 0
+Stock. The logits SHA-256 remains
+`d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff`.
+Patched-off pp512 is 5131.879858 tok/s versus Stock 5130.822847
+(+0.020601%); tg128 is 158.090912 tok/s versus 157.730140 (+0.228727%).
+Both pass the 2% disabled-path regression gate.
+
+Exact commands, raw outputs, checksums, fault tests, and derived results are in
+`docs/benchmarks/moe-v2/phase2/phase2-summary.md` and the files beside it.
+Phase 2 intentionally makes no claim about GPU slots, runtime H2D, demand
+loading, eviction, expert waves, overlap, EAMC, prefetch, or SSD behavior.
+Those remain blocked by their later phase gates.
+
+The independent Phase 2 commit is the commit that records this section.
 
 ## Design corrections applied to the source documents
 

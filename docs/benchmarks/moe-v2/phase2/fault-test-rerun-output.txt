@@ -1,0 +1,11 @@
+Internal ctest changing into directory: /workspace/build-phase2
+Test project /workspace/build-phase2
+    Start 29: test-moe-store
+1/1 Test #29: test-moe-store ...................   Passed    0.13 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Label Time Summary:
+main    =   0.13 sec*proc (1 test)
+
+Total Test time (real) =   0.14 sec

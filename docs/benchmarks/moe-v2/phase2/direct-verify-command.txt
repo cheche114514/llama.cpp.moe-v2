@@ -1,0 +1,1 @@
+build-phase2/bin/llama-moe-repack --model /models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --verify-store build-phase2-data/Qwen3.6-35B-A3B-UD-Q4_K_M.moev2 --verify-samples 256 --direct-io 

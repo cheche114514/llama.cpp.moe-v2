@@ -1,0 +1,19 @@
+ docs/architecture.md              |   39 ++
+ docs/integration-map.md           |   27 +
+ docs/v2-progress.md               |   94 +++-
+ scripts/moe-v2/phase2-audit.sh    |   38 ++
+ scripts/moe-v2/phase2-build.sh    |   61 +++
+ scripts/moe-v2/phase2-finalize.sh |   62 +++
+ scripts/moe-v2/phase2-repack.sh   |   53 ++
+ scripts/moe-v2/phase2-run.sh      |   87 ++++
+ scripts/moe-v2/phase2-sanitize.sh |   53 ++
+ scripts/moe-v2/phase2-test.sh     |   29 ++
+ src/CMakeLists.txt                |    1 +
+ src/llama-moe-store.cpp           | 1036 +++++++++++++++++++++++++++++++++++++
+ src/llama-moe-store.h             |   99 ++++
+ tests/CMakeLists.txt              |    3 +
+ tests/test-moe-store.cpp          |  325 ++++++++++++
+ tools/CMakeLists.txt              |    1 +
+ tools/moe-repack/CMakeLists.txt   |    9 +
+ tools/moe-repack/main.cpp         |  132 +++++
+ 18 files changed, 2148 insertions(+), 1 deletion(-)

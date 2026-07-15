@@ -1,0 +1,11 @@
+Added generic eval callback or callback page-fault lines:
+
+Added n_ubatch assignments:
+
+Backend/device synchronization in Phase 2 implementation:
+
+Mutable singleton/runtime candidates in Phase 2 implementation:
+
+GPU slot, EAMC, prefetch, or SSD implementation in Phase 2 source:
+
+Pinned full-store allocation candidates:

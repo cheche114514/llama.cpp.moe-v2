@@ -1,0 +1,1 @@
+ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build-phase2-sanitize -R \^test-moe-store\$ --output-on-failure 

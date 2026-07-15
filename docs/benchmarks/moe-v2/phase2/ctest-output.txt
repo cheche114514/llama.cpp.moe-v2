@@ -1,0 +1,107 @@
+Internal ctest changing into directory: /workspace/build-phase2
+Test project /workspace/build-phase2
+      Start  1: test-tokenizer-0-bert-bge
+ 1/47 Test  #1: test-tokenizer-0-bert-bge .........   Passed    2.40 sec
+      Start  2: test-tokenizer-0-command-r
+ 2/47 Test  #2: test-tokenizer-0-command-r ........   Passed    2.99 sec
+      Start  3: test-tokenizer-0-deepseek-coder
+ 3/47 Test  #3: test-tokenizer-0-deepseek-coder ...   Passed    2.39 sec
+      Start  4: test-tokenizer-0-deepseek-llm
+ 4/47 Test  #4: test-tokenizer-0-deepseek-llm .....   Passed    2.56 sec
+      Start  5: test-tokenizer-0-falcon
+ 5/47 Test  #5: test-tokenizer-0-falcon ...........   Passed    2.44 sec
+      Start  6: test-tokenizer-0-gemma-4
+ 6/47 Test  #6: test-tokenizer-0-gemma-4 ..........   Passed    3.10 sec
+      Start  7: test-tokenizer-0-gpt-2
+ 7/47 Test  #7: test-tokenizer-0-gpt-2 ............   Passed    2.43 sec
+      Start  8: test-tokenizer-0-llama-bpe
+ 8/47 Test  #8: test-tokenizer-0-llama-bpe ........   Passed    2.66 sec
+      Start  9: test-tokenizer-0-llama-spm
+ 9/47 Test  #9: test-tokenizer-0-llama-spm ........   Passed    2.46 sec
+      Start 10: test-tokenizer-0-mpt
+10/47 Test #10: test-tokenizer-0-mpt ..............   Passed    2.36 sec
+      Start 11: test-tokenizer-0-phi-3
+11/47 Test #11: test-tokenizer-0-phi-3 ............   Passed    2.34 sec
+      Start 12: test-tokenizer-0-qwen2
+12/47 Test #12: test-tokenizer-0-qwen2 ............   Passed    2.62 sec
+      Start 13: test-tokenizer-0-qwen35
+13/47 Test #13: test-tokenizer-0-qwen35 ...........   Passed    2.67 sec
+      Start 14: test-tokenizer-0-refact
+14/47 Test #14: test-tokenizer-0-refact ...........   Passed    2.39 sec
+      Start 15: test-tokenizer-0-starcoder
+15/47 Test #15: test-tokenizer-0-starcoder ........   Passed    2.45 sec
+      Start 16: test-tokenizers-ggml-vocabs
+16/47 Test #16: test-tokenizers-ggml-vocabs .......   Passed   17.29 sec
+      Start 17: test-sampling
+17/47 Test #17: test-sampling .....................   Passed    1.56 sec
+      Start 18: test-reasoning-budget
+18/47 Test #18: test-reasoning-budget .............   Passed    0.12 sec
+      Start 19: test-grammar-parser
+19/47 Test #19: test-grammar-parser ...............   Passed    0.13 sec
+      Start 20: test-grammar-integration
+20/47 Test #20: test-grammar-integration ..........   Passed    0.15 sec
+      Start 21: test-llama-grammar
+21/47 Test #21: test-llama-grammar ................   Passed    0.09 sec
+      Start 22: test-batch-alloc
+22/47 Test #22: test-batch-alloc ..................   Passed    0.13 sec
+      Start 23: test-chat
+23/47 Test #23: test-chat .........................   Passed    4.87 sec
+      Start 24: test-json-schema-to-grammar
+24/47 Test #24: test-json-schema-to-grammar .......   Passed    0.14 sec
+      Start 25: test-tokenizer-1-llama-spm
+25/47 Test #25: test-tokenizer-1-llama-spm ........   Passed    2.57 sec
+      Start 26: test-llama-archs
+26/47 Test #26: test-llama-archs ..................   Passed   30.86 sec
+      Start 27: test-chat-peg-parser
+27/47 Test #27: test-chat-peg-parser ..............   Passed    0.18 sec
+      Start 28: test-moe-telemetry
+28/47 Test #28: test-moe-telemetry ................   Passed    0.13 sec
+      Start 29: test-moe-store
+29/47 Test #29: test-moe-store ....................   Passed    0.14 sec
+      Start 30: test-jinja
+30/47 Test #30: test-jinja ........................   Passed    0.24 sec
+      Start 32: test-chat-auto-parser
+31/47 Test #32: test-chat-auto-parser .............   Passed    0.70 sec
+      Start 33: test-chat-template
+32/47 Test #33: test-chat-template ................   Passed    0.24 sec
+      Start 34: test-log
+33/47 Test #34: test-log ..........................   Passed    0.16 sec
+      Start 35: test-peg-parser
+34/47 Test #35: test-peg-parser ...................   Passed    0.14 sec
+      Start 36: test-download-model
+35/47 Test #36: test-download-model ...............   Passed  156.19 sec
+      Start 37: test-thread-safety
+36/47 Test #37: test-thread-safety ................   Passed    3.02 sec
+      Start 38: test-arg-parser
+37/47 Test #38: test-arg-parser ...................   Passed    3.01 sec
+      Start 39: test-opt
+38/47 Test #39: test-opt ..........................   Passed    2.52 sec
+      Start 40: test-backend-ops
+39/47 Test #40: test-backend-ops ..................   Passed  1423.62 sec
+      Start 47: test-barrier
+40/47 Test #47: test-barrier ......................   Passed    0.58 sec
+      Start 48: test-quantize-fns
+41/47 Test #48: test-quantize-fns .................   Passed    0.48 sec
+      Start 49: test-quantize-perf
+42/47 Test #49: test-quantize-perf ................   Passed    0.09 sec
+      Start 50: test-rope
+43/47 Test #50: test-rope .........................   Passed    0.21 sec
+      Start 51: test-col2im-1d
+44/47 Test #51: test-col2im-1d ....................   Passed    0.04 sec
+      Start 52: test-mtmd-c-api
+45/47 Test #52: test-mtmd-c-api ...................   Passed    0.15 sec
+      Start 55: test-gguf
+46/47 Test #55: test-gguf .........................   Passed    0.79 sec
+      Start 56: test-alloc
+47/47 Test #56: test-alloc ........................   Passed    0.01 sec
+
+100% tests passed, 0 tests failed out of 47
+
+Label Time Summary:
+main    = 1532.62 sec*proc (46 tests)
+
+Total Test time (real) = 1688.86 sec
+
+real	28m8.884s
+user	36m5.197s
+sys	25m17.774s

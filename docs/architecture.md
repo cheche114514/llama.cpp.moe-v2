@@ -87,6 +87,45 @@ SSD is deliberately absent from this component's first implementation. A later
 NvmeStore may feed a bounded host cache, but compute always consumes a host-ready
 expert before H2D begins.
 
+#### Phase 2 storage implementation
+
+Phase 2 adds an offline `llama-moe-repack` tool and a read-only
+`llama_moe_host_ram_store`. The store is deliberately not connected to model
+loading or graph execution yet. Constructing one requires an explicit path and
+optionally the SHA-256 of the exact source GGUF; default inference never opens
+or allocates it.
+
+The on-disk file contains a fixed little-endian header, a fixed-size manifest
+table, alignment padding, and physically repacked expert slices. Each entry is
+keyed by `(layer, expert, kind)` and records:
+
+- source tensor index and name
+- tensor type, rank, shape, and byte strides
+- source and store byte ranges
+- required alignment
+- SHA-256 of the individual expert slice
+
+Every expert slice begins at its own alignment boundary. The initial schema
+accepts the target model's separate `gate`, `up`, and `down` tensors and a
+synthetic fused `gate_up` plus `down` layout. It accepts Q4_K, Q5_K, and Q6_K
+expert payloads only; another layout or type fails explicitly rather than
+being interpreted heuristically.
+
+Opening a HostRamStore loads the exact file size into one ordinary byte
+allocation, parses the embedded manifest, and validates the complete payload
+before exposing any slice pointer. Validation includes schema sizes, endian
+marker, dimensions, quantization block layout, tensor identity, duplicate and
+missing keys, source/store bounds, overlap, alignment, table hash, optional
+model fingerprint, and every slice checksum. The full allocation is never
+pinned. Direct I/O reuses `llama_file` alignment handling for the initial
+file-to-DRAM load only; it is not an SSD runtime tier.
+
+The repacker writes a temporary file and publishes it with one rename after all
+payload and metadata writes complete. It refuses to overwrite an existing
+store or modify the source GGUF. Phase 2 keeps this storage object standalone;
+model/device ownership begins only when a later phase integrates the optional
+runtime.
+
 ### GpuSlotCache
 
 GPU memory is a fixed byte budget divided into compatible slot classes. A

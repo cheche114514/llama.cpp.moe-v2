@@ -169,3 +169,30 @@ Phase 1 deliberately copies the complete `[top_k, n_tokens]` ID output because
 it is an observation phase. Phase 5 will add device-side active-expert
 compaction/counts for prefill planning. Phase 4 and later cannot turn this
 telemetry output into a generic callback page-fault mechanism.
+
+## Phase 2 storage integration
+
+Phase 2 is intentionally an offline and standalone extension. No loader,
+model, context, scheduler, or graph code constructs the store, so the disabled
+inference path remains the Phase 1 path on the fixed upstream baseline.
+
+| Area | Phase 2 location | Implemented behavior |
+| --- | --- | --- |
+| Store schema and API | `src/llama-moe-store.{h,cpp}` | Embedded strict manifest and explicit-lifetime ordinary-DRAM HostRamStore |
+| GGUF discovery | `llama_moe_repack_gguf` | Reads actual architecture keys and expert tensor metadata; accepts complete separate or fused layouts only |
+| Physical repack | `llama_moe_repack_gguf` | Copies every logical expert slice to its own 4096-byte-aligned range through a temporary output file |
+| Store validation | `validate_manifest_and_payload` | Rejects invalid schema, dimensions, quant layout, identity, completeness, bounds, overlap, alignment, and checksums |
+| Existing file abstraction | `llama_file` in `src/llama-mmap.*` | Supplies buffered or aligned direct-I/O reads into the ordinary host allocation |
+| Offline interface | `tools/moe-repack/main.cpp` | Repack or verify an exact GGUF/store pair and perform deterministic source byte sampling |
+| Correctness tests | `tests/test-moe-store.cpp` | Separate/fused round trips, direct I/O, lifetime, and deliberate manifest/payload corruption |
+
+For the fixed Qwen3.6-35B-A3B UD-Q4_K_M model, discovery yields 40 layers,
+256 experts, top-k 8, and 30,720 independently addressable slices: 10,240
+each for gate, up, and down. The physical store includes Q4_K, Q5_K, and Q6_K
+slices. These are measured Phase 2 properties, not assumptions generalized to
+other model architectures.
+
+The store currently owns all expert payload bytes in host DRAM. It does not
+yet provide pinned staging buffers, GPU slots, a page table, transfer tickets,
+eviction, waves, EAMC, prefetch, or SSD reads. Those integration points remain
+gated by their later phases.

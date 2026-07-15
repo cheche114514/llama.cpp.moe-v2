@@ -1,0 +1,2 @@
+cmake --build build-phase2 --target test-moe-store --parallel 32
+ctest --test-dir build-phase2 -R '^test-moe-store$' --output-on-failure

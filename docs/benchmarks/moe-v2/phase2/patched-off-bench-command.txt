@@ -1,0 +1,1 @@
+CUDA_VISIBLE_DEVICES=0 build-phase2/bin/llama-bench -m /models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf -p 512 -n 128 -b 2048 -ub 512 -ctk f16 -ctv f16 -t 16 -ngl -1 -ncmoe 0 -sm none -mg 0 -dev CUDA0 -nkvo 0 -fa auto -mmp 1 -dio 0 -nopo 0 --no-host 0 -r 3 --delay 1 --offline -o json 
