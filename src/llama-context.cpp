@@ -32,6 +32,25 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+static enum ggml_status llama_moe_demand_boundary(
+        ggml_backend_t ids_backend,
+        ggml_backend_t compute_backend,
+        ggml_tensor * physical_ids,
+        ggml_tensor * page_table,
+        ggml_tensor * logical_ids,
+        void * user_data) {
+    (void) physical_ids;
+    const auto * model = static_cast<const llama_model *>(user_data);
+    return model->moe_demand_prepare(ids_backend, compute_backend, page_table, logical_ids);
+}
+
+static void llama_configure_moe_scheduler(ggml_backend_sched_t sched, const llama_model & model) {
+    if (model.moe_demand_slots_enabled()) {
+        ggml_backend_sched_set_moe_callback(
+            sched, llama_moe_demand_boundary, const_cast<llama_model *>(&model));
+    }
+}
+
 struct llm_fused_op_probe {
     llm_fused_op op;
     const char * name;
@@ -579,6 +598,7 @@ void llama_context::sched_reserve() {
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+    llama_configure_moe_scheduler(sched.get(), model);
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -614,6 +634,7 @@ void llama_context::sched_reserve() {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+                llama_configure_moe_scheduler(sched.get(), model);
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {

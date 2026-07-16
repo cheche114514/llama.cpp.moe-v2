@@ -662,6 +662,12 @@ struct llama_model {
 
     ggml_tensor * moe_static_page_table(int il) const;
     bool moe_static_slots_enabled() const;
+    bool moe_demand_slots_enabled() const;
+    ggml_status moe_demand_prepare(
+            ggml_backend_t ids_backend,
+            ggml_backend_t compute_backend,
+            ggml_tensor * page_table,
+            const ggml_tensor * logical_ids) const;
 
     bool has_tensor_overrides() const;
 
@@ -718,7 +724,7 @@ struct llama_model_base : public llama_model {
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
-    void init_moe_static_slots(llama_model_loader & ml);
+    void init_moe_slots(llama_model_loader & ml);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

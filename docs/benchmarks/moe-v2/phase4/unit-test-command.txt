@@ -1,0 +1,1 @@
+ctest --test-dir build-phase4 -R \^test-moe-\(demand\|scheduler\|static\|static-slots\|store\|telemetry\)\$ --output-on-failure 

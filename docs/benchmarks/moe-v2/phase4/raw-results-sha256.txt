@@ -1,0 +1,3 @@
+d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff  docs/benchmarks/moe-v2/phase4/patched-off-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin
+d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff  docs/benchmarks/moe-v2/phase4/demand-lru-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin
+64e7efa81d1238bd98c5eb5ea3a45126b90bb977dc420e3e2de69eba209920f5  docs/benchmarks/moe-v2/phase4/patched-off-bench.json

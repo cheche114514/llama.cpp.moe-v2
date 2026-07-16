@@ -4107,6 +4107,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
     add_opt(common_arg(
+        {"--moe-demand-slots"}, "STORE",
+        "load a Phase 4 HostRamStore into bounded LRU demand slots",
+        [](common_params & params, const std::string & value) {
+            params.moe_demand_slots_path = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+    add_opt(common_arg(
+        {"--moe-slots-per-layer"}, "N",
+        "physical expert slots per layer for --moe-demand-slots",
+        [](common_params & params, const std::string & value) {
+            params.moe_slots_per_layer = std::stoul(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+    add_opt(common_arg(
         {"--tensor-filter"}, "REGEX",
         "filter tensor names for debug output (regex pattern, can be specified multiple times)",
         [](common_params & params, const std::string & value) {

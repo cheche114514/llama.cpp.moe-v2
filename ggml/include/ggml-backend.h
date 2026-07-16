@@ -313,6 +313,15 @@ extern "C" {
     //
     typedef bool (*ggml_backend_sched_eval_callback)(struct ggml_tensor * t, bool ask, void * user_data);
 
+    // Dedicated boundary used by bounded MoE slot runtimes.
+    typedef enum ggml_status (*ggml_backend_sched_moe_callback)(
+            ggml_backend_t ids_backend,
+            ggml_backend_t compute_backend,
+            struct ggml_tensor * physical_ids,
+            struct ggml_tensor * page_table,
+            struct ggml_tensor * logical_ids,
+            void * user_data);
+
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
@@ -350,6 +359,9 @@ extern "C" {
 
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+
+    // Set a dedicated callback invoked before a GGML_TENSOR_FLAG_MOE_BOUNDARY segment.
+    GGML_API void                 ggml_backend_sched_set_moe_callback(ggml_backend_sched_t sched, ggml_backend_sched_moe_callback callback, void * user_data);
 
     //
     // Meta backend

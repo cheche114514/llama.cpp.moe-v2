@@ -1,0 +1,1 @@
+cmake --build build-phase4-sanitize --target test-moe-store test-moe-static test-moe-demand test-moe-scheduler --parallel 32 

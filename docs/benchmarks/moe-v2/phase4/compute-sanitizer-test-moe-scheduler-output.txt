@@ -1,0 +1,9 @@
+========= COMPUTE-SANITIZER
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 45457 MiB):
+  Device 0: NVIDIA L20, compute capability 8.9, VMM: yes, VRAM: 45457 MiB
+========= LEAK SUMMARY: 0 bytes leaked in 0 allocations
+========= ERROR SUMMARY: 0 errors
+
+real	0m2.506s
+user	0m0.235s
+sys	0m2.339s

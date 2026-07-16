@@ -1,0 +1,25 @@
+CMAKE_BUILD_TYPE=RelWithDebInfo
+-- ccache found, compilation results will be cached. Disable with GGML_CCACHE=OFF.
+-- CMAKE_SYSTEM_PROCESSOR: x86_64
+-- GGML_SYSTEM_ARCH: x86
+-- Including CPU backend
+-- x86 detected
+-- Adding CPU backend variant ggml-cpu: -msse4.2;-mf16c;-mfma;-mbmi2;-mavx;-mavx2 GGML_SSE42;GGML_F16C;GGML_FMA;GGML_BMI2;GGML_AVX;GGML_AVX2
+-- ggml version: 0.16.0
+-- ggml commit:  2f42c5727-dirty
+-- Using -fsanitize=address
+-- Using -fsanitize=undefined
+-- Using -fsanitize=address
+-- Using -fsanitize=undefined
+-- Using -fsanitize=address
+-- Using -fsanitize=undefined
+-- OpenSSL found: 3.0.2
+-- Using -fsanitize=address
+-- Using -fsanitize=undefined
+-- Configuring done
+-- Generating done
+-- Build files have been written to: /workspace/build-phase4-sanitize
+
+real	0m0.910s
+user	0m0.630s
+sys	0m0.268s

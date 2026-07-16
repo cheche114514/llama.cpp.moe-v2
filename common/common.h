@@ -519,6 +519,8 @@ struct common_params {
     bool        save_logits       = false;  // whether to save logits to files                              // NOLINT
     std::string moe_activation_trace_path; // optional JSON MoE router activation trace output              // NOLINT
     std::string moe_static_slots_path; // optional Phase 3 full-resident static expert store                // NOLINT
+    std::string moe_demand_slots_path; // optional Phase 4 bounded LRU demand expert store                  // NOLINT
+    uint32_t    moe_slots_per_layer = 0; // physical expert slots per layer in Phase 4                      // NOLINT
     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
 
     std::vector<std::string> in_files;   // all input files

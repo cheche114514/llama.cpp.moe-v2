@@ -185,6 +185,39 @@ The initial integration is intentionally restricted to a single CUDA device,
 and expert tensors without separate bias or scale sidecars. Unsupported cases
 fail during model loading.
 
+#### Phase 4 bounded LRU implementation
+
+Phase 4 replaces the immutable all-expert allocation with a configured number
+of complete expert-group slots per layer. Each model-owned layer state contains
+a deterministic LRU cache, logical-to-physical page table, monotonically
+increasing cache version, per-slot generation/refcount/state, and at most one
+pending compute ticket. Planning is transactional: allocation and eviction are
+computed on copies, H2D is enqueued, the page table is enqueued after the
+payload, and only then is the new state committed.
+
+```text
+router IDs ready
+  -> deduplicate exact logical IDs in router order
+  -> protect resident hits and choose empty/LRU victims
+  -> enqueue complete gate/up/down HostRamStore slices to GPU slots
+  -> enqueue the complete logical-to-physical page table
+  -> commit generation/refcount ticket
+  -> execute page-table GET_ROWS and expert segment
+```
+
+The router event for the next use of a layer proves that its earlier expert
+segment has completed before the earlier ticket is completed and released.
+Only a matching `(slot, generation)` reference can be completed or released;
+referenced and H2D-pending slots are not eviction candidates. Uploads and the
+page-table update share the concrete compute backend stream, so publication is
+ordered after every required payload without a backend/device-wide barrier.
+
+Phase 4 intentionally fails when one router boundary has more unique active
+experts than configured slots. It does not split the micro-batch or reduce
+`n_ubatch`; expert waves are Phase 5. Full-capacity caches choose identity slots
+when available, while bounded caches use deterministic first-empty then LRU
+placement.
+
 ### RouterBridge
 
 The router boundary produces exact top-k IDs and token counts. The preferred
@@ -229,6 +262,30 @@ as decode; all ubatches produced by one logical call retain that phase. This
 classification is telemetry metadata only. It is not the semantic request
 lifecycle required by decode EAMC in Phase 8.
 
+#### Phase 4 demand boundary implementation
+
+Phase 4 adds `GGML_TENSOR_FLAG_MOE_BOUNDARY` and a dedicated scheduler callback
+whose only production use is the bounded MoE page-table segment. The scheduler
+creates a split immediately before the marked `GET_ROWS`. It first submits the
+router segment, then the callback copies the contiguous logical IDs into a
+bounded pinned buffer, records and waits for a backend event, performs the
+model-owned demand plan/uploads, and finally submits the expert segment.
+
+The exact top-k view and its argsort backing tensor are both retained as graph
+outputs while a page table is active. This is required for CUDA top-k fusion:
+retaining only the downstream physical-ID tensor permits allocator reuse of
+the router backing and changes selected experts. This lifetime rule is covered
+by target golden logits and is shared with Phase 1 telemetry.
+
+The dedicated callback is separate from `ggml_backend_sched_eval_callback`.
+Disabled models do not install it, do not mark MoE boundary tensors, and retain
+the upstream split topology.
+
+The Phase 4 target requires the router and expert segment to resolve to the
+same backend instance on the runtime device. A different stream/backend is
+rejected because Phase 4 has not yet introduced the cross-stream event graph
+required for safe staging reuse; that is Phase 6 work.
+
 ### TransferScheduler
 
 The scheduler owns bounded queues and event tickets. Priority order starts with:
@@ -240,6 +297,12 @@ The scheduler owns bounded queues and event tickets. Priority order starts with:
 Stale speculative tasks can be canceled before starting or deprioritized after
 new router evidence. Demand waits only for its required tickets. A layer never
 uses a full backend or device synchronization as its dependency mechanism.
+
+Phase 4 implements only the synchronous-control, demand-priority subset: one
+router event, one transfer event, bounded pinned router/page-table staging, and
+generation/refcount tickets. It does not claim H2D/compute overlap and has no
+prefetch queue. Phase 6 must introduce separate transfer/compute dependency
+handling and prove overlap with event timelines.
 
 ### Metrics
 

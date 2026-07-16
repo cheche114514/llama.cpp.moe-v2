@@ -1,0 +1,25 @@
+Internal ctest changing into directory: /workspace/build-phase4
+Test project /workspace/build-phase4
+    Start 28: test-moe-telemetry
+1/6 Test #28: test-moe-telemetry ...............   Passed    0.16 sec
+    Start 29: test-moe-store
+2/6 Test #29: test-moe-store ...................   Passed    0.15 sec
+    Start 30: test-moe-static
+3/6 Test #30: test-moe-static ..................   Passed    0.13 sec
+    Start 31: test-moe-static-slots
+4/6 Test #31: test-moe-static-slots ............   Passed    2.32 sec
+    Start 32: test-moe-demand
+5/6 Test #32: test-moe-demand ..................   Passed    0.13 sec
+    Start 33: test-moe-scheduler
+6/6 Test #33: test-moe-scheduler ...............   Passed    2.39 sec
+
+100% tests passed, 0 tests failed out of 6
+
+Label Time Summary:
+main    =   5.27 sec*proc (6 tests)
+
+Total Test time (real) =   5.28 sec
+
+real	0m5.301s
+user	0m0.441s
+sys	0m4.879s

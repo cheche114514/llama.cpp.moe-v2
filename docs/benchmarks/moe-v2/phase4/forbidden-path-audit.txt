@@ -1,0 +1,22 @@
+Added generic eval callback page-fault lines:
+
+Added n_ubatch assignments:
+
+Backend/device-wide synchronization in Phase 4 implementation:
+
+Event synchronization in Phase 4 implementation (router event only):
+src/llama-moe-demand.h:89:    uint64_t router_event_wait_us = 0;
+src/llama-moe-demand.cpp:374:        ggml_backend_event_record(router_event_.get(), ids_backend);
+src/llama-moe-demand.cpp:375:        ggml_backend_event_synchronize(router_event_.get());
+src/llama-moe-demand.cpp:377:        metrics_.router_event_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+src/llama-moe-demand.cpp:421:            ggml_backend_event_record(transfer_event_.get(), compute_backend);
+
+Mutable process-global runtime candidates:
+
+EAMC, predictive prefetch, or SSD implementation:
+
+Runtime HostRamStore access sites (demand upload only):
+469:    return store_.entry(layer, expert, kind);
+495:    const auto slice = store_.get(layer, expert, kind);
+
+Full-store pinned allocation candidates:

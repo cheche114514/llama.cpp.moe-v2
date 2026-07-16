@@ -1,6 +1,6 @@
 # MoE Offload v2 Progress
 
-Last updated: 2026-07-15 UTC
+Last updated: 2026-07-16 UTC
 
 This document is the authoritative completion record for the v2 worktree. A
 phase is complete only after its implementation, required tests, raw results,
@@ -57,7 +57,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
 | 1 - router activation trace | COMPLETE | Build 684/684; CTest 46/46; trace, golden, and performance gates passed |
 | 2 - strict manifest and HostRamStore | COMPLETE | Build 689/689; CTest 47/47; sanitizer, corruption, target repack, golden, and performance gates passed |
 | 3 - static GPU slots and page table | COMPLETE | Build 694/694; CTest 49/49; sanitizers, target static-slot golden, and Patched-off gates passed |
-| 4 - event-ticket LRU demand load | NOT STARTED | Phase 3 must pass first |
+| 4 - event-ticket LRU demand load | COMPLETE | Build 699/699; CTest 51/51; sanitizers, bounded target golden with misses/evictions, capacity fault, and Patched-off gates passed |
 | 5 - prefill expert waves | NOT STARTED | Phase 4 must pass first |
 | 6 - asynchronous transfer overlap | NOT STARTED | Phase 5 must pass first |
 | 7 - credible LRU baseline | NOT STARTED | Phase 6 must pass first |
@@ -420,6 +420,114 @@ does not implement runtime demand loading, mutation, eviction, waves, transfer
 overlap, EAMC, prefetch, or SSD. Those remain behind later phase gates.
 
 The independent Phase 3 commit is the commit containing this section.
+
+## Phase 4 record
+
+### Completed scope and invariants
+
+Phase 4 starts from commit
+`2f42c57275459233debeb386b281b52f43078529`. It adds bounded, per-layer GPU
+slots and correctness-first LRU demand loading from the Phase 2 HostRamStore.
+It does not add prefill waves, transfer/compute overlap, EAMC, predictive
+prefetch, or SSD.
+
+The implementation preserves these invariants:
+
+- A dedicated scheduler boundary occurs immediately before the GPU page-table
+  lookup. It is not implemented with the generic eval callback.
+- The router segment produces exact logical top-k IDs. Only their compact I32
+  view is copied to bounded pinned host staging, and completion is waited with
+  a backend event rather than a backend/device-wide synchronize.
+- One slot contains a complete gate/up/down expert group. H2D is enqueued before
+  the corresponding logical-to-physical mapping becomes compute-visible.
+- Every slot reuse increments a generation. Completion and release accept only
+  matching event tickets; stale tickets cannot publish or release a reused
+  slot.
+- A slot referenced by the current expert segment is not evictable. Among
+  eligible resident slots, demand replacement is deterministic LRU.
+- Runtime, cache, events, staging, page tables, and metrics are owned by one
+  model and concrete device. There is no process-global runtime singleton.
+- Phase 4 supports a router working set only when its unique active experts fit
+  the configured slots for that layer. A larger prefill working set fails
+  explicitly; Phase 5 will add expert waves.
+- The configured `n_ubatch` is never reduced to satisfy slot capacity.
+- Host DRAM remains the only backing store. Runtime inference performs no SSD
+  read and does not label current-layer demand loading as prefetch.
+- The option-disabled path does not install the dedicated scheduler callback,
+  allocate cache/event/staging state, or change graph splits.
+
+The gate requires deterministic cache/eviction/ticket/fault tests, a dedicated
+scheduler-boundary test, CUDA sanitizer coverage, target-model golden logits
+under bounded slots with real misses and evictions, a proof that no per-layer
+backend/device synchronize was added, unchanged effective `n_ubatch`, and the
+same Stock/Patched-off functional and performance comparison used by earlier
+phases. Completion will be recorded only after raw evidence and an independent
+Phase 4 commit exist.
+
+### Phase 4 implementation and evidence
+
+Phase 4 adds a model-owned `llama_moe_demand_runtime`, bounded complete expert
+groups, per-layer deterministic LRU state, generation/refcount tickets,
+bounded pinned router/page-table staging, device events, metrics, and typed
+model/CLI configuration. A dedicated scheduler callback forces a semantic
+split immediately before each page-table `GET_ROWS`; the generic eval callback
+is not used.
+
+The callback waits only for a router event after compact I32 D2H. It enqueues
+complete HostRamStore expert slices and the corresponding page table on the
+same concrete CUDA backend stream, then the scheduler submits the expert
+segment. It adds no backend/device-wide synchronization. The target requires
+router and expert work to use the same backend instance; cross-stream transfer
+dependencies remain Phase 6.
+
+The exact top-k view and its argsort backing are retained across the split.
+This was required for correctness: a diagnostic 256-slot run proved payload,
+page-table, and mapped-ID bytes were correct but still changed logits until the
+router backing lifetime was protected. With the fix, full-capacity and bounded
+LRU demand modes reproduce Stock exactly.
+
+Changed source and test files:
+
+- `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}`
+- `ggml/include/{ggml.h,ggml-backend.h}`, `ggml/src/ggml-backend.cpp`
+- `src/llama-context.cpp`, `src/llama-graph.cpp`
+- `src/llama-model.{h,cpp}`, `src/llama-moe-demand.{h,cpp}`
+- `tests/test-moe-demand.cpp`, `tests/test-moe-scheduler.cpp`
+- `tests/test-moe-static-slots.cpp`, `tests/CMakeLists.txt`
+- `docs/architecture.md`, `docs/integration-map.md`
+
+The fresh CUDA Release build completed 699/699 targets. Dedicated MoE tests
+passed 6/6; ASan+UBSan passed 4/4; and the final main-label regression passed
+51/51 in 1519.12 seconds, including the unchanged full backend operation
+matrix in 1404.27 seconds. NVIDIA Compute Sanitizer reported zero errors and
+zero leaked bytes for the dedicated CPU/CUDA scheduler test and F32, Q4_K,
+Q5_K, and Q6_K non-identity slot mappings. Every mapping comparison had zero
+absolute output error.
+
+On Qwen3.6-35B-A3B-UD-Q4_K_M, 112 slots per layer allocate 8164.66 MiB of
+expert GPU slots, retain `n_ubatch=512`, and produce 42 graph splits. Across
+warmup plus the fixed 21-token prompt, the runtime observed 80 boundaries,
+200 hits, 3270 misses, 12 evictions, 6,248,759,296 expert H2D bytes, 80
+transfer tickets, zero capacity failures, and zero stale tickets. Stock,
+Patched-off, and Demand-LRU logits/text/prompt/tokens are byte-identical; the
+logits SHA-256 is
+`d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff`.
+
+An eight-slot target fault run exits nonzero with the required explicit
+capacity error and does not reduce `n_ubatch`. Patched-off retains two graph
+splits and passes the performance gate: pp512 is 5133.940543 tok/s
+(+0.060764% versus Stock) and tg128 is 157.553899 tok/s (-0.111736%).
+
+The bounded demand prompt rate is 11.85 tok/s. This is recorded as a Phase 4
+correctness result, not a credible LRU performance baseline or overlap result.
+The first store access is page-cache-unclassified because the shared server's
+OS cache was not dropped; later access is warm. Exact commands, complete raw
+output, checksums, failed-attempt provenance, and derived gates are in
+`docs/benchmarks/moe-v2/phase4/phase4-summary.md` and adjacent files.
+
+Phase 4 implements no waves, H2D/compute overlap, EAMC, predictive prefetch, or
+SSD tier. Phase 5 remains NOT STARTED. The independent Phase 4 commit is the
+commit containing this record.
 
 ## Design corrections applied to the source documents
 

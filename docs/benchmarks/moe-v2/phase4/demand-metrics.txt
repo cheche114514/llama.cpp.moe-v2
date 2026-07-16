@@ -1,0 +1,1 @@
+3.44.150.751 I ~llama_model: demand MoE metrics: boundaries=80 ids=7360 hits=200 misses=3270 evictions=12 h2d_bytes=6248759296 router_wait_us=12062 tickets=80 capacity_failures=0 stale_tickets=0

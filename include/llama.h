@@ -336,6 +336,12 @@ extern "C" {
         // Optional Phase 3 full-resident static MoE expert store. NULL disables it.
         const char * moe_static_slots_path;
 
+        // Optional Phase 4 HostRamStore used for bounded LRU demand slots. NULL disables it.
+        const char * moe_demand_slots_path;
+
+        // Number of physical expert slots per layer in Phase 4 demand mode.
+        uint32_t moe_slots_per_layer;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool use_mmap;        // use mmap if possible

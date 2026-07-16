@@ -1,0 +1,126 @@
+#include "llama-moe-demand.h"
+
+#include <cstdlib>
+#include <functional>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+void require(bool condition) {
+    if (!condition) {
+        std::abort();
+    }
+}
+
+void require_throws(const std::function<void()> & function) {
+    bool threw = false;
+    try {
+        function();
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    require(threw);
+}
+
+llama_moe_slot_ticket load_and_release(
+        llama_moe_lru_slot_cache & cache,
+        const std::vector<int32_t> & ids,
+        uint64_t ticket_id) {
+    const auto ticket = cache.commit(cache.plan(ids), ticket_id);
+    require(cache.complete(ticket));
+    require(cache.release(ticket));
+    return ticket;
+}
+
+void test_dimensions_and_capacity() {
+    require_throws([] { llama_moe_lru_slot_cache(0, 1); });
+    require_throws([] { llama_moe_lru_slot_cache(4, 0); });
+    require_throws([] { llama_moe_lru_slot_cache(4, 5); });
+
+    llama_moe_lru_slot_cache cache(4, 2);
+    require_throws([&] { cache.plan({}); });
+    require_throws([&] { cache.plan({-1}); });
+    require_throws([&] { cache.plan({4}); });
+    require_throws([&] { cache.plan({0, 1, 2}); });
+    require(cache.version() == 0);
+    for (int32_t slot : cache.page_table()) {
+        require(slot == -1);
+    }
+}
+
+void test_dedup_hits_and_lru() {
+    llama_moe_lru_slot_cache cache(5, 2);
+
+    auto first_plan = cache.plan({2, 2, 0});
+    require(first_plan.required == std::vector<uint32_t>({2, 0}));
+    require(first_plan.hits == 0 && first_plan.misses == 2 && first_plan.evictions == 0);
+    require(first_plan.loads[0].slot == 0 && first_plan.loads[0].logical_expert == 2);
+    require(first_plan.loads[1].slot == 1 && first_plan.loads[1].logical_expert == 0);
+    load_and_release(cache, {2, 2, 0}, 1);
+
+    const auto hit_plan = cache.plan({2});
+    require(hit_plan.hits == 1 && hit_plan.misses == 0);
+    load_and_release(cache, {2}, 2);
+
+    const auto replace_plan = cache.plan({1});
+    require(replace_plan.hits == 0 && replace_plan.misses == 1 && replace_plan.evictions == 1);
+    require(replace_plan.loads[0].evicted_expert == 0);
+    require(replace_plan.loads[0].slot == 1);
+    load_and_release(cache, {1}, 3);
+
+    require(cache.page_table()[0] == -1);
+    require(cache.page_table()[1] == 1);
+    require(cache.page_table()[2] == 0);
+}
+
+void test_ticket_generation_and_refcount() {
+    llama_moe_lru_slot_cache cache(3, 1);
+    const auto first = cache.commit(cache.plan({0}), 1);
+    require(cache.complete(first));
+
+    require_throws([&] { cache.plan({1}); });
+    require(cache.release(first));
+
+    const auto second = cache.commit(cache.plan({1}), 2);
+    require(!cache.complete(first));
+    require(!cache.release(first));
+    require(cache.complete(second));
+    require(cache.release(second));
+    require(cache.page_table()[0] == -1);
+    require(cache.page_table()[1] == 0);
+}
+
+void test_failed_plan_is_not_published() {
+    llama_moe_lru_slot_cache cache(4, 2);
+    const auto abandoned = cache.plan({0, 1});
+    require(abandoned.page_table_after[0] == 0);
+    require(cache.version() == 0);
+    require(cache.page_table()[0] == -1);
+
+    const auto committed = cache.commit(cache.plan({2}), 1);
+    require(cache.version() == 1);
+    require_throws([&] { cache.commit(abandoned, 2); });
+    require(cache.complete(committed));
+    require(cache.release(committed));
+    require(cache.page_table()[2] == 0);
+}
+
+void test_full_capacity_uses_identity_slots() {
+    llama_moe_lru_slot_cache cache(4, 4);
+    const auto plan = cache.plan({3, 1});
+    require(plan.loads.size() == 2);
+    require(plan.loads[0].logical_expert == 3 && plan.loads[0].slot == 3);
+    require(plan.loads[1].logical_expert == 1 && plan.loads[1].slot == 1);
+}
+
+} // namespace
+
+int main() {
+    test_dimensions_and_capacity();
+    test_dedup_hits_and_lru();
+    test_ticket_generation_and_refcount();
+    test_failed_plan_is_not_published();
+    test_full_capacity_uses_identity_slots();
+    return 0;
+}

@@ -1,0 +1,2319 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index d903d3bb8..dfce9a9cb 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4106,6 +4106,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_static_slots_path = value;
+         }
+     ).set_examples({LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-demand-slots"}, "STORE",
++        "load a Phase 4 HostRamStore into bounded LRU demand slots",
++        [](common_params & params, const std::string & value) {
++            params.moe_demand_slots_path = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-slots-per-layer"}, "N",
++        "physical expert slots per layer for --moe-demand-slots",
++        [](common_params & params, const std::string & value) {
++            params.moe_slots_per_layer = std::stoul(value);
++        }
++    ).set_examples({LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+     add_opt(common_arg(
+         {"--tensor-filter"}, "REGEX",
+         "filter tensor names for debug output (regex pattern, can be specified multiple times)",
+diff --git a/common/common.cpp b/common/common.cpp
+index 40a25be78..3114c7e85 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1568,6 +1568,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.use_extra_bufts = !params.no_extra_bufts;
+     mparams.no_host         = params.no_host;
+     mparams.moe_static_slots_path = params.moe_static_slots_path.empty() ? nullptr : params.moe_static_slots_path.c_str();
++    mparams.moe_demand_slots_path = params.moe_demand_slots_path.empty() ? nullptr : params.moe_demand_slots_path.c_str();
++    mparams.moe_slots_per_layer = params.moe_slots_per_layer;
+ 
+     if (params.kv_overrides.empty()) {
+         mparams.kv_overrides = NULL;
+diff --git a/common/common.h b/common/common.h
+index 481fc3a5f..29e024f5b 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -519,6 +519,8 @@ struct common_params {
+     bool        save_logits       = false;  // whether to save logits to files                              // NOLINT
+     std::string moe_activation_trace_path; // optional JSON MoE router activation trace output              // NOLINT
+     std::string moe_static_slots_path; // optional Phase 3 full-resident static expert store                // NOLINT
++    std::string moe_demand_slots_path; // optional Phase 4 bounded LRU demand expert store                  // NOLINT
++    uint32_t    moe_slots_per_layer = 0; // physical expert slots per layer in Phase 4                      // NOLINT
+     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
+ 
+     std::vector<std::string> in_files;   // all input files
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 7cc48fd2c..bcc47a686 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -185,6 +185,39 @@ The initial integration is intentionally restricted to a single CUDA device,
+ and expert tensors without separate bias or scale sidecars. Unsupported cases
+ fail during model loading.
+ 
++#### Phase 4 bounded LRU implementation
++
++Phase 4 replaces the immutable all-expert allocation with a configured number
++of complete expert-group slots per layer. Each model-owned layer state contains
++a deterministic LRU cache, logical-to-physical page table, monotonically
++increasing cache version, per-slot generation/refcount/state, and at most one
++pending compute ticket. Planning is transactional: allocation and eviction are
++computed on copies, H2D is enqueued, the page table is enqueued after the
++payload, and only then is the new state committed.
++
++```text
++router IDs ready
++  -> deduplicate exact logical IDs in router order
++  -> protect resident hits and choose empty/LRU victims
++  -> enqueue complete gate/up/down HostRamStore slices to GPU slots
++  -> enqueue the complete logical-to-physical page table
++  -> commit generation/refcount ticket
++  -> execute page-table GET_ROWS and expert segment
++```
++
++The router event for the next use of a layer proves that its earlier expert
++segment has completed before the earlier ticket is completed and released.
++Only a matching `(slot, generation)` reference can be completed or released;
++referenced and H2D-pending slots are not eviction candidates. Uploads and the
++page-table update share the concrete compute backend stream, so publication is
++ordered after every required payload without a backend/device-wide barrier.
++
++Phase 4 intentionally fails when one router boundary has more unique active
++experts than configured slots. It does not split the micro-batch or reduce
++`n_ubatch`; expert waves are Phase 5. Full-capacity caches choose identity slots
++when available, while bounded caches use deterministic first-empty then LRU
++placement.
++
+ ### RouterBridge
+ 
+ The router boundary produces exact top-k IDs and token counts. The preferred
+@@ -229,6 +262,30 @@ as decode; all ubatches produced by one logical call retain that phase. This
+ classification is telemetry metadata only. It is not the semantic request
+ lifecycle required by decode EAMC in Phase 8.
+ 
++#### Phase 4 demand boundary implementation
++
++Phase 4 adds `GGML_TENSOR_FLAG_MOE_BOUNDARY` and a dedicated scheduler callback
++whose only production use is the bounded MoE page-table segment. The scheduler
++creates a split immediately before the marked `GET_ROWS`. It first submits the
++router segment, then the callback copies the contiguous logical IDs into a
++bounded pinned buffer, records and waits for a backend event, performs the
++model-owned demand plan/uploads, and finally submits the expert segment.
++
++The exact top-k view and its argsort backing tensor are both retained as graph
++outputs while a page table is active. This is required for CUDA top-k fusion:
++retaining only the downstream physical-ID tensor permits allocator reuse of
++the router backing and changes selected experts. This lifetime rule is covered
++by target golden logits and is shared with Phase 1 telemetry.
++
++The dedicated callback is separate from `ggml_backend_sched_eval_callback`.
++Disabled models do not install it, do not mark MoE boundary tensors, and retain
++the upstream split topology.
++
++The Phase 4 target requires the router and expert segment to resolve to the
++same backend instance on the runtime device. A different stream/backend is
++rejected because Phase 4 has not yet introduced the cross-stream event graph
++required for safe staging reuse; that is Phase 6 work.
++
+ ### TransferScheduler
+ 
+ The scheduler owns bounded queues and event tickets. Priority order starts with:
+@@ -241,6 +298,12 @@ Stale speculative tasks can be canceled before starting or deprioritized after
+ new router evidence. Demand waits only for its required tickets. A layer never
+ uses a full backend or device synchronization as its dependency mechanism.
+ 
++Phase 4 implements only the synchronous-control, demand-priority subset: one
++router event, one transfer event, bounded pinned router/page-table staging, and
++generation/refcount tickets. It does not claim H2D/compute overlap and has no
++prefetch queue. Phase 6 must introduce separate transfer/compute dependency
++handling and prove overlap with event timelines.
++
+ ### Metrics
+ 
+ Default metrics are bounded counters and accumulated durations. Detailed event
+diff --git a/docs/integration-map.md b/docs/integration-map.md
+index 61606a521..88f27917a 100644
+--- a/docs/integration-map.md
++++ b/docs/integration-map.md
+@@ -224,3 +224,32 @@ The runtime performs synchronous buffer writes only while the model is being
+ initialized. Phase 3 does not modify `ggml-backend.cpp`, use its router-driven
+ active-slice copy, synchronize a backend per MoE layer, install an eval
+ callback, or issue a HostRamStore read during graph execution.
++
++## Phase 4 bounded demand integration
++
++Phase 4 extends the existing backend scheduler with one semantic split type;
++it does not install or repurpose the generic eval callback.
++
++| Area | Phase 4 location | Implemented behavior |
++| --- | --- | --- |
++| Typed opt-in | `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}` | `--moe-demand-slots STORE` plus explicit `--moe-slots-per-layer N`; both are disabled by default |
++| Runtime ownership | `llama_model::impl` in `src/llama-model.cpp` | Owns one `llama_moe_demand_runtime`, HostRamStore, device events, staging, slot tensors, page tables, caches, and metrics |
++| Scheduler contract | `ggml/include/ggml{,-backend}.h`, `ggml/src/ggml-backend.cpp` | Marks the physical-ID `GET_ROWS`, creates a split before it, and invokes a dedicated MoE callback before submitting that segment |
++| Context binding | `src/llama-context.cpp` | Installs the callback only for a model with demand slots and routes it back to that model owner |
++| Router lifetime | `src/llama-graph.cpp` | Retains the exact top-k view and argsort backing, then exposes `CONT -> GET_ROWS -> RESHAPE` as the semantic boundary |
++| LRU and tickets | `src/llama-moe-demand.{h,cpp}` | Transactional first-empty/LRU planning, generation/refcount protection, capacity failure, completion/release tickets, and bounded metrics |
++| Router completion | `src/llama-moe-demand.cpp` | Uses compact I32 D2H, a backend event record, and event synchronization; adds no backend/device-wide synchronization |
++| Expert upload | `src/llama-moe-demand.cpp` | Enqueues complete gate/up/down slices from HostRamStore, then enqueues the page table on the same concrete device stream |
++| Quantized mapping tests | `tests/test-moe-static-slots.cpp` | Non-identity F32, Q4_K, Q5_K, and Q6_K logical/physical mappings compare with zero output error on CUDA |
++| Scheduler/fault tests | `tests/test-moe-scheduler.cpp` | CPU and CUDA graphs prove the boundary split, callback order, mapping result, and callback failure propagation |
++| Cache/fault tests | `tests/test-moe-demand.cpp` | Covers dimensions, deduplication, deterministic LRU, capacity failure, full-capacity identity, stale plans/tickets, refcounts, and abandoned plans |
++
++The Phase 4 callback reads the exact router IDs rather than the existing
++cross-backend weight-copy heuristic. This is necessary because the new GPU
++allocation is genuinely bounded rather than a full-size mirror. The existing
++CUDA async tensor and event APIs remain the transfer primitives.
++
++Phase 4 supports only router working sets that fit one layer's configured
++slots. It does not reduce `n_ubatch`, create expert waves, overlap H2D with
++expert compute, query EAMC, create predictive prefetch work, or read an SSD.
++Those capabilities remain behind Phases 5, 6, 8, 9, and 10 respectively.
+diff --git a/docs/v2-progress.md b/docs/v2-progress.md
+index 9065692c5..af3d7f982 100644
+--- a/docs/v2-progress.md
++++ b/docs/v2-progress.md
+@@ -1,6 +1,6 @@
+ # MoE Offload v2 Progress
+ 
+-Last updated: 2026-07-15 UTC
++Last updated: 2026-07-16 UTC
+ 
+ This document is the authoritative completion record for the v2 worktree. A
+ phase is complete only after its implementation, required tests, raw results,
+@@ -57,7 +57,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
+ | 1 - router activation trace | COMPLETE | Build 684/684; CTest 46/46; trace, golden, and performance gates passed |
+ | 2 - strict manifest and HostRamStore | COMPLETE | Build 689/689; CTest 47/47; sanitizer, corruption, target repack, golden, and performance gates passed |
+ | 3 - static GPU slots and page table | COMPLETE | Build 694/694; CTest 49/49; sanitizers, target static-slot golden, and Patched-off gates passed |
+-| 4 - event-ticket LRU demand load | NOT STARTED | Phase 3 must pass first |
++| 4 - event-ticket LRU demand load | COMPLETE | Build 699/699; CTest 51/51; sanitizers, bounded target golden with misses/evictions, capacity fault, and Patched-off gates passed |
+ | 5 - prefill expert waves | NOT STARTED | Phase 4 must pass first |
+ | 6 - asynchronous transfer overlap | NOT STARTED | Phase 5 must pass first |
+ | 7 - credible LRU baseline | NOT STARTED | Phase 6 must pass first |
+@@ -421,6 +421,114 @@ overlap, EAMC, prefetch, or SSD. Those remain behind later phase gates.
+ 
+ The independent Phase 3 commit is the commit containing this section.
+ 
++## Phase 4 record
++
++### Completed scope and invariants
++
++Phase 4 starts from commit
++`2f42c57275459233debeb386b281b52f43078529`. It adds bounded, per-layer GPU
++slots and correctness-first LRU demand loading from the Phase 2 HostRamStore.
++It does not add prefill waves, transfer/compute overlap, EAMC, predictive
++prefetch, or SSD.
++
++The implementation preserves these invariants:
++
++- A dedicated scheduler boundary occurs immediately before the GPU page-table
++  lookup. It is not implemented with the generic eval callback.
++- The router segment produces exact logical top-k IDs. Only their compact I32
++  view is copied to bounded pinned host staging, and completion is waited with
++  a backend event rather than a backend/device-wide synchronize.
++- One slot contains a complete gate/up/down expert group. H2D is enqueued before
++  the corresponding logical-to-physical mapping becomes compute-visible.
++- Every slot reuse increments a generation. Completion and release accept only
++  matching event tickets; stale tickets cannot publish or release a reused
++  slot.
++- A slot referenced by the current expert segment is not evictable. Among
++  eligible resident slots, demand replacement is deterministic LRU.
++- Runtime, cache, events, staging, page tables, and metrics are owned by one
++  model and concrete device. There is no process-global runtime singleton.
++- Phase 4 supports a router working set only when its unique active experts fit
++  the configured slots for that layer. A larger prefill working set fails
++  explicitly; Phase 5 will add expert waves.
++- The configured `n_ubatch` is never reduced to satisfy slot capacity.
++- Host DRAM remains the only backing store. Runtime inference performs no SSD
++  read and does not label current-layer demand loading as prefetch.
++- The option-disabled path does not install the dedicated scheduler callback,
++  allocate cache/event/staging state, or change graph splits.
++
++The gate requires deterministic cache/eviction/ticket/fault tests, a dedicated
++scheduler-boundary test, CUDA sanitizer coverage, target-model golden logits
++under bounded slots with real misses and evictions, a proof that no per-layer
++backend/device synchronize was added, unchanged effective `n_ubatch`, and the
++same Stock/Patched-off functional and performance comparison used by earlier
++phases. Completion will be recorded only after raw evidence and an independent
++Phase 4 commit exist.
++
++### Phase 4 implementation and evidence
++
++Phase 4 adds a model-owned `llama_moe_demand_runtime`, bounded complete expert
++groups, per-layer deterministic LRU state, generation/refcount tickets,
++bounded pinned router/page-table staging, device events, metrics, and typed
++model/CLI configuration. A dedicated scheduler callback forces a semantic
++split immediately before each page-table `GET_ROWS`; the generic eval callback
++is not used.
++
++The callback waits only for a router event after compact I32 D2H. It enqueues
++complete HostRamStore expert slices and the corresponding page table on the
++same concrete CUDA backend stream, then the scheduler submits the expert
++segment. It adds no backend/device-wide synchronization. The target requires
++router and expert work to use the same backend instance; cross-stream transfer
++dependencies remain Phase 6.
++
++The exact top-k view and its argsort backing are retained across the split.
++This was required for correctness: a diagnostic 256-slot run proved payload,
++page-table, and mapped-ID bytes were correct but still changed logits until the
++router backing lifetime was protected. With the fix, full-capacity and bounded
++LRU demand modes reproduce Stock exactly.
++
++Changed source and test files:
++
++- `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}`
++- `ggml/include/{ggml.h,ggml-backend.h}`, `ggml/src/ggml-backend.cpp`
++- `src/llama-context.cpp`, `src/llama-graph.cpp`
++- `src/llama-model.{h,cpp}`, `src/llama-moe-demand.{h,cpp}`
++- `tests/test-moe-demand.cpp`, `tests/test-moe-scheduler.cpp`
++- `tests/test-moe-static-slots.cpp`, `tests/CMakeLists.txt`
++- `docs/architecture.md`, `docs/integration-map.md`
++
++The fresh CUDA Release build completed 699/699 targets. Dedicated MoE tests
++passed 6/6; ASan+UBSan passed 4/4; and the final main-label regression passed
++51/51 in 1519.12 seconds, including the unchanged full backend operation
++matrix in 1404.27 seconds. NVIDIA Compute Sanitizer reported zero errors and
++zero leaked bytes for the dedicated CPU/CUDA scheduler test and F32, Q4_K,
++Q5_K, and Q6_K non-identity slot mappings. Every mapping comparison had zero
++absolute output error.
++
++On Qwen3.6-35B-A3B-UD-Q4_K_M, 112 slots per layer allocate 8164.66 MiB of
++expert GPU slots, retain `n_ubatch=512`, and produce 42 graph splits. Across
++warmup plus the fixed 21-token prompt, the runtime observed 80 boundaries,
++200 hits, 3270 misses, 12 evictions, 6,248,759,296 expert H2D bytes, 80
++transfer tickets, zero capacity failures, and zero stale tickets. Stock,
++Patched-off, and Demand-LRU logits/text/prompt/tokens are byte-identical; the
++logits SHA-256 is
++`d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff`.
++
++An eight-slot target fault run exits nonzero with the required explicit
++capacity error and does not reduce `n_ubatch`. Patched-off retains two graph
++splits and passes the performance gate: pp512 is 5133.940543 tok/s
++(+0.060764% versus Stock) and tg128 is 157.553899 tok/s (-0.111736%).
++
++The bounded demand prompt rate is 11.85 tok/s. This is recorded as a Phase 4
++correctness result, not a credible LRU performance baseline or overlap result.
++The first store access is page-cache-unclassified because the shared server's
++OS cache was not dropped; later access is warm. Exact commands, complete raw
++output, checksums, failed-attempt provenance, and derived gates are in
++`docs/benchmarks/moe-v2/phase4/phase4-summary.md` and adjacent files.
++
++Phase 4 implements no waves, H2D/compute overlap, EAMC, predictive prefetch, or
++SSD tier. Phase 5 remains NOT STARTED. The independent Phase 4 commit is the
++commit containing this record.
++
+ ## Design corrections applied to the source documents
+ 
+ The source execution recommendation allowed a separate prefill EAMC. The user
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 2924fdbe9..1f38a6832 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -313,6 +313,15 @@ extern "C" {
+     //
+     typedef bool (*ggml_backend_sched_eval_callback)(struct ggml_tensor * t, bool ask, void * user_data);
+ 
++    // Dedicated boundary used by bounded MoE slot runtimes.
++    typedef enum ggml_status (*ggml_backend_sched_moe_callback)(
++            ggml_backend_t ids_backend,
++            ggml_backend_t compute_backend,
++            struct ggml_tensor * physical_ids,
++            struct ggml_tensor * page_table,
++            struct ggml_tensor * logical_ids,
++            void * user_data);
++
+     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
+     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
+     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
+@@ -351,6 +360,9 @@ extern "C" {
+     // Set a callback to be called for each resulting node during graph compute
+     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+ 
++    // Set a dedicated callback invoked before a GGML_TENSOR_FLAG_MOE_BOUNDARY segment.
++    GGML_API void                 ggml_backend_sched_set_moe_callback(ggml_backend_sched_t sched, ggml_backend_sched_moe_callback callback, void * user_data);
++
+     //
+     // Meta backend
+     //
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index b2859ebe7..0a9cc7559 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -650,6 +650,7 @@ extern "C" {
+         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
+         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
++        GGML_TENSOR_FLAG_MOE_BOUNDARY = 32, // ...starts a dedicated MoE scheduler segment
+     };
+ 
+     enum ggml_tri_type {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 87615921c..bbe8cdb5d 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -813,6 +813,9 @@ struct ggml_backend_sched {
+     ggml_backend_sched_eval_callback callback_eval;
+     void * callback_eval_user_data;
+ 
++    ggml_backend_sched_moe_callback callback_moe;
++    void * callback_moe_user_data;
++
+     char * context_buffer;
+     size_t context_buffer_size;
+ 
+@@ -1270,7 +1273,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             GGML_ASSERT(node_backend_id != -1); // all nodes should be assigned by now, this can happen if there is no CPU fallback
+ 
+             // check if we should start a new split based on the sources of the current node
+-            bool need_new_split = false;
++            bool need_new_split = sched->callback_moe != NULL &&
++                (node->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0 && i > split->i_start;
+             if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     struct ggml_tensor * src = node->src[j];
+@@ -1551,6 +1555,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+ 
++        if (sched->callback_moe && split->graph.n_nodes > 0) {
++            struct ggml_tensor * boundary = split->graph.nodes[0];
++            if ((boundary->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0) {
++                GGML_ASSERT(boundary->op == GGML_OP_GET_ROWS);
++                struct ggml_tensor * page_table = boundary->src[0];
++                struct ggml_tensor * logical_ids = boundary->src[1];
++                ggml_backend_t ids_backend = ggml_backend_sched_get_tensor_backend(sched, logical_ids);
++                enum ggml_status ec = sched->callback_moe(
++                    ids_backend,
++                    split_backend,
++                    boundary,
++                    page_table,
++                    logical_ids,
++                    sched->callback_moe_user_data);
++                if (ec != GGML_STATUS_SUCCESS) {
++                    return ec;
++                }
++            }
++        }
++
+         // copy the input tensors to the split backend
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
+@@ -1920,6 +1944,15 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
+     sched->callback_eval_user_data = user_data;
+ }
+ 
++void ggml_backend_sched_set_moe_callback(
++        ggml_backend_sched_t sched,
++        ggml_backend_sched_moe_callback callback,
++        void * user_data) {
++    GGML_ASSERT(sched);
++    sched->callback_moe = callback;
++    sched->callback_moe_user_data = user_data;
++}
++
+ int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     return sched->n_splits;
+diff --git a/include/llama.h b/include/llama.h
+index 329b4910e..3b33f28e2 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -336,6 +336,12 @@ extern "C" {
+         // Optional Phase 3 full-resident static MoE expert store. NULL disables it.
+         const char * moe_static_slots_path;
+ 
++        // Optional Phase 4 HostRamStore used for bounded LRU demand slots. NULL disables it.
++        const char * moe_demand_slots_path;
++
++        // Number of physical expert slots per layer in Phase 4 demand mode.
++        uint32_t moe_slots_per_layer;
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool use_mmap;        // use mmap if possible
+diff --git a/scripts/moe-v2/phase4-audit.sh b/scripts/moe-v2/phase4-audit.sh
+new file mode 100755
+index 000000000..66bec1569
+--- /dev/null
++++ b/scripts/moe-v2/phase4-audit.sh
+@@ -0,0 +1,40 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase4}
++source_scope=(
++    ':!docs/benchmarks/moe-v2/phase4'
++    ':!build-phase4'
++    ':!build-phase4-sanitize'
++)
++implementation_scope=(include src common examples tools tests ggml)
++
++mkdir -p "${out_dir}"
++
++git status --short > "${out_dir}/source-status.txt"
++git diff HEAD --check -- . "${source_scope[@]}" > "${out_dir}/source-diff-check.txt"
++git diff HEAD --stat -- . "${source_scope[@]}" > "${out_dir}/source-diff-stat.txt"
++git diff HEAD --binary -- . "${source_scope[@]}" > "${out_dir}/source-diff.patch"
++
++{
++    printf 'Added generic eval callback page-fault lines:\n'
++    git diff HEAD --unified=0 -- "${implementation_scope[@]}" | rg '^\+.*(set_eval_callback|callback_eval)' || true
++    printf '\nAdded n_ubatch assignments:\n'
++    git diff HEAD --unified=0 -- "${implementation_scope[@]}" | rg '^\+.*n_ubatch[[:space:]]*=' || true
++    printf '\nBackend/device-wide synchronization in Phase 4 implementation:\n'
++    rg -n 'backend_synchronize|sched_synchronize|cudaDeviceSynchronize' \
++        src/llama-moe-demand.cpp src/llama-moe-demand.h || true
++    printf '\nEvent synchronization in Phase 4 implementation (router event only):\n'
++    rg -n 'event_(record|wait|synchronize)' src/llama-moe-demand.cpp src/llama-moe-demand.h || true
++    printf '\nMutable process-global runtime candidates:\n'
++    rg -n '^[[:space:]]*static[[:space:]].*(mutex|unique_ptr|shared_ptr|store|runtime|instance)' \
++        src/llama-moe-demand.cpp src/llama-moe-demand.h src/llama-model.cpp || true
++    printf '\nEAMC, predictive prefetch, or SSD implementation:\n'
++    rg -ni 'eamc|prefetch|ssd|fread' \
++        src/llama-moe-demand.cpp src/llama-moe-demand.h tests/test-moe-demand.cpp tests/test-moe-scheduler.cpp || true
++    printf '\nRuntime HostRamStore access sites (demand upload only):\n'
++    rg -n 'store_\.(get|entry)' src/llama-moe-demand.cpp || true
++    printf '\nFull-store pinned allocation candidates:\n'
++    rg -n 'cudaHostAlloc|mlock|pin_memory' src/llama-moe-demand.cpp src/llama-moe-demand.h || true
++} > "${out_dir}/forbidden-path-audit.txt"
+diff --git a/scripts/moe-v2/phase4-build.sh b/scripts/moe-v2/phase4-build.sh
+new file mode 100755
+index 000000000..aa47f780e
+--- /dev/null
++++ b/scripts/moe-v2/phase4-build.sh
+@@ -0,0 +1,46 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase4}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase4}
++jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-32}
++
++mkdir -p "${out_dir}"
++
++configure=(
++    cmake
++    -S .
++    -B "${build_dir}"
++    -G Ninja
++    -DCMAKE_BUILD_TYPE=Release
++    -DCMAKE_CUDA_ARCHITECTURES=89-real
++    -DGGML_CUDA=ON
++    -DGGML_CUDA_CUB_3DOT2=ON
++    -DGGML_NATIVE=OFF
++    -DLLAMA_BUILD_TESTS=ON
++    -DLLAMA_BUILD_TOOLS=ON
++    -DLLAMA_BUILD_EXAMPLES=ON
++    -DLLAMA_BUILD_SERVER=ON
++    -DLLAMA_BUILD_UI=OFF
++    -DLLAMA_BUILD_APP=OFF
++)
++printf '%q ' "${configure[@]}" > "${out_dir}/configure-command.txt"
++printf '\n' >> "${out_dir}/configure-command.txt"
++{ time "${configure[@]}"; } > "${out_dir}/configure-output.txt" 2>&1
++
++cmake -LA -N "${build_dir}" > "${out_dir}/cmake-cache.txt"
++
++build=(cmake --build "${build_dir}" --parallel "${jobs}")
++printf '%q ' "${build[@]}" > "${out_dir}/build-command.txt"
++printf '\n' >> "${out_dir}/build-command.txt"
++{ time "${build[@]}"; } > "${out_dir}/build-output.txt" 2>&1
++
++find "${build_dir}/bin" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort > "${out_dir}/build-artifacts.txt"
++sha256sum \
++    "${build_dir}/bin/llama-bench" \
++    "${build_dir}/bin/llama-debug" \
++    "${build_dir}/bin/test-moe-demand" \
++    "${build_dir}/bin/test-moe-scheduler" \
++    "${build_dir}/bin/test-moe-static-slots" \
++    > "${out_dir}/build-artifacts-sha256.txt"
+diff --git a/scripts/moe-v2/phase4-compute-sanitize.sh b/scripts/moe-v2/phase4-compute-sanitize.sh
+new file mode 100755
+index 000000000..dced46871
+--- /dev/null
++++ b/scripts/moe-v2/phase4-compute-sanitize.sh
+@@ -0,0 +1,23 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase4}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase4}
++
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++for test_name in test-moe-static-slots test-moe-scheduler; do
++    command=(
++        compute-sanitizer
++        --tool memcheck
++        --error-exitcode 99
++        --leak-check full
++        "${build_dir}/bin/${test_name}"
++    )
++    printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/compute-sanitizer-${test_name}-command.txt"
++    printf '%q ' "${command[@]}" >> "${out_dir}/compute-sanitizer-${test_name}-command.txt"
++    printf '\n' >> "${out_dir}/compute-sanitizer-${test_name}-command.txt"
++    { time "${command[@]}"; } > "${out_dir}/compute-sanitizer-${test_name}-output.txt" 2>&1
++done
+diff --git a/scripts/moe-v2/phase4-finalize.sh b/scripts/moe-v2/phase4-finalize.sh
+new file mode 100755
+index 000000000..8ebf2b9a9
+--- /dev/null
++++ b/scripts/moe-v2/phase4-finalize.sh
+@@ -0,0 +1,76 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase4}
++stock_dir=${STOCK_DIR:-docs/benchmarks/moe-v2/phase0}
++model_name=llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M
++expected_store_sha=7c4f01d63cc5b8f2b215557488694d9ca509e2f0424b7211a961be02816280a0
++
++sha256sum "${out_dir}/patched-off-golden"/* | sort > "${out_dir}/patched-off-golden-sha256.txt"
++sha256sum "${out_dir}/demand-lru-golden"/* | sort > "${out_dir}/demand-lru-golden-sha256.txt"
++
++{
++    for suffix in .bin .txt -prompt.txt -tokens.bin; do
++        stock="${stock_dir}/stock-golden/${model_name}${suffix}"
++        patched="${out_dir}/patched-off-golden/${model_name}${suffix}"
++        demand="${out_dir}/demand-lru-golden/${model_name}${suffix}"
++        cmp "${stock}" "${patched}"
++        cmp "${patched}" "${demand}"
++        printf '%s: Stock == Patched-off == Demand-LRU\n' "${suffix}"
++    done
++} > "${out_dir}/golden-comparison.txt"
++
++metrics_line=$(rg 'demand MoE metrics:' "${out_dir}/demand-lru-golden-stderr.txt")
++printf '%s\n' "${metrics_line}" > "${out_dir}/demand-metrics.txt"
++misses=$(sed -n 's/.* misses=\([0-9][0-9]*\).*/\1/p' <<< "${metrics_line}")
++evictions=$(sed -n 's/.* evictions=\([0-9][0-9]*\).*/\1/p' <<< "${metrics_line}")
++capacity_failures=$(sed -n 's/.* capacity_failures=\([0-9][0-9]*\).*/\1/p' <<< "${metrics_line}")
++stale_tickets=$(sed -n 's/.* stale_tickets=\([0-9][0-9]*\).*/\1/p' <<< "${metrics_line}")
++test "${misses}" -gt 0
++test "${evictions}" -gt 0
++test "${capacity_failures}" -eq 0
++test "${stale_tickets}" -eq 0
++rg -q 'n_ubatch      = 512' "${out_dir}/demand-lru-golden-stderr.txt"
++rg -q 'graph splits = 42' "${out_dir}/demand-lru-golden-stderr.txt"
++rg -q 'demand MoE slots loaded: layers=40 experts=256 slots_per_layer=112 ' \
++    "${out_dir}/demand-lru-golden-stderr.txt"
++rg -q 'graph splits = 2' "${out_dir}/patched-off-golden-stderr.txt"
++printf 'misses=%s evictions=%s capacity_failures=%s stale_tickets=%s n_ubatch=512\n' \
++    "${misses}" "${evictions}" "${capacity_failures}" "${stale_tickets}" > "${out_dir}/demand-gate.txt"
++
++test "$(cat "${out_dir}/capacity-failure-status.txt")" -ne 0
++rg -q 'active MoE experts exceed Phase 4 slot capacity' "${out_dir}/capacity-failure-stderr.txt"
++printf 'expected capacity failure observed with slots_per_layer=8\n' > "${out_dir}/capacity-failure-gate.txt"
++
++jq -n \
++    --slurpfile stock "${stock_dir}/stock-bench.json" \
++    --slurpfile patched "${out_dir}/patched-off-bench.json" '
++    def test($rows; $prompt): $rows[0] | map(select(.n_prompt == $prompt))[0];
++    (test($stock; 512)) as $stock_pp |
++    (test($stock; 0)) as $stock_tg |
++    (test($patched; 512)) as $patched_pp |
++    (test($patched; 0)) as $patched_tg |
++    {
++        stock: { pp512: $stock_pp, tg128: $stock_tg },
++        patched_off: { pp512: $patched_pp, tg128: $patched_tg },
++        delta_percent: {
++            pp512: (100 * ($patched_pp.avg_ts / $stock_pp.avg_ts - 1)),
++            tg128: (100 * ($patched_tg.avg_ts / $stock_tg.avg_ts - 1))
++        },
++        gate: {
++            pp512_within_2_percent: ($patched_pp.avg_ts >= 0.98 * $stock_pp.avg_ts),
++            tg128_within_2_percent: ($patched_tg.avg_ts >= 0.98 * $stock_tg.avg_ts)
++        }
++    }
++' > "${out_dir}/performance-comparison.json"
++jq -e '.gate.pp512_within_2_percent and .gate.tg128_within_2_percent' \
++    "${out_dir}/performance-comparison.json" > "${out_dir}/performance-gate.txt"
++
++test "$(cut -d' ' -f1 docs/benchmarks/moe-v2/phase2/store-sha256.txt)" = "${expected_store_sha}"
++
++sha256sum \
++    "${out_dir}/patched-off-golden/${model_name}.bin" \
++    "${out_dir}/demand-lru-golden/${model_name}.bin" \
++    "${out_dir}/patched-off-bench.json" \
++    > "${out_dir}/raw-results-sha256.txt"
+diff --git a/scripts/moe-v2/phase4-run.sh b/scripts/moe-v2/phase4-run.sh
+new file mode 100755
+index 000000000..c76e81262
+--- /dev/null
++++ b/scripts/moe-v2/phase4-run.sh
+@@ -0,0 +1,108 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase4}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase4}
++model=${MODEL:-/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}
++store=${STORE:-build-phase2-data/Qwen3.6-35B-A3B-UD-Q4_K_M.moev2}
++slots=${SLOTS_PER_LAYER:-112}
++prompt='Explain in one paragraph why overlapping host-to-device transfers with GPU compute can reduce MoE inference latency.'
++
++mkdir -p "${out_dir}"
++rm -rf "${out_dir}/patched-off-golden" "${out_dir}/demand-lru-golden" "${out_dir}/capacity-failure-golden"
++export CUDA_VISIBLE_DEVICES=0
++
++nvidia-smi \
++    --query-gpu=timestamp,uuid,pci.bus_id,pstate,memory.total,memory.used,memory.free,utilization.gpu,power.draw,clocks.current.sm,clocks.current.memory \
++    --format=csv,noheader > "${out_dir}/gpu-before.txt"
++
++common_debug=(
++    "${build_dir}/bin/llama-debug"
++    -m "${model}"
++    -p "${prompt}"
++    -c 2048
++    -b 2048
++    -ub 512
++    -t 16
++    -tb 16
++    -ngl all
++    -sm none
++    -mg 0
++    -dev CUDA0
++    --fit off
++    --mmap
++    --no-direct-io
++    -fa auto
++    --offline
++    --save-logits
++    -lv 4
++)
++
++patched_command=("${common_debug[@]}" --logits-output-dir "${out_dir}/patched-off-golden")
++printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/patched-off-golden-command.txt"
++printf '%q ' "${patched_command[@]}" >> "${out_dir}/patched-off-golden-command.txt"
++printf '\n' >> "${out_dir}/patched-off-golden-command.txt"
++{ time "${patched_command[@]}"; } > "${out_dir}/patched-off-golden-stdout.txt" 2> "${out_dir}/patched-off-golden-stderr.txt"
++
++demand_command=(
++    "${common_debug[@]}"
++    --moe-demand-slots "${store}"
++    --moe-slots-per-layer "${slots}"
++    --logits-output-dir "${out_dir}/demand-lru-golden"
++)
++printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/demand-lru-golden-command.txt"
++printf '%q ' "${demand_command[@]}" >> "${out_dir}/demand-lru-golden-command.txt"
++printf '\n' >> "${out_dir}/demand-lru-golden-command.txt"
++{ time "${demand_command[@]}"; } > "${out_dir}/demand-lru-golden-stdout.txt" 2> "${out_dir}/demand-lru-golden-stderr.txt"
++
++capacity_command=(
++    "${common_debug[@]}"
++    --moe-demand-slots "${store}"
++    --moe-slots-per-layer 8
++    --logits-output-dir "${out_dir}/capacity-failure-golden"
++)
++printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/capacity-failure-command.txt"
++printf '%q ' "${capacity_command[@]}" >> "${out_dir}/capacity-failure-command.txt"
++printf '\n' >> "${out_dir}/capacity-failure-command.txt"
++set +e
++{ time "${capacity_command[@]}"; } > "${out_dir}/capacity-failure-stdout.txt" 2> "${out_dir}/capacity-failure-stderr.txt"
++capacity_status=$?
++set -e
++printf '%d\n' "${capacity_status}" > "${out_dir}/capacity-failure-status.txt"
++test "${capacity_status}" -ne 0
++
++bench_command=(
++    "${build_dir}/bin/llama-bench"
++    -m "${model}"
++    -p 512
++    -n 128
++    -b 2048
++    -ub 512
++    -ctk f16
++    -ctv f16
++    -t 16
++    -ngl -1
++    -ncmoe 0
++    -sm none
++    -mg 0
++    -dev CUDA0
++    -nkvo 0
++    -fa auto
++    -mmp 1
++    -dio 0
++    -nopo 0
++    --no-host 0
++    -r 3
++    --delay 1
++    --offline
++    -o json
++)
++printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/patched-off-bench-command.txt"
++printf '%q ' "${bench_command[@]}" >> "${out_dir}/patched-off-bench-command.txt"
++printf '\n' >> "${out_dir}/patched-off-bench-command.txt"
++{ time "${bench_command[@]}"; } > "${out_dir}/patched-off-bench.json" 2> "${out_dir}/patched-off-bench-stderr.txt"
++
++nvidia-smi \
++    --query-gpu=timestamp,uuid,pci.bus_id,pstate,memory.total,memory.used,memory.free,utilization.gpu,power.draw,clocks.current.sm,clocks.current.memory \
++    --format=csv,noheader > "${out_dir}/gpu-after.txt"
+diff --git a/scripts/moe-v2/phase4-sanitize.sh b/scripts/moe-v2/phase4-sanitize.sh
+new file mode 100755
+index 000000000..e1aadf77c
+--- /dev/null
++++ b/scripts/moe-v2/phase4-sanitize.sh
+@@ -0,0 +1,41 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${SANITIZE_BUILD_DIR:-build-phase4-sanitize}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase4}
++jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-32}
++
++mkdir -p "${out_dir}"
++
++configure=(
++    cmake
++    -S .
++    -B "${build_dir}"
++    -G Ninja
++    -DCMAKE_BUILD_TYPE=RelWithDebInfo
++    -DGGML_CUDA=OFF
++    -DGGML_NATIVE=OFF
++    -DLLAMA_SANITIZE_ADDRESS=ON
++    -DLLAMA_SANITIZE_UNDEFINED=ON
++    -DLLAMA_BUILD_TESTS=ON
++    -DLLAMA_BUILD_TOOLS=OFF
++    -DLLAMA_BUILD_EXAMPLES=OFF
++    -DLLAMA_BUILD_SERVER=OFF
++    -DLLAMA_BUILD_UI=OFF
++    -DLLAMA_BUILD_APP=OFF
++)
++printf '%q ' "${configure[@]}" > "${out_dir}/sanitize-configure-command.txt"
++printf '\n' >> "${out_dir}/sanitize-configure-command.txt"
++{ time "${configure[@]}"; } > "${out_dir}/sanitize-configure-output.txt" 2>&1
++
++build=(cmake --build "${build_dir}" --target test-moe-store test-moe-static test-moe-demand test-moe-scheduler --parallel "${jobs}")
++printf '%q ' "${build[@]}" > "${out_dir}/sanitize-build-command.txt"
++printf '\n' >> "${out_dir}/sanitize-build-command.txt"
++{ time "${build[@]}"; } > "${out_dir}/sanitize-build-output.txt" 2>&1
++
++test_command=(ctest --test-dir "${build_dir}" -R '^test-moe-(store|static|demand|scheduler)$' --output-on-failure)
++printf 'ASAN_OPTIONS=detect_leaks=1 ' > "${out_dir}/sanitize-test-command.txt"
++printf '%q ' "${test_command[@]}" >> "${out_dir}/sanitize-test-command.txt"
++printf '\n' >> "${out_dir}/sanitize-test-command.txt"
++{ time env ASAN_OPTIONS=detect_leaks=1 "${test_command[@]}"; } > "${out_dir}/sanitize-test-output.txt" 2>&1
+diff --git a/scripts/moe-v2/phase4-test.sh b/scripts/moe-v2/phase4-test.sh
+new file mode 100755
+index 000000000..c4d425d27
+--- /dev/null
++++ b/scripts/moe-v2/phase4-test.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase4}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase4}
++
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++unit_command=(ctest --test-dir "${build_dir}" -R '^test-moe-(demand|scheduler|static|static-slots|store|telemetry)$' --output-on-failure)
++printf '%q ' "${unit_command[@]}" > "${out_dir}/unit-test-command.txt"
++printf '\n' >> "${out_dir}/unit-test-command.txt"
++{ time "${unit_command[@]}"; } > "${out_dir}/unit-test-output.txt" 2>&1
++
++ctest --test-dir "${build_dir}" --show-only=json-v1 > "${out_dir}/ctest-list.json"
++
++regression_command=(ctest --test-dir "${build_dir}" --label-regex main --timeout 3600 --output-on-failure)
++printf '%q ' "${regression_command[@]}" > "${out_dir}/ctest-command.txt"
++printf '\n' >> "${out_dir}/ctest-command.txt"
++{ time "${regression_command[@]}"; } > "${out_dir}/ctest-output.txt" 2>&1
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d8af5d44f..d39086550 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -34,6 +34,7 @@ add_library(llama
+             llama-model-loader.cpp
+             llama-model-saver.cpp
+             llama-model.cpp
++            llama-moe-demand.cpp
+             llama-moe-static.cpp
+             llama-moe-telemetry.cpp
+             llama-moe-store.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index fcbf4cf76..e9989797c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -32,6 +32,25 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
+     throw std::runtime_error("Unsupported ctx type");
+ }
+ 
++static enum ggml_status llama_moe_demand_boundary(
++        ggml_backend_t ids_backend,
++        ggml_backend_t compute_backend,
++        ggml_tensor * physical_ids,
++        ggml_tensor * page_table,
++        ggml_tensor * logical_ids,
++        void * user_data) {
++    (void) physical_ids;
++    const auto * model = static_cast<const llama_model *>(user_data);
++    return model->moe_demand_prepare(ids_backend, compute_backend, page_table, logical_ids);
++}
++
++static void llama_configure_moe_scheduler(ggml_backend_sched_t sched, const llama_model & model) {
++    if (model.moe_demand_slots_enabled()) {
++        ggml_backend_sched_set_moe_callback(
++            sched, llama_moe_demand_boundary, const_cast<llama_model *>(&model));
++    }
++}
++
+ struct llm_fused_op_probe {
+     llm_fused_op op;
+     const char * name;
+@@ -579,6 +598,7 @@ void llama_context::sched_reserve() {
+     gf_res_reserve.reset(new llm_graph_result(max_nodes));
+ 
+     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
++    llama_configure_moe_scheduler(sched.get(), model);
+ 
+     llama_memory_context_ptr mctx;
+     if (memory) {
+@@ -614,6 +634,7 @@ void llama_context::sched_reserve() {
+                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
+                 cparams.pipeline_parallel = false;
+                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
++                llama_configure_moe_scheduler(sched.get(), model);
+                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b5fa9b1ce..58055a074 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1977,9 +1977,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+     ggml_tensor * selected_slots = selected_experts;
+     if (expert_page_table != nullptr) {
++        ggml_set_output(selected_experts);
++        if (selected_experts->view_src != nullptr) {
++            ggml_set_output(selected_experts->view_src);
++        }
+         ggml_tensor * selected_flat = ggml_cont(ctx0, selected_experts);
+         selected_flat = ggml_reshape_1d(ctx0, selected_flat, n_expert_used * n_tokens);
+         selected_slots = ggml_get_rows(ctx0, expert_page_table, selected_flat);
++        selected_slots->flags |= GGML_TENSOR_FLAG_MOE_BOUNDARY;
++        ggml_set_output(selected_slots);
+         selected_slots = ggml_reshape_2d(ctx0, selected_slots, n_expert_used, n_tokens);
+         cb(selected_slots, "ffn_moe_slots", il);
+     }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 063da2a23..4ba29e422 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-mmap.h"
+ #include "llama-cparams.h"
+ #include "llama-model-loader.h"
++#include "llama-moe-demand.h"
+ #include "llama-moe-static.h"
+ 
+ #include "llama-kv-cache.h"
+@@ -25,6 +26,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cfloat>
++#include <cinttypes>
+ #include <cstdint>
+ #include <cstring>
+ #include <cmath>
+@@ -1019,7 +1021,9 @@ struct llama_model::impl {
+ 
+     std::vector<float> tensor_split_owned;
+     std::string moe_static_slots_path_owned;
++    std::string moe_demand_slots_path_owned;
+     std::unique_ptr<llama_moe_static_runtime> moe_static;
++    std::unique_ptr<llama_moe_demand_runtime> moe_demand;
+ };
+ 
+ llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+@@ -1033,10 +1037,25 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+         pimpl->moe_static_slots_path_owned = params.moe_static_slots_path;
+         this->params.moe_static_slots_path = pimpl->moe_static_slots_path_owned.c_str();
+     }
++    if (params.moe_demand_slots_path != nullptr) {
++        pimpl->moe_demand_slots_path_owned = params.moe_demand_slots_path;
++        this->params.moe_demand_slots_path = pimpl->moe_demand_slots_path_owned.c_str();
++    }
+     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+ }
+ 
+ llama_model::~llama_model() {
++    if (pimpl->moe_demand) {
++        const auto metrics = pimpl->moe_demand->metrics();
++        LLAMA_LOG_INFO("%s: demand MoE metrics: boundaries=%" PRIu64 " ids=%" PRIu64
++            " hits=%" PRIu64 " misses=%" PRIu64 " evictions=%" PRIu64
++            " h2d_bytes=%" PRIu64 " router_wait_us=%" PRIu64 " tickets=%" PRIu64
++            " capacity_failures=%" PRIu64 " stale_tickets=%" PRIu64 "\n",
++            __func__, metrics.router_boundaries, metrics.logical_ids,
++            metrics.cache_hits, metrics.cache_misses, metrics.evictions,
++            metrics.h2d_bytes, metrics.router_event_wait_us, metrics.transfer_tickets,
++            metrics.capacity_failures, metrics.stale_ticket_rejections);
++    }
+     for (auto * lora : loras) {
+         delete lora;
+     }
+@@ -1630,8 +1649,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     }
+ 
+     if (ml.no_alloc) {
+-        if (params.moe_static_slots_path != nullptr && params.moe_static_slots_path[0] != '\0') {
+-            throw std::runtime_error("static MoE slots cannot be used with no_alloc");
++        if ((params.moe_static_slots_path != nullptr && params.moe_static_slots_path[0] != '\0') ||
++                (params.moe_demand_slots_path != nullptr && params.moe_demand_slots_path[0] != '\0')) {
++            throw std::runtime_error("MoE slots cannot be used with no_alloc");
+         }
+         return true;
+     }
+@@ -1649,7 +1669,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
+-    init_moe_static_slots(ml);
++    init_moe_slots(ml);
+ 
+     return true;
+ }
+@@ -1667,8 +1687,9 @@ bool is_routed_expert_weight(llm_tensor tensor) {
+ 
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     const bool static_slots = params.moe_static_slots_path != nullptr && params.moe_static_slots_path[0] != '\0';
++    const bool demand_slots = params.moe_demand_slots_path != nullptr && params.moe_demand_slots_path[0] != '\0';
+     const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
+-    if (static_slots && is_routed_expert_weight(tn.tensor)) {
++    if ((static_slots || demand_slots) && is_routed_expert_weight(tn.tensor)) {
+         buft_list_layer = &pimpl->cpu_buft_list;
+     }
+     return ml.create_tensor(
+@@ -1676,27 +1697,35 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+         tn, ne, flags);
+ }
+ 
+-void llama_model_base::init_moe_static_slots(llama_model_loader & ml) {
+-    if (params.moe_static_slots_path == nullptr || params.moe_static_slots_path[0] == '\0') {
++void llama_model_base::init_moe_slots(llama_model_loader & ml) {
++    const bool static_slots = params.moe_static_slots_path != nullptr && params.moe_static_slots_path[0] != '\0';
++    const bool demand_slots = params.moe_demand_slots_path != nullptr && params.moe_demand_slots_path[0] != '\0';
++    if (!static_slots && !demand_slots) {
+         return;
+     }
++    if (static_slots && demand_slots) {
++        throw std::runtime_error("static and demand MoE slots are mutually exclusive");
++    }
++    if (demand_slots && params.moe_slots_per_layer == 0) {
++        throw std::runtime_error("demand MoE slots require a non-zero slots-per-layer value");
++    }
+     if (arch != LLM_ARCH_QWEN35MOE) {
+-        throw std::runtime_error("Phase 3 static MoE slots currently support qwen35moe only");
++        throw std::runtime_error("MoE slots currently support qwen35moe only");
+     }
+     if (ml.model_path.empty() || ml.files.size() != 1) {
+-        throw std::runtime_error("Phase 3 static MoE slots require one file-backed GGUF");
++        throw std::runtime_error("MoE slots require one file-backed GGUF");
+     }
+     if (hparams.n_layer_nextn != 0 || hparams.n_layer() != hparams.n_layer_all) {
+-        throw std::runtime_error("Phase 3 static MoE slots do not support an MTP side model");
++        throw std::runtime_error("MoE slots do not support an MTP side model");
+     }
+ 
+     ggml_backend_dev_t device = dev_layer(0);
+     if (device == nullptr || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+-        throw std::runtime_error("Phase 3 static MoE slots require all model layers on one GPU");
++        throw std::runtime_error("MoE slots require all model layers on one GPU");
+     }
+     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+         if (dev_layer(il) != device) {
+-            throw std::runtime_error("Phase 3 static MoE slots do not support multiple devices");
++            throw std::runtime_error("MoE slots do not support multiple devices");
+         }
+     }
+ 
+@@ -1708,7 +1737,7 @@ void llama_model_base::init_moe_static_slots(llama_model_loader & ml) {
+                 layer.ffn_gate_up_exps_b || layer.ffn_gate_exps_s || layer.ffn_up_exps_s ||
+                 layer.ffn_down_exps_s || layer.ffn_gate_exps_in_s || layer.ffn_up_exps_in_s ||
+                 layer.ffn_down_exps_in_s) {
+-            throw std::runtime_error("Phase 3 static MoE slots do not support expert bias or scale tensors");
++            throw std::runtime_error("MoE slots do not support expert bias or scale tensors");
+         }
+         sources.push_back({
+             il,
+@@ -1721,19 +1750,33 @@ void llama_model_base::init_moe_static_slots(llama_model_loader & ml) {
+ 
+     const llama_moe_sha256 model_sha256 = llama_moe_sha256_file(ml.model_path);
+     ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(device);
+-    pimpl->moe_static = std::make_unique<llama_moe_static_runtime>(
+-        params.moe_static_slots_path,
+-        model_sha256,
+-        arch_name(),
+-        hparams.n_layer(),
+-        hparams.n_expert,
+-        device,
+-        buft,
+-        sources);
++    if (static_slots) {
++        pimpl->moe_static = std::make_unique<llama_moe_static_runtime>(
++            params.moe_static_slots_path,
++            model_sha256,
++            arch_name(),
++            hparams.n_layer(),
++            hparams.n_expert,
++            device,
++            buft,
++            sources);
++    } else {
++        pimpl->moe_demand = std::make_unique<llama_moe_demand_runtime>(
++            params.moe_demand_slots_path,
++            model_sha256,
++            arch_name(),
++            hparams.n_layer(),
++            hparams.n_expert,
++            hparams.n_expert_used,
++            params.moe_slots_per_layer,
++            device,
++            buft,
++            sources);
++    }
+ 
+     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+         auto & layer = layers[il];
+-        const auto & slots = pimpl->moe_static->layer(il);
++        const auto & slots = pimpl->moe_static ? pimpl->moe_static->layer(il) : pimpl->moe_demand->layer(il);
+         layer.ffn_gate_exps = slots.gate;
+         layer.ffn_up_exps = slots.up;
+         layer.ffn_down_exps = slots.down;
+@@ -1751,11 +1794,19 @@ void llama_model_base::init_moe_static_slots(llama_model_loader & ml) {
+         tensors_by_name.emplace_back(ggml_get_name(slots.down), slots.down);
+     }
+ 
+-    LLAMA_LOG_INFO("%s: static MoE slots loaded: layers=%u experts=%u slots_per_layer=%u host=%.2f MiB gpu=%.2f MiB mapping=identity\n",
+-        __func__, pimpl->moe_static->n_layer(), pimpl->moe_static->n_expert(),
+-        pimpl->moe_static->page_table(0).n_slots(),
+-        pimpl->moe_static->host_bytes() / 1024.0 / 1024.0,
+-        pimpl->moe_static->gpu_bytes() / 1024.0 / 1024.0);
++    if (pimpl->moe_static) {
++        LLAMA_LOG_INFO("%s: static MoE slots loaded: layers=%u experts=%u slots_per_layer=%u host=%.2f MiB gpu=%.2f MiB mapping=identity\n",
++            __func__, pimpl->moe_static->n_layer(), pimpl->moe_static->n_expert(),
++            pimpl->moe_static->page_table(0).n_slots(),
++            pimpl->moe_static->host_bytes() / 1024.0 / 1024.0,
++            pimpl->moe_static->gpu_bytes() / 1024.0 / 1024.0);
++    } else {
++        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_layer=%u host=%.2f MiB gpu=%.2f MiB policy=lru\n",
++            __func__, pimpl->moe_demand->n_layer(), pimpl->moe_demand->n_expert(),
++            pimpl->moe_demand->n_slots(),
++            pimpl->moe_demand->host_bytes() / 1024.0 / 1024.0,
++            pimpl->moe_demand->gpu_bytes() / 1024.0 / 1024.0);
++    }
+ }
+ 
+ std::string llama_model::arch_name() const {
+@@ -2097,16 +2148,42 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
+ }
+ 
+ ggml_tensor * llama_model::moe_static_page_table(int il) const {
+-    if (!pimpl->moe_static || il < 0 || (uint32_t) il >= pimpl->moe_static->n_layer()) {
++    if (il < 0) {
+         return nullptr;
+     }
+-    return pimpl->moe_static->layer((uint32_t) il).page_table;
++    if (pimpl->moe_static && (uint32_t) il < pimpl->moe_static->n_layer()) {
++        return pimpl->moe_static->layer((uint32_t) il).page_table;
++    }
++    if (pimpl->moe_demand && (uint32_t) il < pimpl->moe_demand->n_layer()) {
++        return pimpl->moe_demand->layer((uint32_t) il).page_table;
++    }
++    return nullptr;
+ }
+ 
+ bool llama_model::moe_static_slots_enabled() const {
+     return pimpl->moe_static != nullptr;
+ }
+ 
++bool llama_model::moe_demand_slots_enabled() const {
++    return pimpl->moe_demand != nullptr;
++}
++
++ggml_status llama_model::moe_demand_prepare(
++        ggml_backend_t ids_backend,
++        ggml_backend_t compute_backend,
++        ggml_tensor * page_table,
++        const ggml_tensor * logical_ids) const {
++    if (!pimpl->moe_demand) {
++        return GGML_STATUS_FAILED;
++    }
++    std::string error;
++    if (!pimpl->moe_demand->prepare(ids_backend, compute_backend, page_table, logical_ids, error)) {
++        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.c_str());
++        return GGML_STATUS_FAILED;
++    }
++    return GGML_STATUS_SUCCESS;
++}
++
+ bool llama_model::has_tensor_overrides() const {
+     return pimpl->has_tensor_overrides;
+ }
+@@ -2431,6 +2508,8 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
+         /*.moe_static_slots_path       =*/ nullptr,
++        /*.moe_demand_slots_path       =*/ nullptr,
++        /*.moe_slots_per_layer         =*/ 0,
+         /*.vocab_only                  =*/ false,
+         /*.use_mmap                    =*/ true,
+         /*.use_direct_io               =*/ false,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 9dac5f18a..64f86ba90 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -662,6 +662,12 @@ struct llama_model {
+ 
+     ggml_tensor * moe_static_page_table(int il) const;
+     bool moe_static_slots_enabled() const;
++    bool moe_demand_slots_enabled() const;
++    ggml_status moe_demand_prepare(
++            ggml_backend_t ids_backend,
++            ggml_backend_t compute_backend,
++            ggml_tensor * page_table,
++            const ggml_tensor * logical_ids) const;
+ 
+     bool has_tensor_overrides() const;
+ 
+@@ -718,7 +724,7 @@ struct llama_model_base : public llama_model {
+     // convenience overload of create_tensor that doesn't require llama_model_loader
+     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+ 
+-    void init_moe_static_slots(llama_model_loader & ml);
++    void init_moe_slots(llama_model_loader & ml);
+ 
+     // helper: try merged gate_up_exps first, fall back to separate gate and up
+     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
+diff --git a/src/llama-moe-demand.cpp b/src/llama-moe-demand.cpp
+new file mode 100644
+index 000000000..fe69850cb
+--- /dev/null
++++ b/src/llama-moe-demand.cpp
+@@ -0,0 +1,524 @@
++#include "llama-moe-demand.h"
++
++#include "ggml.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <limits>
++#include <stdexcept>
++#include <utility>
++
++namespace {
++
++ggml_tensor * create_slot_tensor(
++        ggml_context * ctx,
++        const ggml_tensor * source,
++        uint32_t n_expert,
++        uint32_t n_slots,
++        const std::string & name) {
++    if (source == nullptr || source->ne[2] != n_expert || source->ne[3] != 1) {
++        throw std::runtime_error("invalid demand MoE source tensor shape");
++    }
++    ggml_tensor * result = ggml_new_tensor_3d(ctx, source->type, source->ne[0], source->ne[1], n_slots);
++    ggml_set_name(result, name.c_str());
++    return result;
++}
++
++void validate_source_tensor(const ggml_tensor * source, const llama_moe_store_entry & entry) {
++    if (source == nullptr || source->type != entry.type || entry.n_dims != 3 ||
++            entry.tensor_name != ggml_get_name(source)) {
++        throw std::runtime_error("demand MoE source tensor identity does not match manifest");
++    }
++    for (size_t dim = 0; dim < GGML_MAX_DIMS; ++dim) {
++        if ((uint64_t) source->ne[dim] != entry.ne[dim] || (uint64_t) source->nb[dim] != entry.nb[dim]) {
++            throw std::runtime_error("demand MoE source tensor layout does not match manifest");
++        }
++    }
++}
++
++bool records_match(
++        const std::vector<llama_moe_slot_record> & slots,
++        const llama_moe_slot_ticket & ticket) {
++    for (const auto & ref : ticket.refs) {
++        if (ref.slot >= slots.size() || slots[ref.slot].generation != ref.generation ||
++                slots[ref.slot].logical_expert < 0 || slots[ref.slot].references == 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++} // namespace
++
++llama_moe_lru_slot_cache::llama_moe_lru_slot_cache(uint32_t n_expert, uint32_t n_slots) :
++    n_expert_(n_expert),
++    slots_(n_slots),
++    page_table_(n_expert, -1) {
++    if (n_expert == 0 || n_slots == 0 || n_slots > n_expert) {
++        throw std::invalid_argument("invalid demand MoE cache dimensions");
++    }
++}
++
++llama_moe_slot_plan llama_moe_lru_slot_cache::plan(const std::vector<int32_t> & logical_ids) const {
++    llama_moe_slot_plan result;
++    result.base_version = version_;
++    result.clock_after = clock_;
++    result.slots_after = slots_;
++    result.page_table_after = page_table_;
++
++    std::vector<uint8_t> seen(n_expert_);
++    result.required.reserve(logical_ids.size());
++    for (int32_t logical : logical_ids) {
++        if (logical < 0 || (uint32_t) logical >= n_expert_) {
++            throw std::out_of_range("demand MoE logical expert is out of range");
++        }
++        if (!seen[(uint32_t) logical]) {
++            seen[(uint32_t) logical] = 1;
++            result.required.push_back((uint32_t) logical);
++        }
++    }
++    if (result.required.empty()) {
++        throw std::invalid_argument("demand MoE router produced no experts");
++    }
++    if (result.required.size() > slots_.size()) {
++        throw std::length_error("active MoE experts exceed Phase 4 slot capacity; Phase 5 waves are required");
++    }
++
++    std::vector<uint8_t> protected_slots(slots_.size());
++    for (uint32_t logical : result.required) {
++        const int32_t slot = result.page_table_after[logical];
++        if (slot < 0) {
++            continue;
++        }
++        if ((size_t) slot >= result.slots_after.size() ||
++                result.slots_after[(size_t) slot].logical_expert != (int32_t) logical ||
++                result.slots_after[(size_t) slot].state == llama_moe_slot_state::empty) {
++            throw std::runtime_error("demand MoE page table and slot state disagree");
++        }
++        protected_slots[(size_t) slot] = 1;
++    }
++
++    for (uint32_t logical : result.required) {
++        int32_t slot = result.page_table_after[logical];
++        if (slot >= 0) {
++            auto & record = result.slots_after[(size_t) slot];
++            record.references++;
++            if (record.state == llama_moe_slot_state::resident) {
++                record.state = llama_moe_slot_state::pinned;
++            }
++            record.last_used = ++result.clock_after;
++            result.hits++;
++            continue;
++        }
++
++        size_t victim = result.slots_after.size();
++        if (result.slots_after.size() == n_expert_ &&
++                result.slots_after[logical].state == llama_moe_slot_state::empty) {
++            victim = logical;
++        }
++        for (size_t i = 0; i < result.slots_after.size(); ++i) {
++            if (victim != result.slots_after.size()) {
++                break;
++            }
++            if (!protected_slots[i] && result.slots_after[i].state == llama_moe_slot_state::empty) {
++                victim = i;
++                break;
++            }
++        }
++        if (victim == result.slots_after.size()) {
++            uint64_t oldest = std::numeric_limits<uint64_t>::max();
++            for (size_t i = 0; i < result.slots_after.size(); ++i) {
++                const auto & candidate = result.slots_after[i];
++                if (protected_slots[i] || candidate.references != 0 ||
++                        candidate.state != llama_moe_slot_state::resident) {
++                    continue;
++                }
++                if (candidate.last_used < oldest) {
++                    oldest = candidate.last_used;
++                    victim = i;
++                }
++            }
++        }
++        if (victim == result.slots_after.size()) {
++            throw std::runtime_error("no evictable demand MoE slot is available");
++        }
++
++        auto & record = result.slots_after[victim];
++        const int32_t evicted = record.logical_expert;
++        if (evicted >= 0) {
++            result.page_table_after[(uint32_t) evicted] = -1;
++            result.evictions++;
++        }
++        record.logical_expert = (int32_t) logical;
++        record.generation++;
++        record.last_used = ++result.clock_after;
++        record.references = 1;
++        record.state = llama_moe_slot_state::h2d_pending;
++        result.page_table_after[logical] = (int32_t) victim;
++        protected_slots[victim] = 1;
++        result.loads.push_back({logical, (uint32_t) victim, record.generation, evicted});
++        result.misses++;
++    }
++
++    return result;
++}
++
++llama_moe_slot_ticket llama_moe_lru_slot_cache::commit(
++        const llama_moe_slot_plan & plan,
++        uint64_t ticket_id) {
++    if (ticket_id == 0 || plan.base_version != version_ || plan.slots_after.size() != slots_.size() ||
++            plan.page_table_after.size() != page_table_.size()) {
++        throw std::runtime_error("stale or invalid demand MoE slot plan");
++    }
++
++    slots_ = plan.slots_after;
++    page_table_ = plan.page_table_after;
++    clock_ = plan.clock_after;
++    version_++;
++
++    llama_moe_slot_ticket ticket;
++    ticket.id = ticket_id;
++    ticket.refs.reserve(plan.required.size());
++    for (uint32_t logical : plan.required) {
++        const int32_t slot = page_table_[logical];
++        if (slot < 0 || (size_t) slot >= slots_.size()) {
++            throw std::runtime_error("committed demand MoE plan lost a required expert");
++        }
++        ticket.refs.push_back({(uint32_t) slot, slots_[(size_t) slot].generation});
++    }
++    return ticket;
++}
++
++bool llama_moe_lru_slot_cache::complete(const llama_moe_slot_ticket & ticket) {
++    if (ticket.id == 0 || !records_match(slots_, ticket)) {
++        return false;
++    }
++    for (const auto & ref : ticket.refs) {
++        auto & record = slots_[ref.slot];
++        if (record.state == llama_moe_slot_state::h2d_pending) {
++            record.state = llama_moe_slot_state::pinned;
++        }
++    }
++    return true;
++}
++
++bool llama_moe_lru_slot_cache::release(const llama_moe_slot_ticket & ticket) {
++    if (ticket.id == 0 || !records_match(slots_, ticket)) {
++        return false;
++    }
++    for (const auto & ref : ticket.refs) {
++        const auto & record = slots_[ref.slot];
++        if (record.state == llama_moe_slot_state::h2d_pending) {
++            return false;
++        }
++    }
++    for (const auto & ref : ticket.refs) {
++        auto & record = slots_[ref.slot];
++        record.references--;
++        if (record.references == 0) {
++            record.state = llama_moe_slot_state::resident;
++        }
++    }
++    return true;
++}
++
++uint32_t llama_moe_lru_slot_cache::n_expert() const {
++    return n_expert_;
++}
++
++uint32_t llama_moe_lru_slot_cache::n_slots() const {
++    return (uint32_t) slots_.size();
++}
++
++uint64_t llama_moe_lru_slot_cache::version() const {
++    return version_;
++}
++
++const std::vector<llama_moe_slot_record> & llama_moe_lru_slot_cache::slots() const {
++    return slots_;
++}
++
++const std::vector<int32_t> & llama_moe_lru_slot_cache::page_table() const {
++    return page_table_;
++}
++
++llama_moe_demand_runtime::llama_moe_demand_runtime(
++        const std::string & store_path,
++        const llama_moe_sha256 & source_model_sha256,
++        const std::string & architecture,
++        uint32_t n_layer,
++        uint32_t n_expert,
++        uint32_t n_expert_used,
++        uint32_t n_slots,
++        ggml_backend_dev_t device,
++        ggml_backend_buffer_type_t buft,
++        const std::vector<llama_moe_static_source_layer> & sources) :
++    store_(store_path, &source_model_sha256),
++    device_(device),
++    n_expert_(n_expert),
++    n_slots_(n_slots) {
++    const auto & manifest = store_.manifest();
++    if (architecture != manifest.architecture || n_layer != manifest.n_layer ||
++            n_expert != manifest.n_expert || sources.size() != n_layer) {
++        throw std::runtime_error("demand MoE store dimensions do not match model");
++    }
++    if (n_slots < n_expert_used || n_slots > n_expert) {
++        throw std::runtime_error("Phase 4 slots per layer must cover decode top-k and not exceed expert count");
++    }
++    if (device == nullptr || buft == nullptr || ggml_backend_buft_get_device(buft) != device ||
++            ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++        throw std::runtime_error("Phase 4 demand MoE slots require one GPU buffer type");
++    }
++
++    host_buft_ = ggml_backend_dev_host_buffer_type(device);
++    if (host_buft_ == nullptr) {
++        throw std::runtime_error("Phase 4 demand MoE slots require pinned host staging support");
++    }
++    router_event_.reset(ggml_backend_event_new(device));
++    transfer_event_.reset(ggml_backend_event_new(device));
++    if (!router_event_ || !transfer_event_) {
++        throw std::runtime_error("Phase 4 demand MoE slots require backend event support");
++    }
++
++    const size_t n_tensors = sources.size() * 5 + 1;
++    ggml_init_params ctx_params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * n_tensors,
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ctx_.reset(ggml_init(ctx_params));
++    if (!ctx_) {
++        throw std::runtime_error("failed to create demand MoE slot context");
++    }
++
++    layers_.reserve(n_layer);
++    states_.reserve(n_layer);
++    for (uint32_t il = 0; il < n_layer; ++il) {
++        const auto & source = sources[il];
++        if (source.layer != il || source.down == nullptr ||
++                ((source.gate_up == nullptr) == (source.gate == nullptr || source.up == nullptr))) {
++            throw std::runtime_error("invalid demand MoE expert group");
++        }
++        validate_tensor_group(source, il);
++
++        llama_moe_static_slot_layer slots;
++        slots.layer = il;
++        slots.page_table = ggml_new_tensor_2d(ctx_.get(), GGML_TYPE_I32, 1, n_expert);
++        ggml_set_name(slots.page_table, ("blk." + std::to_string(il) + ".moe_page_table").c_str());
++        slots.down = create_slot_tensor(
++            ctx_.get(), source.down, n_expert, n_slots, "blk." + std::to_string(il) + ".ffn_down_demand_slots.weight");
++        if (source.gate_up != nullptr) {
++            slots.gate_up = create_slot_tensor(
++                ctx_.get(), source.gate_up, n_expert, n_slots, "blk." + std::to_string(il) + ".ffn_gate_up_demand_slots.weight");
++        } else {
++            slots.gate = create_slot_tensor(
++                ctx_.get(), source.gate, n_expert, n_slots, "blk." + std::to_string(il) + ".ffn_gate_demand_slots.weight");
++            slots.up = create_slot_tensor(
++                ctx_.get(), source.up, n_expert, n_slots, "blk." + std::to_string(il) + ".ffn_up_demand_slots.weight");
++        }
++        layers_.push_back(slots);
++        states_.emplace_back(n_expert, n_slots);
++    }
++
++    buffer_.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_.get(), buft));
++    if (!buffer_) {
++        throw std::runtime_error("failed to allocate bounded demand MoE GPU slots");
++    }
++    ggml_backend_buffer_set_usage(buffer_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    page_table_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, n_expert * sizeof(int32_t)));
++    if (!page_table_staging_) {
++        throw std::runtime_error("failed to allocate demand MoE page-table staging");
++    }
++    std::vector<int32_t> absent(n_expert, -1);
++    for (const auto & slots : layers_) {
++        ggml_backend_tensor_set(slots.page_table, absent.data(), 0, absent.size() * sizeof(absent[0]));
++    }
++}
++
++llama_moe_demand_runtime::~llama_moe_demand_runtime() = default;
++
++const llama_moe_static_slot_layer & llama_moe_demand_runtime::layer(uint32_t layer) const {
++    if (layer >= layers_.size()) {
++        throw std::out_of_range("demand MoE layer is out of range");
++    }
++    return layers_[layer];
++}
++
++bool llama_moe_demand_runtime::prepare(
++        ggml_backend_t ids_backend,
++        ggml_backend_t compute_backend,
++        ggml_tensor * page_table,
++        const ggml_tensor * logical_ids,
++        std::string & error) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    try {
++        if (ids_backend == nullptr || compute_backend == nullptr || ids_backend != compute_backend ||
++                ggml_backend_get_device(ids_backend) != device_ ||
++                ggml_backend_get_device(compute_backend) != device_) {
++            throw std::runtime_error("demand MoE router and compute must use the same runtime backend");
++        }
++        if (logical_ids == nullptr || logical_ids->type != GGML_TYPE_I32 || logical_ids->nb[0] != sizeof(int32_t) ||
++                logical_ids->ne[1] != 1 || logical_ids->ne[2] != 1 || logical_ids->ne[3] != 1) {
++            throw std::runtime_error("invalid demand MoE logical-ID tensor layout");
++        }
++
++        const uint32_t il = find_layer(page_table);
++        const size_t bytes = ggml_nbytes(logical_ids);
++        ensure_router_staging(bytes);
++        void * router_data = ggml_backend_buffer_get_base(router_staging_.get());
++
++        const auto wait_start = std::chrono::steady_clock::now();
++        ggml_backend_tensor_get_async(ids_backend, logical_ids, router_data, 0, bytes);
++        ggml_backend_event_record(router_event_.get(), ids_backend);
++        ggml_backend_event_synchronize(router_event_.get());
++        const auto wait_end = std::chrono::steady_clock::now();
++        metrics_.router_event_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++            wait_end - wait_start).count();
++
++        auto & state = states_[il];
++        if (state.pending_ticket) {
++            if (!state.cache.complete(*state.pending_ticket) || !state.cache.release(*state.pending_ticket)) {
++                metrics_.stale_ticket_rejections++;
++                throw std::runtime_error("stale demand MoE completion ticket");
++            }
++            state.pending_ticket.reset();
++        }
++
++        std::vector<int32_t> ids(bytes / sizeof(int32_t));
++        std::memcpy(ids.data(), router_data, bytes);
++
++        llama_moe_slot_plan plan;
++        try {
++            plan = state.cache.plan(ids);
++        } catch (const std::length_error &) {
++            metrics_.capacity_failures++;
++            throw;
++        }
++
++        size_t h2d_bytes = 0;
++        const auto & slots = layers_[il];
++        for (const auto & load : plan.loads) {
++            h2d_bytes += upload_slice(compute_backend, slots.down, il, load.logical_expert, load.slot,
++                llama_moe_expert_kind::down);
++            if (slots.gate_up != nullptr) {
++                h2d_bytes += upload_slice(compute_backend, slots.gate_up, il, load.logical_expert, load.slot,
++                    llama_moe_expert_kind::gate_up);
++            } else {
++                h2d_bytes += upload_slice(compute_backend, slots.gate, il, load.logical_expert, load.slot,
++                    llama_moe_expert_kind::gate);
++                h2d_bytes += upload_slice(compute_backend, slots.up, il, load.logical_expert, load.slot,
++                    llama_moe_expert_kind::up);
++            }
++        }
++
++        if (!plan.loads.empty()) {
++            void * table_data = ggml_backend_buffer_get_base(page_table_staging_.get());
++            std::memcpy(table_data, plan.page_table_after.data(), n_expert_ * sizeof(int32_t));
++            ggml_backend_tensor_set_async(
++                compute_backend, page_table, table_data, 0, n_expert_ * sizeof(int32_t));
++            ggml_backend_event_record(transfer_event_.get(), compute_backend);
++            metrics_.transfer_tickets++;
++
++        }
++
++        state.pending_ticket = state.cache.commit(plan, next_ticket_id_++);
++        metrics_.router_boundaries++;
++        metrics_.logical_ids += ids.size();
++        metrics_.cache_hits += plan.hits;
++        metrics_.cache_misses += plan.misses;
++        metrics_.evictions += plan.evictions;
++        metrics_.h2d_bytes += h2d_bytes;
++        return true;
++    } catch (const std::exception & e) {
++        error = e.what();
++        return false;
++    }
++}
++
++llama_moe_demand_metrics llama_moe_demand_runtime::metrics() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return metrics_;
++}
++
++uint32_t llama_moe_demand_runtime::n_layer() const {
++    return (uint32_t) layers_.size();
++}
++
++uint32_t llama_moe_demand_runtime::n_expert() const {
++    return n_expert_;
++}
++
++uint32_t llama_moe_demand_runtime::n_slots() const {
++    return n_slots_;
++}
++
++size_t llama_moe_demand_runtime::host_bytes() const {
++    return store_.size();
++}
++
++size_t llama_moe_demand_runtime::gpu_bytes() const {
++    return buffer_ ? ggml_backend_buffer_get_size(buffer_.get()) : 0;
++}
++
++const llama_moe_store_entry & llama_moe_demand_runtime::find_entry(
++        uint32_t layer,
++        uint32_t expert,
++        llama_moe_expert_kind kind) const {
++    return store_.entry(layer, expert, kind);
++}
++
++void llama_moe_demand_runtime::validate_tensor_group(
++        const llama_moe_static_source_layer & source,
++        uint32_t layer) const {
++    validate_source_tensor(source.down, find_entry(layer, 0, llama_moe_expert_kind::down));
++    if (source.gate_up != nullptr) {
++        validate_source_tensor(source.gate_up, find_entry(layer, 0, llama_moe_expert_kind::gate_up));
++    } else {
++        validate_source_tensor(source.gate, find_entry(layer, 0, llama_moe_expert_kind::gate));
++        validate_source_tensor(source.up, find_entry(layer, 0, llama_moe_expert_kind::up));
++    }
++}
++
++size_t llama_moe_demand_runtime::upload_slice(
++        ggml_backend_t backend,
++        ggml_tensor * dst,
++        uint32_t layer,
++        uint32_t expert,
++        uint32_t slot,
++        llama_moe_expert_kind kind) {
++    if (dst == nullptr || slot >= n_slots_) {
++        throw std::runtime_error("invalid demand MoE upload destination");
++    }
++    const auto & entry = find_entry(layer, expert, kind);
++    const auto slice = store_.get(layer, expert, kind);
++    if (slice.second != entry.length || slice.second != dst->nb[2]) {
++        throw std::runtime_error("demand MoE slot size does not match manifest");
++    }
++    ggml_backend_tensor_set_async(backend, dst, slice.first, (size_t) slot * dst->nb[2], slice.second);
++    return slice.second;
++}
++
++uint32_t llama_moe_demand_runtime::find_layer(const ggml_tensor * page_table) const {
++    for (uint32_t il = 0; il < layers_.size(); ++il) {
++        if (layers_[il].page_table == page_table) {
++            return il;
++        }
++    }
++    throw std::runtime_error("demand MoE boundary has an unknown page table");
++}
++
++void llama_moe_demand_runtime::ensure_router_staging(size_t size) {
++    if (size == 0) {
++        throw std::runtime_error("demand MoE router staging size is zero");
++    }
++    if (router_staging_ && router_staging_size_ >= size) {
++        return;
++    }
++    router_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, size));
++    if (!router_staging_) {
++        throw std::runtime_error("failed to allocate demand MoE router staging");
++    }
++    router_staging_size_ = size;
++}
+diff --git a/src/llama-moe-demand.h b/src/llama-moe-demand.h
+new file mode 100644
+index 000000000..fd0922fc6
+--- /dev/null
++++ b/src/llama-moe-demand.h
+@@ -0,0 +1,173 @@
++#pragma once
++
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include "llama-moe-static.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++
++enum class llama_moe_slot_state : uint8_t {
++    empty,
++    resident,
++    h2d_pending,
++    pinned,
++};
++
++struct llama_moe_slot_record {
++    int32_t logical_expert = -1;
++    uint64_t generation = 0;
++    uint64_t last_used = 0;
++    uint32_t references = 0;
++    llama_moe_slot_state state = llama_moe_slot_state::empty;
++};
++
++struct llama_moe_slot_load {
++    uint32_t logical_expert = 0;
++    uint32_t slot = 0;
++    uint64_t generation = 0;
++    int32_t evicted_expert = -1;
++};
++
++struct llama_moe_slot_plan {
++    uint64_t base_version = 0;
++    uint64_t clock_after = 0;
++    uint64_t hits = 0;
++    uint64_t misses = 0;
++    uint64_t evictions = 0;
++    std::vector<uint32_t> required;
++    std::vector<llama_moe_slot_load> loads;
++    std::vector<llama_moe_slot_record> slots_after;
++    std::vector<int32_t> page_table_after;
++};
++
++struct llama_moe_slot_ticket_ref {
++    uint32_t slot = 0;
++    uint64_t generation = 0;
++};
++
++struct llama_moe_slot_ticket {
++    uint64_t id = 0;
++    std::vector<llama_moe_slot_ticket_ref> refs;
++};
++
++class llama_moe_lru_slot_cache {
++public:
++    llama_moe_lru_slot_cache(uint32_t n_expert, uint32_t n_slots);
++
++    llama_moe_slot_plan plan(const std::vector<int32_t> & logical_ids) const;
++    llama_moe_slot_ticket commit(const llama_moe_slot_plan & plan, uint64_t ticket_id);
++
++    bool complete(const llama_moe_slot_ticket & ticket);
++    bool release(const llama_moe_slot_ticket & ticket);
++
++    uint32_t n_expert() const;
++    uint32_t n_slots() const;
++    uint64_t version() const;
++    const std::vector<llama_moe_slot_record> & slots() const;
++    const std::vector<int32_t> & page_table() const;
++
++private:
++    uint32_t n_expert_ = 0;
++    uint64_t version_ = 0;
++    uint64_t clock_ = 0;
++    std::vector<llama_moe_slot_record> slots_;
++    std::vector<int32_t> page_table_;
++};
++
++struct llama_moe_demand_metrics {
++    uint64_t router_boundaries = 0;
++    uint64_t logical_ids = 0;
++    uint64_t cache_hits = 0;
++    uint64_t cache_misses = 0;
++    uint64_t evictions = 0;
++    uint64_t h2d_bytes = 0;
++    uint64_t router_event_wait_us = 0;
++    uint64_t transfer_tickets = 0;
++    uint64_t capacity_failures = 0;
++    uint64_t stale_ticket_rejections = 0;
++};
++
++class llama_moe_demand_runtime {
++public:
++    llama_moe_demand_runtime(
++            const std::string & store_path,
++            const llama_moe_sha256 & source_model_sha256,
++            const std::string & architecture,
++            uint32_t n_layer,
++            uint32_t n_expert,
++            uint32_t n_expert_used,
++            uint32_t n_slots,
++            ggml_backend_dev_t device,
++            ggml_backend_buffer_type_t buft,
++            const std::vector<llama_moe_static_source_layer> & sources);
++
++    ~llama_moe_demand_runtime();
++
++    const llama_moe_static_slot_layer & layer(uint32_t layer) const;
++
++    bool prepare(
++            ggml_backend_t ids_backend,
++            ggml_backend_t compute_backend,
++            ggml_tensor * page_table,
++            const ggml_tensor * logical_ids,
++            std::string & error);
++
++    llama_moe_demand_metrics metrics() const;
++
++    uint32_t n_layer() const;
++    uint32_t n_expert() const;
++    uint32_t n_slots() const;
++    size_t host_bytes() const;
++    size_t gpu_bytes() const;
++
++private:
++    struct layer_state {
++        llama_moe_lru_slot_cache cache;
++        std::optional<llama_moe_slot_ticket> pending_ticket;
++
++        layer_state(uint32_t n_expert, uint32_t n_slots) : cache(n_expert, n_slots) {}
++    };
++
++    const llama_moe_store_entry & find_entry(
++            uint32_t layer,
++            uint32_t expert,
++            llama_moe_expert_kind kind) const;
++
++    void validate_tensor_group(
++            const llama_moe_static_source_layer & source,
++            uint32_t layer) const;
++
++    size_t upload_slice(
++            ggml_backend_t backend,
++            ggml_tensor * dst,
++            uint32_t layer,
++            uint32_t expert,
++            uint32_t slot,
++            llama_moe_expert_kind kind);
++
++    uint32_t find_layer(const ggml_tensor * page_table) const;
++    void ensure_router_staging(size_t size);
++
++    llama_moe_host_ram_store store_;
++    ggml_context_ptr ctx_ = nullptr;
++    ggml_backend_buffer_ptr buffer_ = nullptr;
++    ggml_backend_buffer_ptr router_staging_ = nullptr;
++    ggml_backend_buffer_ptr page_table_staging_ = nullptr;
++    ggml_backend_event_ptr router_event_ = nullptr;
++    ggml_backend_event_ptr transfer_event_ = nullptr;
++    std::vector<llama_moe_static_slot_layer> layers_;
++    std::vector<layer_state> states_;
++    ggml_backend_dev_t device_ = nullptr;
++    ggml_backend_buffer_type_t host_buft_ = nullptr;
++    size_t router_staging_size_ = 0;
++    uint32_t n_expert_ = 0;
++    uint32_t n_slots_ = 0;
++    uint64_t next_ticket_id_ = 1;
++    mutable std::mutex mutex_;
++    llama_moe_demand_metrics metrics_;
++};
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bb0715c64..0aa9a5c1b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -207,6 +207,11 @@ target_include_directories(test-moe-static PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_test(test-moe-static)
+ llama_build(test-moe-static-slots.cpp)
+ llama_test(test-moe-static-slots)
++llama_build(test-moe-demand.cpp)
++target_include_directories(test-moe-demand PRIVATE ${PROJECT_SOURCE_DIR}/src)
++llama_test(test-moe-demand)
++llama_build(test-moe-scheduler.cpp)
++llama_test(test-moe-scheduler)
+ llama_build_and_test(test-jinja.cpp)
+ llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
+ llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+diff --git a/tests/test-moe-demand.cpp b/tests/test-moe-demand.cpp
+new file mode 100644
+index 000000000..6cdbc0f0f
+--- /dev/null
++++ b/tests/test-moe-demand.cpp
+@@ -0,0 +1,126 @@
++#include "llama-moe-demand.h"
++
++#include <cstdlib>
++#include <functional>
++#include <stdexcept>
++#include <vector>
++
++namespace {
++
++void require(bool condition) {
++    if (!condition) {
++        std::abort();
++    }
++}
++
++void require_throws(const std::function<void()> & function) {
++    bool threw = false;
++    try {
++        function();
++    } catch (const std::exception &) {
++        threw = true;
++    }
++    require(threw);
++}
++
++llama_moe_slot_ticket load_and_release(
++        llama_moe_lru_slot_cache & cache,
++        const std::vector<int32_t> & ids,
++        uint64_t ticket_id) {
++    const auto ticket = cache.commit(cache.plan(ids), ticket_id);
++    require(cache.complete(ticket));
++    require(cache.release(ticket));
++    return ticket;
++}
++
++void test_dimensions_and_capacity() {
++    require_throws([] { llama_moe_lru_slot_cache(0, 1); });
++    require_throws([] { llama_moe_lru_slot_cache(4, 0); });
++    require_throws([] { llama_moe_lru_slot_cache(4, 5); });
++
++    llama_moe_lru_slot_cache cache(4, 2);
++    require_throws([&] { cache.plan({}); });
++    require_throws([&] { cache.plan({-1}); });
++    require_throws([&] { cache.plan({4}); });
++    require_throws([&] { cache.plan({0, 1, 2}); });
++    require(cache.version() == 0);
++    for (int32_t slot : cache.page_table()) {
++        require(slot == -1);
++    }
++}
++
++void test_dedup_hits_and_lru() {
++    llama_moe_lru_slot_cache cache(5, 2);
++
++    auto first_plan = cache.plan({2, 2, 0});
++    require(first_plan.required == std::vector<uint32_t>({2, 0}));
++    require(first_plan.hits == 0 && first_plan.misses == 2 && first_plan.evictions == 0);
++    require(first_plan.loads[0].slot == 0 && first_plan.loads[0].logical_expert == 2);
++    require(first_plan.loads[1].slot == 1 && first_plan.loads[1].logical_expert == 0);
++    load_and_release(cache, {2, 2, 0}, 1);
++
++    const auto hit_plan = cache.plan({2});
++    require(hit_plan.hits == 1 && hit_plan.misses == 0);
++    load_and_release(cache, {2}, 2);
++
++    const auto replace_plan = cache.plan({1});
++    require(replace_plan.hits == 0 && replace_plan.misses == 1 && replace_plan.evictions == 1);
++    require(replace_plan.loads[0].evicted_expert == 0);
++    require(replace_plan.loads[0].slot == 1);
++    load_and_release(cache, {1}, 3);
++
++    require(cache.page_table()[0] == -1);
++    require(cache.page_table()[1] == 1);
++    require(cache.page_table()[2] == 0);
++}
++
++void test_ticket_generation_and_refcount() {
++    llama_moe_lru_slot_cache cache(3, 1);
++    const auto first = cache.commit(cache.plan({0}), 1);
++    require(cache.complete(first));
++
++    require_throws([&] { cache.plan({1}); });
++    require(cache.release(first));
++
++    const auto second = cache.commit(cache.plan({1}), 2);
++    require(!cache.complete(first));
++    require(!cache.release(first));
++    require(cache.complete(second));
++    require(cache.release(second));
++    require(cache.page_table()[0] == -1);
++    require(cache.page_table()[1] == 0);
++}
++
++void test_failed_plan_is_not_published() {
++    llama_moe_lru_slot_cache cache(4, 2);
++    const auto abandoned = cache.plan({0, 1});
++    require(abandoned.page_table_after[0] == 0);
++    require(cache.version() == 0);
++    require(cache.page_table()[0] == -1);
++
++    const auto committed = cache.commit(cache.plan({2}), 1);
++    require(cache.version() == 1);
++    require_throws([&] { cache.commit(abandoned, 2); });
++    require(cache.complete(committed));
++    require(cache.release(committed));
++    require(cache.page_table()[2] == 0);
++}
++
++void test_full_capacity_uses_identity_slots() {
++    llama_moe_lru_slot_cache cache(4, 4);
++    const auto plan = cache.plan({3, 1});
++    require(plan.loads.size() == 2);
++    require(plan.loads[0].logical_expert == 3 && plan.loads[0].slot == 3);
++    require(plan.loads[1].logical_expert == 1 && plan.loads[1].slot == 1);
++}
++
++} // namespace
++
++int main() {
++    test_dimensions_and_capacity();
++    test_dedup_hits_and_lru();
++    test_ticket_generation_and_refcount();
++    test_failed_plan_is_not_published();
++    test_full_capacity_uses_identity_slots();
++    return 0;
++}
+diff --git a/tests/test-moe-scheduler.cpp b/tests/test-moe-scheduler.cpp
+new file mode 100644
+index 000000000..41b310bba
+--- /dev/null
++++ b/tests/test-moe-scheduler.cpp
+@@ -0,0 +1,116 @@
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++
++#include <cstdlib>
++#include <vector>
++
++namespace {
++
++void require(bool condition) {
++    if (!condition) {
++        std::abort();
++    }
++}
++
++struct callback_state {
++    int calls = 0;
++    bool fail = false;
++};
++
++enum ggml_status boundary_callback(
++        ggml_backend_t ids_backend,
++        ggml_backend_t compute_backend,
++        ggml_tensor * physical_ids,
++        ggml_tensor * page_table,
++        ggml_tensor * logical_ids,
++        void * user_data) {
++    auto * state = static_cast<callback_state *>(user_data);
++    require(ids_backend == compute_backend);
++    require(physical_ids != nullptr);
++
++    if (state->fail) {
++        state->calls++;
++        return GGML_STATUS_FAILED;
++    }
++
++    std::vector<int32_t> ids((size_t) logical_ids->ne[0]);
++    ggml_backend_tensor_get(logical_ids, ids.data(), 0, ids.size() * sizeof(ids[0]));
++    require(ids == std::vector<int32_t>({3, 1}));
++
++    const std::vector<int32_t> mapping = {2, 3, 0, 1};
++    ggml_backend_tensor_set(page_table, mapping.data(), 0, mapping.size() * sizeof(mapping[0]));
++    state->calls++;
++    return GGML_STATUS_SUCCESS;
++}
++
++void run_case(ggml_backend_ptr backend, ggml_backend_ptr fallback = nullptr) {
++    require(backend != nullptr);
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx(ggml_init(params));
++    require(ctx != nullptr);
++
++    ggml_tensor * ids_input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2);
++    ggml_set_input(ids_input);
++    ggml_tensor * logical_ids = ggml_dup(ctx.get(), ids_input);
++    ggml_tensor * page_table = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 4);
++    ggml_set_input(page_table);
++    ggml_tensor * mapped = ggml_get_rows(ctx.get(), page_table, logical_ids);
++    mapped->flags |= GGML_TENSOR_FLAG_MOE_BOUNDARY;
++    ggml_set_output(mapped);
++
++    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), 16, false);
++    ggml_build_forward_expand(graph, mapped);
++
++    ggml_backend_t backends[] = {backend.get(), fallback.get()};
++    ggml_backend_buffer_type_t bufts[] = {
++        ggml_backend_get_default_buffer_type(backend.get()),
++        fallback ? ggml_backend_get_default_buffer_type(fallback.get()) : nullptr,
++    };
++    const int n_backends = fallback ? 2 : 1;
++    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, n_backends, 16, false, false));
++    require(sched != nullptr);
++
++    callback_state state;
++    ggml_backend_sched_set_moe_callback(sched.get(), boundary_callback, &state);
++    require(ggml_backend_sched_reserve(sched.get(), graph));
++    require(ggml_backend_sched_alloc_graph(sched.get(), graph));
++    require(ggml_backend_sched_get_n_splits(sched.get()) == 2);
++
++    const std::vector<int32_t> ids = {3, 1};
++    const std::vector<int32_t> absent(4, -1);
++    ggml_backend_tensor_set(ids_input, ids.data(), 0, ids.size() * sizeof(ids[0]));
++    ggml_backend_tensor_set(page_table, absent.data(), 0, absent.size() * sizeof(absent[0]));
++
++    require(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
++    require(state.calls == 1);
++
++    std::vector<int32_t> result(2);
++    ggml_backend_tensor_get(mapped, result.data(), 0, result.size() * sizeof(result[0]));
++    require(result == std::vector<int32_t>({1, 3}));
++
++    state.fail = true;
++    require(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_FAILED);
++    require(state.calls == 2);
++}
++
++} // namespace
++
++int main() {
++    ggml_backend_load_all();
++
++    run_case(ggml_backend_ptr(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)));
++
++    ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (gpu != nullptr) {
++        run_case(
++            ggml_backend_ptr(ggml_backend_dev_init(gpu, nullptr)),
++            ggml_backend_ptr(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)));
++    }
++    return 0;
++}
+diff --git a/tests/test-moe-static-slots.cpp b/tests/test-moe-static-slots.cpp
+index 806d66664..e4606254a 100644
+--- a/tests/test-moe-static-slots.cpp
++++ b/tests/test-moe-static-slots.cpp
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <vector>
+ 
+ namespace {
+@@ -16,21 +17,9 @@ void require(bool condition) {
+     }
+ }
+ 
+-} // namespace
+-
+-int main() {
+-    ggml_backend_load_all();
+-    ggml_backend_dev_t device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+-    if (device == nullptr) {
+-        std::printf("SKIP: no GPU backend\n");
+-        return 0;
+-    }
+-
+-    ggml_backend_ptr backend(ggml_backend_dev_init(device, nullptr));
+-    require(backend != nullptr);
+-
+-    constexpr int64_t n_in = 8;
+-    constexpr int64_t n_out = 5;
++void run_case(ggml_backend_t backend, ggml_backend_dev_t device, ggml_type weight_type) {
++    constexpr int64_t n_in = 256;
++    constexpr int64_t n_out = 16;
+     constexpr int64_t n_expert = 4;
+     constexpr int64_t n_expert_used = 2;
+     constexpr int64_t n_tokens = 3;
+@@ -43,8 +32,8 @@ int main() {
+     ggml_context_ptr ctx(ggml_init(params));
+     require(ctx != nullptr);
+ 
+-    ggml_tensor * logical_weights = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_in, n_out, n_expert);
+-    ggml_tensor * slot_weights = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_in, n_out, n_expert);
++    ggml_tensor * logical_weights = ggml_new_tensor_3d(ctx.get(), weight_type, n_in, n_out, n_expert);
++    ggml_tensor * slot_weights = ggml_new_tensor_3d(ctx.get(), weight_type, n_in, n_out, n_expert);
+     ggml_tensor * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_in, n_expert_used, n_tokens);
+     ggml_tensor * logical_ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_expert_used, n_tokens);
+     ggml_tensor * page_table = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, n_expert);
+@@ -60,7 +49,7 @@ int main() {
+     ggml_build_forward_expand(graph, reference);
+     ggml_build_forward_expand(graph, slotted);
+ 
+-    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
++    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+     require(buffer != nullptr);
+ 
+     std::vector<float> logical_data((size_t) n_in * n_out * n_expert);
+@@ -68,19 +57,28 @@ int main() {
+         for (int64_t output = 0; output < n_out; ++output) {
+             for (int64_t input_index = 0; input_index < n_in; ++input_index) {
+                 const size_t index = (size_t) expert * n_in * n_out + output * n_in + input_index;
+-                logical_data[index] = 0.01f * (float) (1 + input_index + 3 * output + 11 * expert);
++                logical_data[index] = 0.002f * (float) ((input_index % 29) - 14 + 3 * output + 11 * expert);
+             }
+         }
+     }
+ 
+-    std::vector<float> slot_data(logical_data.size());
+-    const size_t expert_elements = (size_t) n_in * n_out;
++    std::vector<uint8_t> logical_bytes(ggml_nbytes(logical_weights));
++    if (weight_type == GGML_TYPE_F32) {
++        std::memcpy(logical_bytes.data(), logical_data.data(), logical_bytes.size());
++    } else {
++        const size_t quantized = ggml_quantize_chunk(
++            weight_type, logical_data.data(), logical_bytes.data(), 0, n_out * n_expert, n_in, nullptr);
++        require(quantized == logical_bytes.size());
++    }
++
++    std::vector<uint8_t> slot_bytes(logical_bytes.size());
++    const size_t expert_bytes = logical_bytes.size() / n_expert;
+     for (int64_t physical = 0; physical < n_expert; ++physical) {
+         const int64_t logical = n_expert - 1 - physical;
+         std::copy_n(
+-            logical_data.data() + logical * expert_elements,
+-            expert_elements,
+-            slot_data.data() + physical * expert_elements);
++            logical_bytes.data() + logical * expert_bytes,
++            expert_bytes,
++            slot_bytes.data() + physical * expert_bytes);
+     }
+ 
+     std::vector<float> input_data((size_t) n_in * n_expert_used * n_tokens);
+@@ -91,13 +89,13 @@ int main() {
+     const std::vector<int32_t> page_data = {3, 2, 1, 0};
+     const std::vector<int32_t> expected_slot_ids = {3, 0, 1, 2, 2, 3};
+ 
+-    ggml_backend_tensor_set(logical_weights, logical_data.data(), 0, logical_data.size() * sizeof(float));
+-    ggml_backend_tensor_set(slot_weights, slot_data.data(), 0, slot_data.size() * sizeof(float));
++    ggml_backend_tensor_set(logical_weights, logical_bytes.data(), 0, logical_bytes.size());
++    ggml_backend_tensor_set(slot_weights, slot_bytes.data(), 0, slot_bytes.size());
+     ggml_backend_tensor_set(input, input_data.data(), 0, input_data.size() * sizeof(float));
+     ggml_backend_tensor_set(logical_ids, logical_id_data.data(), 0, logical_id_data.size() * sizeof(int32_t));
+     ggml_backend_tensor_set(page_table, page_data.data(), 0, page_data.size() * sizeof(int32_t));
+ 
+-    require(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS);
++    require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+ 
+     std::vector<int32_t> actual_slot_ids(expected_slot_ids.size());
+     ggml_backend_tensor_get(slot_ids, actual_slot_ids.data(), 0, actual_slot_ids.size() * sizeof(int32_t));
+@@ -113,7 +111,26 @@ int main() {
+         max_abs_error = std::max(max_abs_error, std::abs(reference_data[i] - slotted_data[i]));
+     }
+     require(max_abs_error <= 1e-6f);
+-    std::printf("device=%s mapped_ids=%zu max_abs_error=%.9g\n",
+-        ggml_backend_dev_name(device), actual_slot_ids.size(), max_abs_error);
++    std::printf("device=%s type=%s mapped_ids=%zu max_abs_error=%.9g\n",
++        ggml_backend_dev_name(device), ggml_type_name(weight_type), actual_slot_ids.size(), max_abs_error);
++}
++
++} // namespace
++
++int main() {
++    ggml_backend_load_all();
++    ggml_backend_dev_t device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (device == nullptr) {
++        std::printf("SKIP: no GPU backend\n");
++        return 0;
++    }
++
++    ggml_backend_ptr backend(ggml_backend_dev_init(device, nullptr));
++    require(backend != nullptr);
++
++    run_case(backend.get(), device, GGML_TYPE_F32);
++    run_case(backend.get(), device, GGML_TYPE_Q4_K);
++    run_case(backend.get(), device, GGML_TYPE_Q5_K);
++    run_case(backend.get(), device, GGML_TYPE_Q6_K);
+     return 0;
+ }

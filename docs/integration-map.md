@@ -224,3 +224,32 @@ The runtime performs synchronous buffer writes only while the model is being
 initialized. Phase 3 does not modify `ggml-backend.cpp`, use its router-driven
 active-slice copy, synchronize a backend per MoE layer, install an eval
 callback, or issue a HostRamStore read during graph execution.
+
+## Phase 4 bounded demand integration
+
+Phase 4 extends the existing backend scheduler with one semantic split type;
+it does not install or repurpose the generic eval callback.
+
+| Area | Phase 4 location | Implemented behavior |
+| --- | --- | --- |
+| Typed opt-in | `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}` | `--moe-demand-slots STORE` plus explicit `--moe-slots-per-layer N`; both are disabled by default |
+| Runtime ownership | `llama_model::impl` in `src/llama-model.cpp` | Owns one `llama_moe_demand_runtime`, HostRamStore, device events, staging, slot tensors, page tables, caches, and metrics |
+| Scheduler contract | `ggml/include/ggml{,-backend}.h`, `ggml/src/ggml-backend.cpp` | Marks the physical-ID `GET_ROWS`, creates a split before it, and invokes a dedicated MoE callback before submitting that segment |
+| Context binding | `src/llama-context.cpp` | Installs the callback only for a model with demand slots and routes it back to that model owner |
+| Router lifetime | `src/llama-graph.cpp` | Retains the exact top-k view and argsort backing, then exposes `CONT -> GET_ROWS -> RESHAPE` as the semantic boundary |
+| LRU and tickets | `src/llama-moe-demand.{h,cpp}` | Transactional first-empty/LRU planning, generation/refcount protection, capacity failure, completion/release tickets, and bounded metrics |
+| Router completion | `src/llama-moe-demand.cpp` | Uses compact I32 D2H, a backend event record, and event synchronization; adds no backend/device-wide synchronization |
+| Expert upload | `src/llama-moe-demand.cpp` | Enqueues complete gate/up/down slices from HostRamStore, then enqueues the page table on the same concrete device stream |
+| Quantized mapping tests | `tests/test-moe-static-slots.cpp` | Non-identity F32, Q4_K, Q5_K, and Q6_K logical/physical mappings compare with zero output error on CUDA |
+| Scheduler/fault tests | `tests/test-moe-scheduler.cpp` | CPU and CUDA graphs prove the boundary split, callback order, mapping result, and callback failure propagation |
+| Cache/fault tests | `tests/test-moe-demand.cpp` | Covers dimensions, deduplication, deterministic LRU, capacity failure, full-capacity identity, stale plans/tickets, refcounts, and abandoned plans |
+
+The Phase 4 callback reads the exact router IDs rather than the existing
+cross-backend weight-copy heuristic. This is necessary because the new GPU
+allocation is genuinely bounded rather than a full-size mirror. The existing
+CUDA async tensor and event APIs remain the transfer primitives.
+
+Phase 4 supports only router working sets that fit one layer's configured
+slots. It does not reduce `n_ubatch`, create expert waves, overlap H2D with
+expert compute, query EAMC, create predictive prefetch work, or read an SSD.
+Those capabilities remain behind Phases 5, 6, 8, 9, and 10 respectively.

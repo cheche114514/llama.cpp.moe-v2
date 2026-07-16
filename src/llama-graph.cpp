@@ -1977,9 +1977,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     ggml_tensor * selected_slots = selected_experts;
     if (expert_page_table != nullptr) {
+        ggml_set_output(selected_experts);
+        if (selected_experts->view_src != nullptr) {
+            ggml_set_output(selected_experts->view_src);
+        }
         ggml_tensor * selected_flat = ggml_cont(ctx0, selected_experts);
         selected_flat = ggml_reshape_1d(ctx0, selected_flat, n_expert_used * n_tokens);
         selected_slots = ggml_get_rows(ctx0, expert_page_table, selected_flat);
+        selected_slots->flags |= GGML_TENSOR_FLAG_MOE_BOUNDARY;
+        ggml_set_output(selected_slots);
         selected_slots = ggml_reshape_2d(ctx0, selected_slots, n_expert_used, n_tokens);
         cb(selected_slots, "ffn_moe_slots", il);
     }

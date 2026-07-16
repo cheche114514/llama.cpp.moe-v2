@@ -813,6 +813,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
 
+    ggml_backend_sched_moe_callback callback_moe;
+    void * callback_moe_user_data;
+
     char * context_buffer;
     size_t context_buffer_size;
 
@@ -1270,7 +1273,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             GGML_ASSERT(node_backend_id != -1); // all nodes should be assigned by now, this can happen if there is no CPU fallback
 
             // check if we should start a new split based on the sources of the current node
-            bool need_new_split = false;
+            bool need_new_split = sched->callback_moe != NULL &&
+                (node->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0 && i > split->i_start;
             if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
@@ -1550,6 +1554,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        if (sched->callback_moe && split->graph.n_nodes > 0) {
+            struct ggml_tensor * boundary = split->graph.nodes[0];
+            if ((boundary->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0) {
+                GGML_ASSERT(boundary->op == GGML_OP_GET_ROWS);
+                struct ggml_tensor * page_table = boundary->src[0];
+                struct ggml_tensor * logical_ids = boundary->src[1];
+                ggml_backend_t ids_backend = ggml_backend_sched_get_tensor_backend(sched, logical_ids);
+                enum ggml_status ec = sched->callback_moe(
+                    ids_backend,
+                    split_backend,
+                    boundary,
+                    page_table,
+                    logical_ids,
+                    sched->callback_moe_user_data);
+                if (ec != GGML_STATUS_SUCCESS) {
+                    return ec;
+                }
+            }
+        }
 
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -1918,6 +1942,15 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_moe_callback(
+        ggml_backend_sched_t sched,
+        ggml_backend_sched_moe_callback callback,
+        void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_moe = callback;
+    sched->callback_moe_user_data = user_data;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

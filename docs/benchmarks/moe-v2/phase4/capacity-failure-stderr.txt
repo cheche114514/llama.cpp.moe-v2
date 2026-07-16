@@ -1,0 +1,18 @@
+3.41.851.394 E moe_demand_prepare: active MoE experts exceed Phase 4 slot capacity; Phase 5 waves are required
+3.41.851.400 E graph_compute: ggml_backend_sched_graph_compute_async failed with error -1
+3.41.851.401 E process_ubatch: failed to compute graph, compute status: -1
+3.41.851.402 W decode: removing memory module entries for seq_id = 0, pos = [0, +inf)
+3.41.851.411 E llama_decode: failed to decode, ret = -3
+3.41.851.578 I 
+3.41.851.665 I system_info: n_threads = 16 (n_threads_batch = 16) / 128 | CUDA : ARCHS = 890 | USE_GRAPHS = 1 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+3.41.851.667 I 
+3.41.933.550 E moe_demand_prepare: active MoE experts exceed Phase 4 slot capacity; Phase 5 waves are required
+3.41.933.557 E graph_compute: ggml_backend_sched_graph_compute_async failed with error -1
+3.41.933.557 E process_ubatch: failed to compute graph, compute status: -1
+3.41.933.559 W decode: removing memory module entries for seq_id = 0, pos = [0, +inf)
+3.41.933.570 E llama_decode: failed to decode, ret = -3
+3.41.933.571 E run : failed to eval
+
+real	3m43.269s
+user	3m20.991s
+sys	0m22.294s

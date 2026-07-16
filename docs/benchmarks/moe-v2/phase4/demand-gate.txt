@@ -1,0 +1,1 @@
+misses=3270 evictions=12 capacity_failures=0 stale_tickets=0 n_ubatch=512
