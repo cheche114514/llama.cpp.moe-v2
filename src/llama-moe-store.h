@@ -75,6 +75,11 @@ public:
             uint32_t expert,
             llama_moe_expert_kind kind) const;
 
+    const llama_moe_store_entry & entry(
+            uint32_t layer,
+            uint32_t expert,
+            llama_moe_expert_kind kind) const;
+
     size_t size() const;
 
 private:

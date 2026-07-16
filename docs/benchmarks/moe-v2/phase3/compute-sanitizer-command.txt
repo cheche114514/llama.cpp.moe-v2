@@ -1,0 +1,1 @@
+CUDA_VISIBLE_DEVICES=0 compute-sanitizer --tool memcheck --error-exitcode 99 --leak-check full build-phase3/bin/test-moe-static-slots 

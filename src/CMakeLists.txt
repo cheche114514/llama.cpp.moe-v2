@@ -34,6 +34,7 @@ add_library(llama
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp
+            llama-moe-static.cpp
             llama-moe-telemetry.cpp
             llama-moe-store.cpp
             llama-quant.cpp

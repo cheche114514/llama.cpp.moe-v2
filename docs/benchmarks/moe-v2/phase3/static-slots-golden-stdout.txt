@@ -1,0 +1,9 @@
+Model add_bos: false
+Input prompt: "Explain in one paragraph why overlapping host-to-device transfers with GPU compute can reduce MoE inference latency."
+Token ids (21):
+Ex(814) plain(20139)  in(303)  one(799)  paragraph(13901)  why(3069)  overlapping(48142)  host(3357) -to(4534) -device(63393)  transfers(29612)  with(440)  GPU(21966)  compute(12204)  can(628)  reduce(7698)  Mo(5861) E(36)  inference(42903)  latency(37972) .(13) 
+Data saved to docs/benchmarks/moe-v2/phase3/static-slots-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin
+Data saved to docs/benchmarks/moe-v2/phase3/static-slots-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.txt
+Prompt saved to docs/benchmarks/moe-v2/phase3/static-slots-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M-prompt.txt
+Tokens saved to docs/benchmarks/moe-v2/phase3/static-slots-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M-tokens.bin
+

@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-moe-static.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1017,6 +1018,8 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+    std::string moe_static_slots_path_owned;
+    std::unique_ptr<llama_moe_static_runtime> moe_static;
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -1025,6 +1028,10 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
         // may need it later for tensor-parallel KV-cache split metadata.
         pimpl->tensor_split_owned.assign(params.tensor_split, params.tensor_split + llama_max_devices());
         this->params.tensor_split = pimpl->tensor_split_owned.data();
+    }
+    if (params.moe_static_slots_path != nullptr) {
+        pimpl->moe_static_slots_path_owned = params.moe_static_slots_path;
+        this->params.moe_static_slots_path = pimpl->moe_static_slots_path_owned.c_str();
     }
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
 }
@@ -1623,6 +1630,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        if (params.moe_static_slots_path != nullptr && params.moe_static_slots_path[0] != '\0') {
+            throw std::runtime_error("static MoE slots cannot be used with no_alloc");
+        }
         return true;
     }
 
@@ -1639,14 +1649,113 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    init_moe_static_slots(ml);
+
     return true;
 }
 
+namespace {
+
+bool is_routed_expert_weight(llm_tensor tensor) {
+    return tensor == LLM_TENSOR_FFN_GATE_EXPS ||
+           tensor == LLM_TENSOR_FFN_UP_EXPS ||
+           tensor == LLM_TENSOR_FFN_DOWN_EXPS ||
+           tensor == LLM_TENSOR_FFN_GATE_UP_EXPS;
+}
+
+} // namespace
+
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    const bool static_slots = params.moe_static_slots_path != nullptr && params.moe_static_slots_path[0] != '\0';
     const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
+    if (static_slots && is_routed_expert_weight(tn.tensor)) {
+        buft_list_layer = &pimpl->cpu_buft_list;
+    }
     return ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
+}
+
+void llama_model_base::init_moe_static_slots(llama_model_loader & ml) {
+    if (params.moe_static_slots_path == nullptr || params.moe_static_slots_path[0] == '\0') {
+        return;
+    }
+    if (arch != LLM_ARCH_QWEN35MOE) {
+        throw std::runtime_error("Phase 3 static MoE slots currently support qwen35moe only");
+    }
+    if (ml.model_path.empty() || ml.files.size() != 1) {
+        throw std::runtime_error("Phase 3 static MoE slots require one file-backed GGUF");
+    }
+    if (hparams.n_layer_nextn != 0 || hparams.n_layer() != hparams.n_layer_all) {
+        throw std::runtime_error("Phase 3 static MoE slots do not support an MTP side model");
+    }
+
+    ggml_backend_dev_t device = dev_layer(0);
+    if (device == nullptr || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        throw std::runtime_error("Phase 3 static MoE slots require all model layers on one GPU");
+    }
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (dev_layer(il) != device) {
+            throw std::runtime_error("Phase 3 static MoE slots do not support multiple devices");
+        }
+    }
+
+    std::vector<llama_moe_static_source_layer> sources;
+    sources.reserve(hparams.n_layer());
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        auto & layer = layers[il];
+        if (layer.ffn_gate_exps_b || layer.ffn_up_exps_b || layer.ffn_down_exps_b ||
+                layer.ffn_gate_up_exps_b || layer.ffn_gate_exps_s || layer.ffn_up_exps_s ||
+                layer.ffn_down_exps_s || layer.ffn_gate_exps_in_s || layer.ffn_up_exps_in_s ||
+                layer.ffn_down_exps_in_s) {
+            throw std::runtime_error("Phase 3 static MoE slots do not support expert bias or scale tensors");
+        }
+        sources.push_back({
+            il,
+            layer.ffn_gate_exps,
+            layer.ffn_up_exps,
+            layer.ffn_down_exps,
+            layer.ffn_gate_up_exps,
+        });
+    }
+
+    const llama_moe_sha256 model_sha256 = llama_moe_sha256_file(ml.model_path);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(device);
+    pimpl->moe_static = std::make_unique<llama_moe_static_runtime>(
+        params.moe_static_slots_path,
+        model_sha256,
+        arch_name(),
+        hparams.n_layer(),
+        hparams.n_expert,
+        device,
+        buft,
+        sources);
+
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        auto & layer = layers[il];
+        const auto & slots = pimpl->moe_static->layer(il);
+        layer.ffn_gate_exps = slots.gate;
+        layer.ffn_up_exps = slots.up;
+        layer.ffn_down_exps = slots.down;
+        layer.ffn_gate_up_exps = slots.gate_up;
+        tensors_by_name.emplace_back(ggml_get_name(slots.page_table), slots.page_table);
+        if (slots.gate) {
+            tensors_by_name.emplace_back(ggml_get_name(slots.gate), slots.gate);
+        }
+        if (slots.up) {
+            tensors_by_name.emplace_back(ggml_get_name(slots.up), slots.up);
+        }
+        if (slots.gate_up) {
+            tensors_by_name.emplace_back(ggml_get_name(slots.gate_up), slots.gate_up);
+        }
+        tensors_by_name.emplace_back(ggml_get_name(slots.down), slots.down);
+    }
+
+    LLAMA_LOG_INFO("%s: static MoE slots loaded: layers=%u experts=%u slots_per_layer=%u host=%.2f MiB gpu=%.2f MiB mapping=identity\n",
+        __func__, pimpl->moe_static->n_layer(), pimpl->moe_static->n_expert(),
+        pimpl->moe_static->page_table(0).n_slots(),
+        pimpl->moe_static->host_bytes() / 1024.0 / 1024.0,
+        pimpl->moe_static->gpu_bytes() / 1024.0 / 1024.0);
 }
 
 std::string llama_model::arch_name() const {
@@ -1987,6 +2096,17 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
             });
 }
 
+ggml_tensor * llama_model::moe_static_page_table(int il) const {
+    if (!pimpl->moe_static || il < 0 || (uint32_t) il >= pimpl->moe_static->n_layer()) {
+        return nullptr;
+    }
+    return pimpl->moe_static->layer((uint32_t) il).page_table;
+}
+
+bool llama_model::moe_static_slots_enabled() const {
+    return pimpl->moe_static != nullptr;
+}
+
 bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
 }
@@ -2310,6 +2430,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.moe_static_slots_path       =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_direct_io               =*/ false,

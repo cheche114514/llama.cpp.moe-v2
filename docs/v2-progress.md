@@ -56,7 +56,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
 | 0 - frozen Stock baseline | COMPLETE | Fixed commit/tag; CUDA Stock build 681/681; merged CTest gate 45/45; golden logits; three-run benchmark and deterministic CLI evidence |
 | 1 - router activation trace | COMPLETE | Build 684/684; CTest 46/46; trace, golden, and performance gates passed |
 | 2 - strict manifest and HostRamStore | COMPLETE | Build 689/689; CTest 47/47; sanitizer, corruption, target repack, golden, and performance gates passed |
-| 3 - static GPU slots and page table | NOT STARTED | Phase 2 must pass first |
+| 3 - static GPU slots and page table | COMPLETE | Build 694/694; CTest 49/49; sanitizers, target static-slot golden, and Patched-off gates passed |
 | 4 - event-ticket LRU demand load | NOT STARTED | Phase 3 must pass first |
 | 5 - prefill expert waves | NOT STARTED | Phase 4 must pass first |
 | 6 - asynchronous transfer overlap | NOT STARTED | Phase 5 must pass first |
@@ -319,6 +319,107 @@ loading, eviction, expert waves, overlap, EAMC, prefetch, or SSD behavior.
 Those remain blocked by their later phase gates.
 
 The independent Phase 2 commit is the commit that records this section.
+
+## Phase 3 record
+
+### Completed scope
+
+Phase 3 establishes static GPU slot correctness only. A fixed expert resident
+set is selected before model execution, populated once during model loading,
+and never changed while a context is running. There is no runtime demand I/O,
+eviction, admission policy, transfer worker, prefetch, or EAMC behavior.
+
+The Phase 3 design invariants are:
+
+- The optional runtime is owned by one model and concrete device. No mapping,
+  tensor, or lifecycle state is process-global.
+- One logical expert group maps to one physical slot containing all required
+  gate/up/down payloads. A partially populated group is never compute-visible.
+- The page table maps every logical expert ID either to one valid physical slot
+  or to `ABSENT`. Duplicate slots and out-of-range IDs fail validation.
+- Router IDs remain exact upstream top-k logical IDs. A dedicated graph
+  operation remaps them before every slot-backed `MUL_MAT_ID`/`ADD_ID` use.
+- An `ABSENT` lookup fails explicitly. It never aliases slot zero or silently
+  produces zero weights.
+- HostRamStore reads and H2D copies occur only during model initialization.
+  Once loading completes, inference performs no store read or slot mutation.
+- Phase 3 does not use the generic eval callback, alter `n_ubatch`, add a
+  per-layer backend/device synchronization, or enter the Phase 4 scheduler
+  demand-copy path.
+- `offload=false` remains the default and does not allocate slots, a page
+  table, HostRamStore, events, workers, or runtime metrics.
+
+The first target remains Qwen3.6-35B-A3B-UD-Q4_K_M on one CUDA device. The
+gate requires page-table and slot-layout unit tests, a CUDA slot-kernel test,
+compute-sanitizer coverage, target-model static-slot golden logits against the
+same-commit full-resident path, Patched-off Stock parity/performance, complete
+raw evidence, and one independent Phase 3 commit.
+
+### Phase 3 implementation and evidence
+
+The implementation adds a typed `moe_static_slots_path` model option and a
+model-owned `llama_moe_static_runtime`. With the option disabled, model tensor
+placement and graph construction remain the normal upstream path. With it
+enabled for the target, original routed expert tensors stay CPU-mapped while a
+strict HostRamStore is validated and uploaded once into independently allocated
+GPU slot tensors. The runtime publishes complete groups and per-layer I32 page
+tables only after initialization.
+
+The exact upstream logical top-k IDs remain authoritative for telemetry and
+routing weights. Static execution makes those IDs contiguous, performs a GPU
+page-table `GET_ROWS`, reshapes the physical IDs, and supplies them to the
+existing `MUL_MAT_ID` expert kernels. The production Phase 3 table is a full
+identity mapping; the CUDA unit test uses a non-identity mapping to prove that
+slot order and logical order are independent.
+
+Changed source and test files:
+
+- `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}`
+- `src/llama-model.{h,cpp}`, `src/llama-model-loader.{h,cpp}`
+- `src/llama-moe-static.{h,cpp}`, `src/llama-moe-store.{h,cpp}`
+- `src/llama-graph.{h,cpp}`, `src/models/qwen35moe.cpp`
+- `tests/test-moe-static.cpp`, `tests/test-moe-static-slots.cpp`
+- `docs/architecture.md`, `docs/integration-map.md`
+
+Gate commands were run inside `llama-moe-v2-dev` from `/workspace`:
+
+```sh
+scripts/moe-v2/phase3-build.sh
+scripts/moe-v2/phase3-test.sh
+scripts/moe-v2/phase3-sanitize.sh
+scripts/moe-v2/phase3-compute-sanitize.sh
+scripts/moe-v2/phase3-run.sh
+scripts/moe-v2/phase3-finalize.sh
+scripts/moe-v2/phase3-audit.sh
+```
+
+The fresh CUDA Release build completed 694/694 targets. Dedicated MoE tests
+passed 4/4; ASan+UBSan passed 2/2; the main CTest label passed 49/49; and
+NVIDIA Compute Sanitizer reported zero errors and zero leaked bytes. Its
+non-identity CUDA page-table/kernel comparison remapped six IDs with zero
+absolute output error.
+
+On Qwen3.6-35B-A3B-UD-Q4_K_M, static mode retained a 20,699.72 MiB CPU-mapped
+model buffer and a 1,921.34 MiB non-expert CUDA model buffer, then allocated an
+18,662.04 MiB static slot buffer backed by the validated 18,671.38 MiB host
+store. It created 40 page tables with 256 slots each. The effective
+`n_ubatch=512` was unchanged.
+
+Stock, same-commit full-resident, and static-slot logits, text, prompt, and
+tokens are byte-identical. The logits SHA-256 remains
+`d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff`.
+Patched-off pp512 is 5139.201883 tok/s versus Stock 5130.822847 (+0.163308%);
+tg128 is 157.613596 tok/s versus 157.730140 (-0.073888%). Both pass the 2%
+disabled-path regression gate.
+
+Exact commands, raw output, checksums, sanitizer logs, and derived results are
+in `docs/benchmarks/moe-v2/phase3/phase3-summary.md` and the files beside it.
+This phase does not claim bounded-memory execution: its all-expert slots require
+about 18.7 GiB of expert VRAM and therefore do not fit a 10 GB GPU. It also
+does not implement runtime demand loading, mutation, eviction, waves, transfer
+overlap, EAMC, prefetch, or SSD. Those remain behind later phase gates.
+
+The independent Phase 3 commit is the commit containing this section.
 
 ## Design corrections applied to the source documents
 

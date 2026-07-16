@@ -1,0 +1,4 @@
+.bin: Stock == Full-resident == Static-slots
+.txt: Stock == Full-resident == Static-slots
+-prompt.txt: Stock == Full-resident == Static-slots
+-tokens.bin: Stock == Full-resident == Static-slots

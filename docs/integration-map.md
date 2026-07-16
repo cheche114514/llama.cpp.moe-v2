@@ -196,3 +196,31 @@ The store currently owns all expert payload bytes in host DRAM. It does not
 yet provide pinned staging buffers, GPU slots, a page table, transfer tickets,
 eviction, waves, EAMC, prefetch, or SSD reads. Those integration points remain
 gated by their later phases.
+
+## Phase 3 static-slot integration
+
+Phase 3 adds an opt-in model parameter and a narrow qwen35moe graph connection.
+The default path does not construct a store or runtime and retains upstream
+tensor placement.
+
+| Area | Phase 3 location | Implemented behavior |
+| --- | --- | --- |
+| Typed opt-in | `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}` | `--moe-static-slots STORE`; empty/NULL remains disabled |
+| Runtime ownership | `llama_model::impl` in `src/llama-model.cpp` | Owns the path string and one optional `llama_moe_static_runtime` |
+| Source placement | `llama_model_base::create_tensor` | Keeps routed expert source tensors in CPU/mmap only while static slots are enabled |
+| Model binding | `llama_model_base::init_moe_static_slots` | Hashes the exact one-file GGUF, validates config/device/layout, and initializes after normal tensor loading |
+| Static storage | `src/llama-moe-static.{h,cpp}` | Allocates complete per-layer GPU slot groups and I32 page tables, then uploads from validated HostRamStore |
+| Page-table lookup | `llm_graph_context::build_moe_ffn` | Keeps logical top-k for weights/telemetry and produces physical IDs through device `CONT -> GET_ROWS -> RESHAPE` |
+| Target graph | `src/models/qwen35moe.cpp` | Supplies the model-owned page table to trunk and MTP graph construction; MTP is rejected for the first runtime |
+| Host store lookup | `llama_moe_host_ram_store::entry` | Reuses the existing O(1) manifest index for load-time slice metadata checks |
+| Correctness tests | `tests/test-moe-static*.cpp` | Page-table permutation/absence/fault cases and a CUDA non-identity slot-vs-logical `MUL_MAT_ID` comparison |
+
+The target-model runtime uses a complete identity mapping. This is not a cache
+capacity result: its purpose is to prove that separately allocated slot tensor
+bytes, page-table IDs, and existing quantized expert kernels reproduce the
+same-commit full-resident logits before mutable slots are introduced.
+
+The runtime performs synchronous buffer writes only while the model is being
+initialized. Phase 3 does not modify `ggml-backend.cpp`, use its router-driven
+active-slice copy, synchronize a backend per MoE layer, install an eval
+callback, or issue a HostRamStore read during graph execution.

@@ -80,6 +80,8 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
 
+    std::string model_path;
+
     llama_files files;
     llama_ftype ftype;
     llama_fver  fver;

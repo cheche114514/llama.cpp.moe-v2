@@ -518,6 +518,7 @@ struct common_params {
     std::string logits_output_dir = "data"; // directory for saving logits output files                     // NOLINT
     bool        save_logits       = false;  // whether to save logits to files                              // NOLINT
     std::string moe_activation_trace_path; // optional JSON MoE router activation trace output              // NOLINT
+    std::string moe_static_slots_path; // optional Phase 3 full-resident static expert store                // NOLINT
     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
 
     std::vector<std::string> in_files;   // all input files

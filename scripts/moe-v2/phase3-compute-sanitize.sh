@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+build_dir=${BUILD_DIR:-build-phase3}
+out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase3}
+
+mkdir -p "${out_dir}"
+export CUDA_VISIBLE_DEVICES=0
+
+command=(
+    compute-sanitizer
+    --tool memcheck
+    --error-exitcode 99
+    --leak-check full
+    "${build_dir}/bin/test-moe-static-slots"
+)
+printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/compute-sanitizer-command.txt"
+printf '%q ' "${command[@]}" >> "${out_dir}/compute-sanitizer-command.txt"
+printf '\n' >> "${out_dir}/compute-sanitizer-command.txt"
+{ time "${command[@]}"; } > "${out_dir}/compute-sanitizer-output.txt" 2>&1

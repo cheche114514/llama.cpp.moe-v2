@@ -1,0 +1,3 @@
+d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff  docs/benchmarks/moe-v2/phase3/full-resident-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin
+d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff  docs/benchmarks/moe-v2/phase3/static-slots-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin
+c67f4c6da62c430e852b71575cdaa5e0a7b895e4eac82ac0300ed35123e5486f  docs/benchmarks/moe-v2/phase3/patched-off-bench.json

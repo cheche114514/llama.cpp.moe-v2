@@ -866,6 +866,17 @@ std::pair<const uint8_t *, size_t> llama_moe_host_ram_store::get(
     return {data_.data() + entry.store_offset, (size_t) entry.length};
 }
 
+const llama_moe_store_entry & llama_moe_host_ram_store::entry(
+        uint32_t layer,
+        uint32_t expert,
+        llama_moe_expert_kind kind) const {
+    const auto it = entry_index_.find(make_key(layer, expert, kind));
+    if (it == entry_index_.end()) {
+        throw std::out_of_range("MoE expert slice is absent from HostRamStore");
+    }
+    return manifest_.entries[it->second];
+}
+
 size_t llama_moe_host_ram_store::size() const {
     return data_.size();
 }

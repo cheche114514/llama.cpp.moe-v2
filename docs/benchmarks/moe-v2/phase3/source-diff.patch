@@ -1,0 +1,1656 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 3baa3f095..d903d3bb8 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4099,6 +4099,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_activation_trace_path = value;
+         }
+     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-static-slots"}, "STORE",
++        "load a Phase 3 full-resident static MoE expert store",
++        [](common_params & params, const std::string & value) {
++            params.moe_static_slots_path = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+     add_opt(common_arg(
+         {"--tensor-filter"}, "REGEX",
+         "filter tensor names for debug output (regex pattern, can be specified multiple times)",
+diff --git a/common/common.cpp b/common/common.cpp
+index c594aaa3e..40a25be78 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1567,6 +1567,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.check_tensors   = params.check_tensors;
+     mparams.use_extra_bufts = !params.no_extra_bufts;
+     mparams.no_host         = params.no_host;
++    mparams.moe_static_slots_path = params.moe_static_slots_path.empty() ? nullptr : params.moe_static_slots_path.c_str();
+ 
+     if (params.kv_overrides.empty()) {
+         mparams.kv_overrides = NULL;
+diff --git a/common/common.h b/common/common.h
+index 76c2142b2..481fc3a5f 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -518,6 +518,7 @@ struct common_params {
+     std::string logits_output_dir = "data"; // directory for saving logits output files                     // NOLINT
+     bool        save_logits       = false;  // whether to save logits to files                              // NOLINT
+     std::string moe_activation_trace_path; // optional JSON MoE router activation trace output              // NOLINT
++    std::string moe_static_slots_path; // optional Phase 3 full-resident static expert store                // NOLINT
+     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
+ 
+     std::vector<std::string> in_files;   // all input files
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 94d316455..7cc48fd2c 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -146,6 +146,45 @@ accepted only when its slot and generation still match. Inflight or referenced
+ slots cannot be evicted. The page table becomes compute-visible only after the
+ required H2D ticket completes.
+ 
++#### Phase 3 static-slot implementation
++
++Phase 3 implements the correctness subset of this design with a complete,
++immutable resident set. It creates one physical slot for every logical expert
++in every routed layer. This deliberately has the same expert VRAM capacity as
++full resident execution; bounded capacity, `ABSENT` entries, replacement, and
++demand tickets remain Phase 4 work.
++
++When `moe_static_slots_path` is set, source expert tensors remain in the CPU
++mmap buffer while dense, attention, router, shared-expert, and other weights
++keep their upstream placement. After normal model loading, a model-owned
++runtime performs these steps once:
++
++```text
++source GGUF SHA-256
++  -> strict HostRamStore open and complete validation
++  -> allocate per-layer GPU slot tensors and I32 page tables
++  -> upload each complete gate/up/down expert group
++  -> publish slot tensor and page-table pointers to graph construction
++```
++
++The Phase 3 page table is identity-mapped but is still an explicit GPU tensor.
++The graph keeps upstream router IDs logical for telemetry and routing-weight
++lookup, then makes the selected ID view contiguous, flattens it, applies one
++device `GET_ROWS` against the page table, and restores the original
++`[top_k, n_tokens]` shape for every slot-backed `MUL_MAT_ID`. This avoids an
++I32 repeat, which CUDA does not support, and does not move the mapping to CPU.
++
++Slot groups and page tables are allocated in one buffer owned below the model.
++The HostRamStore remains ordinary DRAM backing and is retained for the model
++lifetime, but Phase 3 inference never calls it after initialization. There is
++no transfer worker, event ticket, slot generation, refcount, eviction, or
++prefetch queue yet.
++
++The initial integration is intentionally restricted to a single CUDA device,
++`qwen35moe`, one file-backed GGUF, a complete expert store, no MTP side model,
++and expert tensors without separate bias or scale sidecars. Unsupported cases
++fail during model loading.
++
+ ### RouterBridge
+ 
+ The router boundary produces exact top-k IDs and token counts. The preferred
+diff --git a/docs/integration-map.md b/docs/integration-map.md
+index f49f35f30..61606a521 100644
+--- a/docs/integration-map.md
++++ b/docs/integration-map.md
+@@ -196,3 +196,31 @@ The store currently owns all expert payload bytes in host DRAM. It does not
+ yet provide pinned staging buffers, GPU slots, a page table, transfer tickets,
+ eviction, waves, EAMC, prefetch, or SSD reads. Those integration points remain
+ gated by their later phases.
++
++## Phase 3 static-slot integration
++
++Phase 3 adds an opt-in model parameter and a narrow qwen35moe graph connection.
++The default path does not construct a store or runtime and retains upstream
++tensor placement.
++
++| Area | Phase 3 location | Implemented behavior |
++| --- | --- | --- |
++| Typed opt-in | `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}` | `--moe-static-slots STORE`; empty/NULL remains disabled |
++| Runtime ownership | `llama_model::impl` in `src/llama-model.cpp` | Owns the path string and one optional `llama_moe_static_runtime` |
++| Source placement | `llama_model_base::create_tensor` | Keeps routed expert source tensors in CPU/mmap only while static slots are enabled |
++| Model binding | `llama_model_base::init_moe_static_slots` | Hashes the exact one-file GGUF, validates config/device/layout, and initializes after normal tensor loading |
++| Static storage | `src/llama-moe-static.{h,cpp}` | Allocates complete per-layer GPU slot groups and I32 page tables, then uploads from validated HostRamStore |
++| Page-table lookup | `llm_graph_context::build_moe_ffn` | Keeps logical top-k for weights/telemetry and produces physical IDs through device `CONT -> GET_ROWS -> RESHAPE` |
++| Target graph | `src/models/qwen35moe.cpp` | Supplies the model-owned page table to trunk and MTP graph construction; MTP is rejected for the first runtime |
++| Host store lookup | `llama_moe_host_ram_store::entry` | Reuses the existing O(1) manifest index for load-time slice metadata checks |
++| Correctness tests | `tests/test-moe-static*.cpp` | Page-table permutation/absence/fault cases and a CUDA non-identity slot-vs-logical `MUL_MAT_ID` comparison |
++
++The target-model runtime uses a complete identity mapping. This is not a cache
++capacity result: its purpose is to prove that separately allocated slot tensor
++bytes, page-table IDs, and existing quantized expert kernels reproduce the
++same-commit full-resident logits before mutable slots are introduced.
++
++The runtime performs synchronous buffer writes only while the model is being
++initialized. Phase 3 does not modify `ggml-backend.cpp`, use its router-driven
++active-slice copy, synchronize a backend per MoE layer, install an eval
++callback, or issue a HostRamStore read during graph execution.
+diff --git a/docs/v2-progress.md b/docs/v2-progress.md
+index a5b74033b..9065692c5 100644
+--- a/docs/v2-progress.md
++++ b/docs/v2-progress.md
+@@ -56,7 +56,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
+ | 0 - frozen Stock baseline | COMPLETE | Fixed commit/tag; CUDA Stock build 681/681; merged CTest gate 45/45; golden logits; three-run benchmark and deterministic CLI evidence |
+ | 1 - router activation trace | COMPLETE | Build 684/684; CTest 46/46; trace, golden, and performance gates passed |
+ | 2 - strict manifest and HostRamStore | COMPLETE | Build 689/689; CTest 47/47; sanitizer, corruption, target repack, golden, and performance gates passed |
+-| 3 - static GPU slots and page table | NOT STARTED | Phase 2 must pass first |
++| 3 - static GPU slots and page table | COMPLETE | Build 694/694; CTest 49/49; sanitizers, target static-slot golden, and Patched-off gates passed |
+ | 4 - event-ticket LRU demand load | NOT STARTED | Phase 3 must pass first |
+ | 5 - prefill expert waves | NOT STARTED | Phase 4 must pass first |
+ | 6 - asynchronous transfer overlap | NOT STARTED | Phase 5 must pass first |
+@@ -320,6 +320,107 @@ Those remain blocked by their later phase gates.
+ 
+ The independent Phase 2 commit is the commit that records this section.
+ 
++## Phase 3 record
++
++### Completed scope
++
++Phase 3 establishes static GPU slot correctness only. A fixed expert resident
++set is selected before model execution, populated once during model loading,
++and never changed while a context is running. There is no runtime demand I/O,
++eviction, admission policy, transfer worker, prefetch, or EAMC behavior.
++
++The Phase 3 design invariants are:
++
++- The optional runtime is owned by one model and concrete device. No mapping,
++  tensor, or lifecycle state is process-global.
++- One logical expert group maps to one physical slot containing all required
++  gate/up/down payloads. A partially populated group is never compute-visible.
++- The page table maps every logical expert ID either to one valid physical slot
++  or to `ABSENT`. Duplicate slots and out-of-range IDs fail validation.
++- Router IDs remain exact upstream top-k logical IDs. A dedicated graph
++  operation remaps them before every slot-backed `MUL_MAT_ID`/`ADD_ID` use.
++- An `ABSENT` lookup fails explicitly. It never aliases slot zero or silently
++  produces zero weights.
++- HostRamStore reads and H2D copies occur only during model initialization.
++  Once loading completes, inference performs no store read or slot mutation.
++- Phase 3 does not use the generic eval callback, alter `n_ubatch`, add a
++  per-layer backend/device synchronization, or enter the Phase 4 scheduler
++  demand-copy path.
++- `offload=false` remains the default and does not allocate slots, a page
++  table, HostRamStore, events, workers, or runtime metrics.
++
++The first target remains Qwen3.6-35B-A3B-UD-Q4_K_M on one CUDA device. The
++gate requires page-table and slot-layout unit tests, a CUDA slot-kernel test,
++compute-sanitizer coverage, target-model static-slot golden logits against the
++same-commit full-resident path, Patched-off Stock parity/performance, complete
++raw evidence, and one independent Phase 3 commit.
++
++### Phase 3 implementation and evidence
++
++The implementation adds a typed `moe_static_slots_path` model option and a
++model-owned `llama_moe_static_runtime`. With the option disabled, model tensor
++placement and graph construction remain the normal upstream path. With it
++enabled for the target, original routed expert tensors stay CPU-mapped while a
++strict HostRamStore is validated and uploaded once into independently allocated
++GPU slot tensors. The runtime publishes complete groups and per-layer I32 page
++tables only after initialization.
++
++The exact upstream logical top-k IDs remain authoritative for telemetry and
++routing weights. Static execution makes those IDs contiguous, performs a GPU
++page-table `GET_ROWS`, reshapes the physical IDs, and supplies them to the
++existing `MUL_MAT_ID` expert kernels. The production Phase 3 table is a full
++identity mapping; the CUDA unit test uses a non-identity mapping to prove that
++slot order and logical order are independent.
++
++Changed source and test files:
++
++- `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}`
++- `src/llama-model.{h,cpp}`, `src/llama-model-loader.{h,cpp}`
++- `src/llama-moe-static.{h,cpp}`, `src/llama-moe-store.{h,cpp}`
++- `src/llama-graph.{h,cpp}`, `src/models/qwen35moe.cpp`
++- `tests/test-moe-static.cpp`, `tests/test-moe-static-slots.cpp`
++- `docs/architecture.md`, `docs/integration-map.md`
++
++Gate commands were run inside `llama-moe-v2-dev` from `/workspace`:
++
++```sh
++scripts/moe-v2/phase3-build.sh
++scripts/moe-v2/phase3-test.sh
++scripts/moe-v2/phase3-sanitize.sh
++scripts/moe-v2/phase3-compute-sanitize.sh
++scripts/moe-v2/phase3-run.sh
++scripts/moe-v2/phase3-finalize.sh
++scripts/moe-v2/phase3-audit.sh
++```
++
++The fresh CUDA Release build completed 694/694 targets. Dedicated MoE tests
++passed 4/4; ASan+UBSan passed 2/2; the main CTest label passed 49/49; and
++NVIDIA Compute Sanitizer reported zero errors and zero leaked bytes. Its
++non-identity CUDA page-table/kernel comparison remapped six IDs with zero
++absolute output error.
++
++On Qwen3.6-35B-A3B-UD-Q4_K_M, static mode retained a 20,699.72 MiB CPU-mapped
++model buffer and a 1,921.34 MiB non-expert CUDA model buffer, then allocated an
++18,662.04 MiB static slot buffer backed by the validated 18,671.38 MiB host
++store. It created 40 page tables with 256 slots each. The effective
++`n_ubatch=512` was unchanged.
++
++Stock, same-commit full-resident, and static-slot logits, text, prompt, and
++tokens are byte-identical. The logits SHA-256 remains
++`d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff`.
++Patched-off pp512 is 5139.201883 tok/s versus Stock 5130.822847 (+0.163308%);
++tg128 is 157.613596 tok/s versus 157.730140 (-0.073888%). Both pass the 2%
++disabled-path regression gate.
++
++Exact commands, raw output, checksums, sanitizer logs, and derived results are
++in `docs/benchmarks/moe-v2/phase3/phase3-summary.md` and the files beside it.
++This phase does not claim bounded-memory execution: its all-expert slots require
++about 18.7 GiB of expert VRAM and therefore do not fit a 10 GB GPU. It also
++does not implement runtime demand loading, mutation, eviction, waves, transfer
++overlap, EAMC, prefetch, or SSD. Those remain behind later phase gates.
++
++The independent Phase 3 commit is the commit containing this section.
++
+ ## Design corrections applied to the source documents
+ 
+ The source execution recommendation allowed a separate prefill EAMC. The user
+diff --git a/include/llama.h b/include/llama.h
+index 625f3c30d..329b4910e 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -333,6 +333,9 @@ extern "C" {
+         // override key-value pairs of the model meta data
+         const struct llama_model_kv_override * kv_overrides;
+ 
++        // Optional Phase 3 full-resident static MoE expert store. NULL disables it.
++        const char * moe_static_slots_path;
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool use_mmap;        // use mmap if possible
+diff --git a/scripts/moe-v2/phase3-audit.sh b/scripts/moe-v2/phase3-audit.sh
+new file mode 100755
+index 000000000..b46524765
+--- /dev/null
++++ b/scripts/moe-v2/phase3-audit.sh
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase3}
++source_scope=(
++    ':!docs/benchmarks/moe-v2/phase3'
++    ':!build-phase3'
++    ':!build-phase3-sanitize'
++)
++implementation_scope=(include src common examples tools tests ggml)
++
++mkdir -p "${out_dir}"
++
++git status --short > "${out_dir}/source-status.txt"
++git diff HEAD --check -- . "${source_scope[@]}" > "${out_dir}/source-diff-check.txt"
++git diff HEAD --stat -- . "${source_scope[@]}" > "${out_dir}/source-diff-stat.txt"
++git diff HEAD --binary -- . "${source_scope[@]}" > "${out_dir}/source-diff.patch"
++
++{
++    printf 'Added generic eval callback or callback page-fault lines:\n'
++    git diff HEAD --unified=0 -- "${implementation_scope[@]}" | rg '^\+.*(set_eval_callback|eval_callback)' || true
++    printf '\nAdded n_ubatch assignments:\n'
++    git diff HEAD --unified=0 -- "${implementation_scope[@]}" | rg '^\+.*n_ubatch[[:space:]]*=' || true
++    printf '\nBackend/device synchronization in Phase 3 implementation:\n'
++    rg -n 'backend_synchronize|sched_synchronize|cudaDeviceSynchronize' \
++        src/llama-moe-static.cpp src/llama-moe-static.h tests/test-moe-static-slots.cpp || true
++    printf '\nMutable static-storage runtime candidates in Phase 3 implementation:\n'
++    rg -n '^[[:space:]]*static[[:space:]].*(mutex|unique_ptr|shared_ptr|store|runtime|instance)' \
++        src/llama-moe-static.cpp src/llama-moe-static.h src/llama-model.cpp || true
++    printf '\nPhase 4+ demand, eviction, EAMC, prefetch, or SSD implementation:\n'
++    rg -ni 'demand|evict|eamc|prefetch|ssd' \
++        src/llama-moe-static.cpp src/llama-moe-static.h tests/test-moe-static.cpp tests/test-moe-static-slots.cpp || true
++    printf '\nRuntime HostRamStore access sites (must be constructor/upload only):\n'
++    rg -n 'store_\.(get|entry)' src/llama-moe-static.cpp || true
++    printf '\nFull-store pinned allocation candidates:\n'
++    rg -n 'host_buffer|cudaHostAlloc|mlock|pinned|pin_memory' \
++        src/llama-moe-static.cpp src/llama-moe-static.h || true
++} > "${out_dir}/forbidden-path-audit.txt"
+diff --git a/scripts/moe-v2/phase3-build.sh b/scripts/moe-v2/phase3-build.sh
+new file mode 100755
+index 000000000..39214ac6c
+--- /dev/null
++++ b/scripts/moe-v2/phase3-build.sh
+@@ -0,0 +1,46 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase3}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase3}
++jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-32}
++
++mkdir -p "${out_dir}"
++
++configure=(
++    cmake
++    -S .
++    -B "${build_dir}"
++    -G Ninja
++    -DCMAKE_BUILD_TYPE=Release
++    -DCMAKE_CUDA_ARCHITECTURES=89-real
++    -DGGML_CUDA=ON
++    -DGGML_CUDA_CUB_3DOT2=ON
++    -DGGML_NATIVE=OFF
++    -DLLAMA_BUILD_TESTS=ON
++    -DLLAMA_BUILD_TOOLS=ON
++    -DLLAMA_BUILD_EXAMPLES=ON
++    -DLLAMA_BUILD_SERVER=ON
++    -DLLAMA_BUILD_UI=OFF
++    -DLLAMA_BUILD_APP=OFF
++)
++printf '%q ' "${configure[@]}" > "${out_dir}/configure-command.txt"
++printf '\n' >> "${out_dir}/configure-command.txt"
++{ time "${configure[@]}"; } > "${out_dir}/configure-output.txt" 2>&1
++
++cmake -LA -N "${build_dir}" > "${out_dir}/cmake-cache.txt"
++
++build=(cmake --build "${build_dir}" --parallel "${jobs}")
++printf '%q ' "${build[@]}" > "${out_dir}/build-command.txt"
++printf '\n' >> "${out_dir}/build-command.txt"
++{ time "${build[@]}"; } > "${out_dir}/build-output.txt" 2>&1
++
++find "${build_dir}/bin" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort > "${out_dir}/build-artifacts.txt"
++sha256sum \
++    "${build_dir}/bin/llama-bench" \
++    "${build_dir}/bin/llama-debug" \
++    "${build_dir}/bin/test-moe-static" \
++    "${build_dir}/bin/test-moe-static-slots" \
++    "${build_dir}/bin/test-moe-store" \
++    > "${out_dir}/build-artifacts-sha256.txt"
+diff --git a/scripts/moe-v2/phase3-compute-sanitize.sh b/scripts/moe-v2/phase3-compute-sanitize.sh
+new file mode 100755
+index 000000000..90f6b02bd
+--- /dev/null
++++ b/scripts/moe-v2/phase3-compute-sanitize.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase3}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase3}
++
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++command=(
++    compute-sanitizer
++    --tool memcheck
++    --error-exitcode 99
++    --leak-check full
++    "${build_dir}/bin/test-moe-static-slots"
++)
++printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/compute-sanitizer-command.txt"
++printf '%q ' "${command[@]}" >> "${out_dir}/compute-sanitizer-command.txt"
++printf '\n' >> "${out_dir}/compute-sanitizer-command.txt"
++{ time "${command[@]}"; } > "${out_dir}/compute-sanitizer-output.txt" 2>&1
+diff --git a/scripts/moe-v2/phase3-finalize.sh b/scripts/moe-v2/phase3-finalize.sh
+new file mode 100755
+index 000000000..9a1223971
+--- /dev/null
++++ b/scripts/moe-v2/phase3-finalize.sh
+@@ -0,0 +1,58 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase3}
++stock_dir=${STOCK_DIR:-docs/benchmarks/moe-v2/phase0}
++model_name=llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M
++expected_store_sha=7c4f01d63cc5b8f2b215557488694d9ca509e2f0424b7211a961be02816280a0
++
++sha256sum "${out_dir}/full-resident-golden"/* | sort > "${out_dir}/full-resident-golden-sha256.txt"
++sha256sum "${out_dir}/static-slots-golden"/* | sort > "${out_dir}/static-slots-golden-sha256.txt"
++
++{
++    for suffix in .bin .txt -prompt.txt -tokens.bin; do
++        stock="${stock_dir}/stock-golden/${model_name}${suffix}"
++        full="${out_dir}/full-resident-golden/${model_name}${suffix}"
++        static="${out_dir}/static-slots-golden/${model_name}${suffix}"
++        cmp "${stock}" "${full}"
++        cmp "${full}" "${static}"
++        printf '%s: Stock == Full-resident == Static-slots\n' "${suffix}"
++    done
++} > "${out_dir}/golden-comparison.txt"
++
++rg -q 'static MoE slots loaded: layers=40 experts=256 slots_per_layer=256 .* mapping=identity' \
++    "${out_dir}/static-slots-golden-stderr.txt"
++printf 'true\n' > "${out_dir}/static-slots-gate.txt"
++
++jq -n \
++    --slurpfile stock "${stock_dir}/stock-bench.json" \
++    --slurpfile patched "${out_dir}/patched-off-bench.json" '
++    def test($rows; $prompt): $rows[0] | map(select(.n_prompt == $prompt))[0];
++    (test($stock; 512)) as $stock_pp |
++    (test($stock; 0)) as $stock_tg |
++    (test($patched; 512)) as $patched_pp |
++    (test($patched; 0)) as $patched_tg |
++    {
++        stock: { pp512: $stock_pp, tg128: $stock_tg },
++        patched_off: { pp512: $patched_pp, tg128: $patched_tg },
++        delta_percent: {
++            pp512: (100 * ($patched_pp.avg_ts / $stock_pp.avg_ts - 1)),
++            tg128: (100 * ($patched_tg.avg_ts / $stock_tg.avg_ts - 1))
++        },
++        gate: {
++            pp512_within_2_percent: ($patched_pp.avg_ts >= 0.98 * $stock_pp.avg_ts),
++            tg128_within_2_percent: ($patched_tg.avg_ts >= 0.98 * $stock_tg.avg_ts)
++        }
++    }
++' > "${out_dir}/performance-comparison.json"
++jq -e '.gate.pp512_within_2_percent and .gate.tg128_within_2_percent' \
++    "${out_dir}/performance-comparison.json" > "${out_dir}/performance-gate.txt"
++
++test "$(cut -d' ' -f1 docs/benchmarks/moe-v2/phase2/store-sha256.txt)" = "${expected_store_sha}"
++
++sha256sum \
++    "${out_dir}/full-resident-golden/${model_name}.bin" \
++    "${out_dir}/static-slots-golden/${model_name}.bin" \
++    "${out_dir}/patched-off-bench.json" \
++    > "${out_dir}/raw-results-sha256.txt"
+diff --git a/scripts/moe-v2/phase3-run.sh b/scripts/moe-v2/phase3-run.sh
+new file mode 100755
+index 000000000..1ffb3cced
+--- /dev/null
++++ b/scripts/moe-v2/phase3-run.sh
+@@ -0,0 +1,90 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase3}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase3}
++model=${MODEL:-/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}
++store=${STORE:-build-phase2-data/Qwen3.6-35B-A3B-UD-Q4_K_M.moev2}
++prompt='Explain in one paragraph why overlapping host-to-device transfers with GPU compute can reduce MoE inference latency.'
++
++mkdir -p "${out_dir}"
++rm -rf "${out_dir}/full-resident-golden" "${out_dir}/static-slots-golden"
++export CUDA_VISIBLE_DEVICES=0
++
++nvidia-smi \
++    --query-gpu=timestamp,uuid,pci.bus_id,pstate,memory.total,memory.used,memory.free,utilization.gpu,power.draw,clocks.current.sm,clocks.current.memory \
++    --format=csv,noheader > "${out_dir}/gpu-before.txt"
++
++common_debug=(
++    "${build_dir}/bin/llama-debug"
++    -m "${model}"
++    -p "${prompt}"
++    -c 2048
++    -b 2048
++    -ub 512
++    -t 16
++    -tb 16
++    -ngl all
++    -sm none
++    -mg 0
++    -dev CUDA0
++    --fit off
++    --mmap
++    --no-direct-io
++    -fa auto
++    --offline
++    --save-logits
++)
++
++full_command=("${common_debug[@]}" --logits-output-dir "${out_dir}/full-resident-golden")
++printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/full-resident-golden-command.txt"
++printf '%q ' "${full_command[@]}" >> "${out_dir}/full-resident-golden-command.txt"
++printf '\n' >> "${out_dir}/full-resident-golden-command.txt"
++{ time "${full_command[@]}"; } > "${out_dir}/full-resident-golden-stdout.txt" 2> "${out_dir}/full-resident-golden-stderr.txt"
++
++static_command=(
++    "${common_debug[@]}"
++    -lv 4
++    --moe-static-slots "${store}"
++    --logits-output-dir "${out_dir}/static-slots-golden"
++)
++printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/static-slots-golden-command.txt"
++printf '%q ' "${static_command[@]}" >> "${out_dir}/static-slots-golden-command.txt"
++printf '\n' >> "${out_dir}/static-slots-golden-command.txt"
++{ time "${static_command[@]}"; } > "${out_dir}/static-slots-golden-stdout.txt" 2> "${out_dir}/static-slots-golden-stderr.txt"
++
++bench_command=(
++    "${build_dir}/bin/llama-bench"
++    -m "${model}"
++    -p 512
++    -n 128
++    -b 2048
++    -ub 512
++    -ctk f16
++    -ctv f16
++    -t 16
++    -ngl -1
++    -ncmoe 0
++    -sm none
++    -mg 0
++    -dev CUDA0
++    -nkvo 0
++    -fa auto
++    -mmp 1
++    -dio 0
++    -nopo 0
++    --no-host 0
++    -r 3
++    --delay 1
++    --offline
++    -o json
++)
++printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/patched-off-bench-command.txt"
++printf '%q ' "${bench_command[@]}" >> "${out_dir}/patched-off-bench-command.txt"
++printf '\n' >> "${out_dir}/patched-off-bench-command.txt"
++{ time "${bench_command[@]}"; } > "${out_dir}/patched-off-bench.json" 2> "${out_dir}/patched-off-bench-stderr.txt"
++
++nvidia-smi \
++    --query-gpu=timestamp,uuid,pci.bus_id,pstate,memory.total,memory.used,memory.free,utilization.gpu,power.draw,clocks.current.sm,clocks.current.memory \
++    --format=csv,noheader > "${out_dir}/gpu-after.txt"
+diff --git a/scripts/moe-v2/phase3-sanitize.sh b/scripts/moe-v2/phase3-sanitize.sh
+new file mode 100755
+index 000000000..abf2830f8
+--- /dev/null
++++ b/scripts/moe-v2/phase3-sanitize.sh
+@@ -0,0 +1,41 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${SANITIZE_BUILD_DIR:-build-phase3-sanitize}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase3}
++jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-32}
++
++mkdir -p "${out_dir}"
++
++configure=(
++    cmake
++    -S .
++    -B "${build_dir}"
++    -G Ninja
++    -DCMAKE_BUILD_TYPE=RelWithDebInfo
++    -DGGML_CUDA=OFF
++    -DGGML_NATIVE=OFF
++    -DLLAMA_SANITIZE_ADDRESS=ON
++    -DLLAMA_SANITIZE_UNDEFINED=ON
++    -DLLAMA_BUILD_TESTS=ON
++    -DLLAMA_BUILD_TOOLS=OFF
++    -DLLAMA_BUILD_EXAMPLES=OFF
++    -DLLAMA_BUILD_SERVER=OFF
++    -DLLAMA_BUILD_UI=OFF
++    -DLLAMA_BUILD_APP=OFF
++)
++printf '%q ' "${configure[@]}" > "${out_dir}/sanitize-configure-command.txt"
++printf '\n' >> "${out_dir}/sanitize-configure-command.txt"
++{ time "${configure[@]}"; } > "${out_dir}/sanitize-configure-output.txt" 2>&1
++
++build=(cmake --build "${build_dir}" --target test-moe-store test-moe-static --parallel "${jobs}")
++printf '%q ' "${build[@]}" > "${out_dir}/sanitize-build-command.txt"
++printf '\n' >> "${out_dir}/sanitize-build-command.txt"
++{ time "${build[@]}"; } > "${out_dir}/sanitize-build-output.txt" 2>&1
++
++test_command=(ctest --test-dir "${build_dir}" -R '^test-moe-(store|static)$' --output-on-failure)
++printf 'ASAN_OPTIONS=detect_leaks=1 ' > "${out_dir}/sanitize-test-command.txt"
++printf '%q ' "${test_command[@]}" >> "${out_dir}/sanitize-test-command.txt"
++printf '\n' >> "${out_dir}/sanitize-test-command.txt"
++{ time env ASAN_OPTIONS=detect_leaks=1 "${test_command[@]}"; } > "${out_dir}/sanitize-test-output.txt" 2>&1
+diff --git a/scripts/moe-v2/phase3-test.sh b/scripts/moe-v2/phase3-test.sh
+new file mode 100755
+index 000000000..9ca531c60
+--- /dev/null
++++ b/scripts/moe-v2/phase3-test.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase3}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase3}
++
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++unit_command=(ctest --test-dir "${build_dir}" -R '^test-moe-(store|static|static-slots|telemetry)$' --output-on-failure)
++printf '%q ' "${unit_command[@]}" > "${out_dir}/unit-test-command.txt"
++printf '\n' >> "${out_dir}/unit-test-command.txt"
++{ time "${unit_command[@]}"; } > "${out_dir}/unit-test-output.txt" 2>&1
++
++ctest --test-dir "${build_dir}" --show-only=json-v1 > "${out_dir}/ctest-list.json"
++
++regression_command=(ctest --test-dir "${build_dir}" --label-regex main --timeout 3600 --output-on-failure)
++printf '%q ' "${regression_command[@]}" > "${out_dir}/ctest-command.txt"
++printf '\n' >> "${out_dir}/ctest-command.txt"
++{ time "${regression_command[@]}"; } > "${out_dir}/ctest-output.txt" 2>&1
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 777cc53c3..d8af5d44f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -34,6 +34,7 @@ add_library(llama
+             llama-model-loader.cpp
+             llama-model-saver.cpp
+             llama-model.cpp
++            llama-moe-static.cpp
+             llama-moe-telemetry.cpp
+             llama-moe-store.cpp
+             llama-quant.cpp
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index f09c5a171..b5fa9b1ce 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1782,7 +1782,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * up_exps_s,
+          ggml_tensor * gate_exps_s,
+          ggml_tensor * down_exps_s,
+-         ggml_tensor * selected_experts_in) const {
++         ggml_tensor * selected_experts_in,
++         ggml_tensor * expert_page_table) const {
+     return build_moe_ffn(
+         cur,
+         gate_inp,  /* gate_inp_b  */ nullptr,
+@@ -1803,7 +1804,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         up_exps_s,
+         gate_exps_s,
+         down_exps_s,
+-        selected_experts_in
++        selected_experts_in,
++        expert_page_table
+     );
+ }
+ 
+@@ -1831,7 +1833,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * up_exps_s,
+          ggml_tensor * gate_exps_s,
+          ggml_tensor * down_exps_s,
+-         ggml_tensor * selected_experts_in) const {
++         ggml_tensor * selected_experts_in,
++         ggml_tensor * expert_page_table) const {
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
+@@ -1972,6 +1975,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(weights, "ffn_moe_weights_scaled", il);
+     }
+ 
++    ggml_tensor * selected_slots = selected_experts;
++    if (expert_page_table != nullptr) {
++        ggml_tensor * selected_flat = ggml_cont(ctx0, selected_experts);
++        selected_flat = ggml_reshape_1d(ctx0, selected_flat, n_expert_used * n_tokens);
++        selected_slots = ggml_get_rows(ctx0, expert_page_table, selected_flat);
++        selected_slots = ggml_reshape_2d(ctx0, selected_slots, n_expert_used, n_tokens);
++        cb(selected_slots, "ffn_moe_slots", il);
++    }
++
+     //call early so that topk-moe can be used
+     ggml_build_forward_expand(gf, weights);
+ 
+@@ -1989,7 +2001,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+     if (gate_up_exps) {
+         // merged gate_up path: one mul_mat_id, then split into gate and up views
+-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
++        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_slots, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
+         cb(gate_up, "ffn_moe_gate_up", il);
+ 
+         if (up_exps_s) {
+@@ -1997,7 +2009,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         }
+ 
+         if (gate_up_exps_b) {
+-            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_experts);
++            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_slots);
+             cb(gate_up, "ffn_moe_gate_up_biased", il);
+         }
+ 
+@@ -2008,7 +2020,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(up, "ffn_moe_up", il);
+     } else {
+         // separate gate and up path
+-        up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s); // [n_ff, n_expert_used, n_tokens]
++        up = build_lora_mm_id(up_exps, cur, selected_slots, up_exps_s); // [n_ff, n_expert_used, n_tokens]
+         cb(up, "ffn_moe_up", il);
+ 
+         if (up_exps_s) {
+@@ -2016,12 +2028,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         }
+ 
+         if (up_exps_b) {
+-            up = ggml_add_id(ctx0, up, up_exps_b, selected_experts);
++            up = ggml_add_id(ctx0, up, up_exps_b, selected_slots);
+             cb(up, "ffn_moe_up_biased", il);
+         }
+ 
+         if (gate_exps) {
+-            cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
++            cur = build_lora_mm_id(gate_exps, cur, selected_slots, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
+             cb(cur, "ffn_moe_gate", il);
+         } else {
+             cur = up;
+@@ -2032,7 +2044,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         }
+ 
+         if (gate_exps_b) {
+-            cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_experts);
++            cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_slots);
+             cb(cur, "ffn_moe_gate_biased", il);
+         }
+     }
+@@ -2110,7 +2122,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             GGML_ABORT("fatal error");
+     }
+ 
+-    experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
++    experts = build_lora_mm_id(down_exps, cur, selected_slots, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+     cb(experts, "ffn_moe_down", il);
+ 
+     if (down_exps_s) {
+@@ -2118,7 +2130,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     }
+ 
+     if (down_exps_b) {
+-        experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
++        experts = ggml_add_id(ctx0, experts, down_exps_b, selected_slots);
+         cb(experts, "ffn_moe_down_biased", il);
+     }
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 7baff84e7..b4d844eea 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1025,7 +1025,8 @@ struct llm_graph_context {
+              ggml_tensor * up_exps_s = nullptr,
+              ggml_tensor * gate_exps_s = nullptr,
+              ggml_tensor * down_exps_s = nullptr,
+-             ggml_tensor * selected_experts_in = nullptr) const;
++             ggml_tensor * selected_experts_in = nullptr,
++             ggml_tensor * expert_page_table = nullptr) const;
+ 
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+@@ -1051,7 +1052,8 @@ struct llm_graph_context {
+              ggml_tensor * up_exps_s = nullptr,
+              ggml_tensor * gate_exps_s = nullptr,
+              ggml_tensor * down_exps_s = nullptr,
+-             ggml_tensor * selected_experts_in = nullptr) const;
++             ggml_tensor * selected_experts_in = nullptr,
++             ggml_tensor * expert_page_table = nullptr) const;
+ 
+     //
+     // inputs
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 28f8bb793..edcf38590 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -528,7 +528,7 @@ llama_model_loader::llama_model_loader(
+         bool no_alloc,
+         const llama_model_kv_override * param_overrides_p,
+         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+-        : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
++        : model_path(fname), metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
+     int trace = 0;
+     if (getenv("LLAMA_TRACE")) {
+         trace = atoi(getenv("LLAMA_TRACE"));
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index c476026d3..7f2ce86dd 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -80,6 +80,8 @@ struct llama_model_loader {
+     bool check_tensors;
+     bool no_alloc;
+ 
++    std::string model_path;
++
+     llama_files files;
+     llama_ftype ftype;
+     llama_fver  fver;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index eaf3f35d2..063da2a23 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -7,6 +7,7 @@
+ #include "llama-mmap.h"
+ #include "llama-cparams.h"
+ #include "llama-model-loader.h"
++#include "llama-moe-static.h"
+ 
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+@@ -1017,6 +1018,8 @@ struct llama_model::impl {
+     bool has_tensor_overrides;
+ 
+     std::vector<float> tensor_split_owned;
++    std::string moe_static_slots_path_owned;
++    std::unique_ptr<llama_moe_static_runtime> moe_static;
+ };
+ 
+ llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+@@ -1026,6 +1029,10 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+         pimpl->tensor_split_owned.assign(params.tensor_split, params.tensor_split + llama_max_devices());
+         this->params.tensor_split = pimpl->tensor_split_owned.data();
+     }
++    if (params.moe_static_slots_path != nullptr) {
++        pimpl->moe_static_slots_path_owned = params.moe_static_slots_path;
++        this->params.moe_static_slots_path = pimpl->moe_static_slots_path_owned.c_str();
++    }
+     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+ }
+ 
+@@ -1623,6 +1630,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     }
+ 
+     if (ml.no_alloc) {
++        if (params.moe_static_slots_path != nullptr && params.moe_static_slots_path[0] != '\0') {
++            throw std::runtime_error("static MoE slots cannot be used with no_alloc");
++        }
+         return true;
+     }
+ 
+@@ -1639,16 +1649,115 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    init_moe_static_slots(ml);
++
+     return true;
+ }
+ 
++namespace {
++
++bool is_routed_expert_weight(llm_tensor tensor) {
++    return tensor == LLM_TENSOR_FFN_GATE_EXPS ||
++           tensor == LLM_TENSOR_FFN_UP_EXPS ||
++           tensor == LLM_TENSOR_FFN_DOWN_EXPS ||
++           tensor == LLM_TENSOR_FFN_GATE_UP_EXPS;
++}
++
++} // namespace
++
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
++    const bool static_slots = params.moe_static_slots_path != nullptr && params.moe_static_slots_path[0] != '\0';
+     const buft_list_t * buft_list_layer = tn.bid == -1 ? nullptr : pimpl->dev_layer.at(tn.bid).buft_list;
++    if (static_slots && is_routed_expert_weight(tn.tensor)) {
++        buft_list_layer = &pimpl->cpu_buft_list;
++    }
+     return ml.create_tensor(
+         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+         tn, ne, flags);
+ }
+ 
++void llama_model_base::init_moe_static_slots(llama_model_loader & ml) {
++    if (params.moe_static_slots_path == nullptr || params.moe_static_slots_path[0] == '\0') {
++        return;
++    }
++    if (arch != LLM_ARCH_QWEN35MOE) {
++        throw std::runtime_error("Phase 3 static MoE slots currently support qwen35moe only");
++    }
++    if (ml.model_path.empty() || ml.files.size() != 1) {
++        throw std::runtime_error("Phase 3 static MoE slots require one file-backed GGUF");
++    }
++    if (hparams.n_layer_nextn != 0 || hparams.n_layer() != hparams.n_layer_all) {
++        throw std::runtime_error("Phase 3 static MoE slots do not support an MTP side model");
++    }
++
++    ggml_backend_dev_t device = dev_layer(0);
++    if (device == nullptr || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++        throw std::runtime_error("Phase 3 static MoE slots require all model layers on one GPU");
++    }
++    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++        if (dev_layer(il) != device) {
++            throw std::runtime_error("Phase 3 static MoE slots do not support multiple devices");
++        }
++    }
++
++    std::vector<llama_moe_static_source_layer> sources;
++    sources.reserve(hparams.n_layer());
++    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++        auto & layer = layers[il];
++        if (layer.ffn_gate_exps_b || layer.ffn_up_exps_b || layer.ffn_down_exps_b ||
++                layer.ffn_gate_up_exps_b || layer.ffn_gate_exps_s || layer.ffn_up_exps_s ||
++                layer.ffn_down_exps_s || layer.ffn_gate_exps_in_s || layer.ffn_up_exps_in_s ||
++                layer.ffn_down_exps_in_s) {
++            throw std::runtime_error("Phase 3 static MoE slots do not support expert bias or scale tensors");
++        }
++        sources.push_back({
++            il,
++            layer.ffn_gate_exps,
++            layer.ffn_up_exps,
++            layer.ffn_down_exps,
++            layer.ffn_gate_up_exps,
++        });
++    }
++
++    const llama_moe_sha256 model_sha256 = llama_moe_sha256_file(ml.model_path);
++    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(device);
++    pimpl->moe_static = std::make_unique<llama_moe_static_runtime>(
++        params.moe_static_slots_path,
++        model_sha256,
++        arch_name(),
++        hparams.n_layer(),
++        hparams.n_expert,
++        device,
++        buft,
++        sources);
++
++    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++        auto & layer = layers[il];
++        const auto & slots = pimpl->moe_static->layer(il);
++        layer.ffn_gate_exps = slots.gate;
++        layer.ffn_up_exps = slots.up;
++        layer.ffn_down_exps = slots.down;
++        layer.ffn_gate_up_exps = slots.gate_up;
++        tensors_by_name.emplace_back(ggml_get_name(slots.page_table), slots.page_table);
++        if (slots.gate) {
++            tensors_by_name.emplace_back(ggml_get_name(slots.gate), slots.gate);
++        }
++        if (slots.up) {
++            tensors_by_name.emplace_back(ggml_get_name(slots.up), slots.up);
++        }
++        if (slots.gate_up) {
++            tensors_by_name.emplace_back(ggml_get_name(slots.gate_up), slots.gate_up);
++        }
++        tensors_by_name.emplace_back(ggml_get_name(slots.down), slots.down);
++    }
++
++    LLAMA_LOG_INFO("%s: static MoE slots loaded: layers=%u experts=%u slots_per_layer=%u host=%.2f MiB gpu=%.2f MiB mapping=identity\n",
++        __func__, pimpl->moe_static->n_layer(), pimpl->moe_static->n_expert(),
++        pimpl->moe_static->page_table(0).n_slots(),
++        pimpl->moe_static->host_bytes() / 1024.0 / 1024.0,
++        pimpl->moe_static->gpu_bytes() / 1024.0 / 1024.0);
++}
++
+ std::string llama_model::arch_name() const {
+     return llm_arch_name(arch);
+ }
+@@ -1987,6 +2096,17 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
+             });
+ }
+ 
++ggml_tensor * llama_model::moe_static_page_table(int il) const {
++    if (!pimpl->moe_static || il < 0 || (uint32_t) il >= pimpl->moe_static->n_layer()) {
++        return nullptr;
++    }
++    return pimpl->moe_static->layer((uint32_t) il).page_table;
++}
++
++bool llama_model::moe_static_slots_enabled() const {
++    return pimpl->moe_static != nullptr;
++}
++
+ bool llama_model::has_tensor_overrides() const {
+     return pimpl->has_tensor_overrides;
+ }
+@@ -2310,6 +2430,7 @@ llama_model_params llama_model_default_params() {
+         /*.progress_callback           =*/ nullptr,
+         /*.progress_callback_user_data =*/ nullptr,
+         /*.kv_overrides                =*/ nullptr,
++        /*.moe_static_slots_path       =*/ nullptr,
+         /*.vocab_only                  =*/ false,
+         /*.use_mmap                    =*/ true,
+         /*.use_direct_io               =*/ false,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 45b054ced..9dac5f18a 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -17,6 +17,7 @@
+ struct llama_cparams;
+ struct llama_ubatch;
+ struct llama_model_loader;
++class llama_moe_static_runtime;
+ 
+ // available models
+ enum llm_type {
+@@ -659,6 +660,9 @@ struct llama_model {
+ 
+     ggml_backend_buffer_type_t select_buft(int il) const;
+ 
++    ggml_tensor * moe_static_page_table(int il) const;
++    bool moe_static_slots_enabled() const;
++
+     bool has_tensor_overrides() const;
+ 
+     const struct ggml_tensor * get_tensor(const char * name) const;
+@@ -714,6 +718,8 @@ struct llama_model_base : public llama_model {
+     // convenience overload of create_tensor that doesn't require llama_model_loader
+     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+ 
++    void init_moe_static_slots(llama_model_loader & ml);
++
+     // helper: try merged gate_up_exps first, fall back to separate gate and up
+     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
+                 int64_t n_ff_, int64_t n_expert_, int flags);
+diff --git a/src/llama-moe-static.cpp b/src/llama-moe-static.cpp
+new file mode 100644
+index 000000000..e7a251a35
+--- /dev/null
++++ b/src/llama-moe-static.cpp
+@@ -0,0 +1,252 @@
++#include "llama-moe-static.h"
++
++#include <algorithm>
++#include <limits>
++#include <numeric>
++#include <stdexcept>
++#include <string>
++
++llama_moe_static_page_table::llama_moe_static_page_table(
++        uint32_t n_expert,
++        const std::vector<uint32_t> & slot_to_logical,
++        bool require_complete) :
++    logical_to_slot_(n_expert, -1),
++    slot_to_logical_(slot_to_logical) {
++    if (n_expert == 0 || slot_to_logical.empty() || slot_to_logical.size() > n_expert) {
++        throw std::invalid_argument("invalid static MoE page table dimensions");
++    }
++
++    for (size_t slot = 0; slot < slot_to_logical.size(); ++slot) {
++        const uint32_t logical = slot_to_logical[slot];
++        if (logical >= n_expert) {
++            throw std::invalid_argument("static MoE page table expert is out of range");
++        }
++        if (logical_to_slot_[logical] != -1) {
++            throw std::invalid_argument("static MoE page table contains a duplicate expert");
++        }
++        if (slot > (size_t) std::numeric_limits<int32_t>::max()) {
++            throw std::invalid_argument("static MoE slot index exceeds int32 range");
++        }
++        logical_to_slot_[logical] = (int32_t) slot;
++    }
++
++    if (require_complete && std::any_of(
++            logical_to_slot_.begin(), logical_to_slot_.end(), [](int32_t slot) { return slot < 0; })) {
++        throw std::invalid_argument("Phase 3 static MoE page table must be full resident");
++    }
++}
++
++llama_moe_static_page_table llama_moe_static_page_table::identity(uint32_t n_expert) {
++    std::vector<uint32_t> slots(n_expert);
++    std::iota(slots.begin(), slots.end(), 0);
++    return llama_moe_static_page_table(n_expert, slots, true);
++}
++
++int32_t llama_moe_static_page_table::slot(uint32_t logical_expert) const {
++    if (logical_expert >= logical_to_slot_.size()) {
++        throw std::out_of_range("static MoE logical expert is out of range");
++    }
++    const int32_t result = logical_to_slot_[logical_expert];
++    if (result < 0) {
++        throw std::out_of_range("static MoE logical expert is absent");
++    }
++    return result;
++}
++
++uint32_t llama_moe_static_page_table::n_expert() const {
++    return (uint32_t) logical_to_slot_.size();
++}
++
++uint32_t llama_moe_static_page_table::n_slots() const {
++    return (uint32_t) slot_to_logical_.size();
++}
++
++const std::vector<int32_t> & llama_moe_static_page_table::logical_to_slot() const {
++    return logical_to_slot_;
++}
++
++const std::vector<uint32_t> & llama_moe_static_page_table::slot_to_logical() const {
++    return slot_to_logical_;
++}
++
++namespace {
++
++ggml_tensor * create_slot_tensor(
++        ggml_context * ctx,
++        const ggml_tensor * source,
++        uint32_t n_expert,
++        const std::string & name) {
++    if (source == nullptr || source->ne[2] != n_expert || source->ne[3] != 1) {
++        throw std::runtime_error("invalid static MoE source tensor shape");
++    }
++    ggml_tensor * result = ggml_new_tensor_3d(ctx, source->type, source->ne[0], source->ne[1], n_expert);
++    ggml_set_name(result, name.c_str());
++    return result;
++}
++
++void validate_source_tensor(const ggml_tensor * source, const llama_moe_store_entry & entry) {
++    if (source == nullptr || source->type != entry.type || entry.n_dims != 3 ||
++            entry.tensor_name != ggml_get_name(source)) {
++        throw std::runtime_error("static MoE source tensor identity does not match manifest");
++    }
++    for (size_t dim = 0; dim < GGML_MAX_DIMS; ++dim) {
++        if ((uint64_t) source->ne[dim] != entry.ne[dim] || (uint64_t) source->nb[dim] != entry.nb[dim]) {
++            throw std::runtime_error("static MoE source tensor layout does not match manifest");
++        }
++    }
++}
++
++} // namespace
++
++llama_moe_static_runtime::llama_moe_static_runtime(
++        const std::string & store_path,
++        const llama_moe_sha256 & source_model_sha256,
++        const std::string & architecture,
++        uint32_t n_layer,
++        uint32_t n_expert,
++        ggml_backend_dev_t device,
++        ggml_backend_buffer_type_t buft,
++        const std::vector<llama_moe_static_source_layer> & sources) :
++    store_(store_path, &source_model_sha256),
++    n_expert_(n_expert) {
++    const auto & manifest = store_.manifest();
++    if (architecture != manifest.architecture || n_layer != manifest.n_layer ||
++            n_expert != manifest.n_expert || sources.size() != n_layer) {
++        throw std::runtime_error("static MoE store dimensions do not match model");
++    }
++    if (device == nullptr || buft == nullptr || ggml_backend_buft_get_device(buft) != device ||
++            ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++        throw std::runtime_error("Phase 3 static MoE slots require one GPU buffer type");
++    }
++
++    const size_t n_tensors = sources.size() * 5 + 1;
++    ggml_init_params ctx_params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * n_tensors,
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ctx_.reset(ggml_init(ctx_params));
++    if (!ctx_) {
++        throw std::runtime_error("failed to create static MoE slot context");
++    }
++
++    page_tables_.reserve(n_layer);
++    layers_.reserve(n_layer);
++    for (uint32_t il = 0; il < n_layer; ++il) {
++        const auto & source = sources[il];
++        if (source.layer != il || source.down == nullptr ||
++                ((source.gate_up == nullptr) == (source.gate == nullptr || source.up == nullptr))) {
++            throw std::runtime_error("invalid static MoE expert group");
++        }
++
++        page_tables_.push_back(llama_moe_static_page_table::identity(n_expert));
++
++        llama_moe_static_slot_layer slots;
++        slots.layer = il;
++        slots.page_table = ggml_new_tensor_2d(ctx_.get(), GGML_TYPE_I32, 1, n_expert);
++        ggml_set_name(slots.page_table, ("blk." + std::to_string(il) + ".moe_page_table").c_str());
++        slots.down = create_slot_tensor(
++            ctx_.get(), source.down, n_expert, "blk." + std::to_string(il) + ".ffn_down_slots.weight");
++        if (source.gate_up != nullptr) {
++            slots.gate_up = create_slot_tensor(
++                ctx_.get(), source.gate_up, n_expert, "blk." + std::to_string(il) + ".ffn_gate_up_slots.weight");
++        } else {
++            slots.gate = create_slot_tensor(
++                ctx_.get(), source.gate, n_expert, "blk." + std::to_string(il) + ".ffn_gate_slots.weight");
++            slots.up = create_slot_tensor(
++                ctx_.get(), source.up, n_expert, "blk." + std::to_string(il) + ".ffn_up_slots.weight");
++        }
++        layers_.push_back(slots);
++    }
++
++    buffer_.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_.get(), buft));
++    if (!buffer_) {
++        throw std::runtime_error("failed to allocate static MoE GPU slots");
++    }
++    ggml_backend_buffer_set_usage(buffer_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    for (uint32_t il = 0; il < n_layer; ++il) {
++        const auto & source = sources[il];
++        const auto & slots = layers_[il];
++        const auto & table = page_tables_[il].logical_to_slot();
++        ggml_backend_tensor_set(slots.page_table, table.data(), 0, table.size() * sizeof(table[0]));
++        upload_tensor(slots.down, source.down, il, llama_moe_expert_kind::down);
++        if (source.gate_up != nullptr) {
++            upload_tensor(slots.gate_up, source.gate_up, il, llama_moe_expert_kind::gate_up);
++        } else {
++            upload_tensor(slots.gate, source.gate, il, llama_moe_expert_kind::gate);
++            upload_tensor(slots.up, source.up, il, llama_moe_expert_kind::up);
++        }
++    }
++}
++
++const llama_moe_store_entry & llama_moe_static_runtime::find_entry(
++        uint32_t layer,
++        uint32_t expert,
++        llama_moe_expert_kind kind) const {
++    return store_.entry(layer, expert, kind);
++}
++
++void llama_moe_static_runtime::upload_tensor(
++        ggml_tensor * dst,
++        const ggml_tensor * source,
++        uint32_t layer,
++        llama_moe_expert_kind kind) {
++    const auto & first_entry = find_entry(layer, 0, kind);
++    validate_source_tensor(source, first_entry);
++    const auto first = store_.get(layer, 0, kind);
++    if (first.second != dst->nb[2] || first.second != first_entry.length) {
++        throw std::runtime_error("static MoE slot size does not match manifest");
++    }
++
++    size_t source_stride = first.second;
++    if (n_expert_ > 1) {
++        const auto second = store_.get(layer, 1, kind);
++        source_stride = (size_t) (second.first - first.first);
++        if (source_stride < first.second) {
++            throw std::runtime_error("static MoE store slices overlap");
++        }
++    }
++
++    for (uint32_t expert = 0; expert < n_expert_; ++expert) {
++        const auto & entry = find_entry(layer, expert, kind);
++        const auto slice = store_.get(layer, expert, kind);
++        if (slice.first != first.first + (size_t) expert * source_stride ||
++                slice.second != first.second || entry.length != first.second) {
++            throw std::runtime_error("static MoE store slices are not uniformly strided");
++        }
++    }
++
++    ggml_backend_tensor_set_2d(
++        dst, first.first, 0, first.second, n_expert_, dst->nb[2], source_stride);
++}
++
++const llama_moe_static_slot_layer & llama_moe_static_runtime::layer(uint32_t layer) const {
++    if (layer >= layers_.size()) {
++        throw std::out_of_range("static MoE layer is out of range");
++    }
++    return layers_[layer];
++}
++
++const llama_moe_static_page_table & llama_moe_static_runtime::page_table(uint32_t layer) const {
++    if (layer >= page_tables_.size()) {
++        throw std::out_of_range("static MoE page-table layer is out of range");
++    }
++    return page_tables_[layer];
++}
++
++uint32_t llama_moe_static_runtime::n_layer() const {
++    return (uint32_t) layers_.size();
++}
++
++uint32_t llama_moe_static_runtime::n_expert() const {
++    return n_expert_;
++}
++
++size_t llama_moe_static_runtime::host_bytes() const {
++    return store_.size();
++}
++
++size_t llama_moe_static_runtime::gpu_bytes() const {
++    return buffer_ ? ggml_backend_buffer_get_size(buffer_.get()) : 0;
++}
+diff --git a/src/llama-moe-static.h b/src/llama-moe-static.h
+new file mode 100644
+index 000000000..a177e47b6
+--- /dev/null
++++ b/src/llama-moe-static.h
+@@ -0,0 +1,88 @@
++#pragma once
++
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++#include "llama-moe-store.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++class llama_moe_static_page_table {
++public:
++    llama_moe_static_page_table(
++            uint32_t n_expert,
++            const std::vector<uint32_t> & slot_to_logical,
++            bool require_complete);
++
++    static llama_moe_static_page_table identity(uint32_t n_expert);
++
++    int32_t slot(uint32_t logical_expert) const;
++
++    uint32_t n_expert() const;
++    uint32_t n_slots() const;
++    const std::vector<int32_t> & logical_to_slot() const;
++    const std::vector<uint32_t> & slot_to_logical() const;
++
++private:
++    std::vector<int32_t> logical_to_slot_;
++    std::vector<uint32_t> slot_to_logical_;
++};
++
++struct llama_moe_static_source_layer {
++    uint32_t layer = 0;
++    ggml_tensor * gate = nullptr;
++    ggml_tensor * up = nullptr;
++    ggml_tensor * down = nullptr;
++    ggml_tensor * gate_up = nullptr;
++};
++
++struct llama_moe_static_slot_layer {
++    uint32_t layer = 0;
++    ggml_tensor * page_table = nullptr;
++    ggml_tensor * gate = nullptr;
++    ggml_tensor * up = nullptr;
++    ggml_tensor * down = nullptr;
++    ggml_tensor * gate_up = nullptr;
++};
++
++class llama_moe_static_runtime {
++public:
++    llama_moe_static_runtime(
++            const std::string & store_path,
++            const llama_moe_sha256 & source_model_sha256,
++            const std::string & architecture,
++            uint32_t n_layer,
++            uint32_t n_expert,
++            ggml_backend_dev_t device,
++            ggml_backend_buffer_type_t buft,
++            const std::vector<llama_moe_static_source_layer> & sources);
++
++    const llama_moe_static_slot_layer & layer(uint32_t layer) const;
++    const llama_moe_static_page_table & page_table(uint32_t layer) const;
++
++    uint32_t n_layer() const;
++    uint32_t n_expert() const;
++    size_t host_bytes() const;
++    size_t gpu_bytes() const;
++
++private:
++    const llama_moe_store_entry & find_entry(
++            uint32_t layer,
++            uint32_t expert,
++            llama_moe_expert_kind kind) const;
++
++    void upload_tensor(
++            ggml_tensor * dst,
++            const ggml_tensor * source,
++            uint32_t layer,
++            llama_moe_expert_kind kind);
++
++    llama_moe_host_ram_store store_;
++    ggml_context_ptr ctx_ = nullptr;
++    ggml_backend_buffer_ptr buffer_ = nullptr;
++    std::vector<llama_moe_static_page_table> page_tables_;
++    std::vector<llama_moe_static_slot_layer> layers_;
++    uint32_t n_expert_ = 0;
++};
+diff --git a/src/llama-moe-store.cpp b/src/llama-moe-store.cpp
+index 6c989471f..622a887fd 100644
+--- a/src/llama-moe-store.cpp
++++ b/src/llama-moe-store.cpp
+@@ -866,6 +866,17 @@ std::pair<const uint8_t *, size_t> llama_moe_host_ram_store::get(
+     return {data_.data() + entry.store_offset, (size_t) entry.length};
+ }
+ 
++const llama_moe_store_entry & llama_moe_host_ram_store::entry(
++        uint32_t layer,
++        uint32_t expert,
++        llama_moe_expert_kind kind) const {
++    const auto it = entry_index_.find(make_key(layer, expert, kind));
++    if (it == entry_index_.end()) {
++        throw std::out_of_range("MoE expert slice is absent from HostRamStore");
++    }
++    return manifest_.entries[it->second];
++}
++
+ size_t llama_moe_host_ram_store::size() const {
+     return data_.size();
+ }
+diff --git a/src/llama-moe-store.h b/src/llama-moe-store.h
+index 4b1bc1520..a29ab7a56 100644
+--- a/src/llama-moe-store.h
++++ b/src/llama-moe-store.h
+@@ -75,6 +75,11 @@ public:
+             uint32_t expert,
+             llama_moe_expert_kind kind) const;
+ 
++    const llama_moe_store_entry & entry(
++            uint32_t layer,
++            uint32_t expert,
++            llama_moe_expert_kind kind) const;
++
+     size_t size() const;
+ 
+ private:
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index 7b0876cbb..bcfd2aa1d 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -511,7 +511,9 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+             nullptr, model.layers[il].ffn_gate_up_exps,
+             model.layers[il].ffn_up_exps_s,
+             model.layers[il].ffn_gate_exps_s,
+-            model.layers[il].ffn_down_exps_s);
++            model.layers[il].ffn_down_exps_s,
++            nullptr,
++            model.moe_static_page_table(il));
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // Add shared experts if present - following Qwen3Next reference implementation
+@@ -689,7 +691,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
+             nullptr, layer.ffn_gate_up_exps,
+             layer.ffn_up_exps_s,
+             layer.ffn_gate_exps_s,
+-            layer.ffn_down_exps_s);
++            layer.ffn_down_exps_s,
++            nullptr,
++            model.moe_static_page_table(il));
+     cb(moe_out, "mtp_ffn_moe_out", il);
+ 
+     if (layer.ffn_up_shexp != nullptr) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1538ec475..bb0715c64 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -202,6 +202,11 @@ llama_test(test-moe-telemetry)
+ llama_build(test-moe-store.cpp)
+ target_include_directories(test-moe-store PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_test(test-moe-store)
++llama_build(test-moe-static.cpp)
++target_include_directories(test-moe-static PRIVATE ${PROJECT_SOURCE_DIR}/src)
++llama_test(test-moe-static)
++llama_build(test-moe-static-slots.cpp)
++llama_test(test-moe-static-slots)
+ llama_build_and_test(test-jinja.cpp)
+ llama_test(test-jinja NAME test-jinja-py ARGS -py LABEL python)
+ llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+diff --git a/tests/test-moe-static-slots.cpp b/tests/test-moe-static-slots.cpp
+new file mode 100644
+index 000000000..806d66664
+--- /dev/null
++++ b/tests/test-moe-static-slots.cpp
+@@ -0,0 +1,119 @@
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpp.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++namespace {
++
++void require(bool condition) {
++    if (!condition) {
++        std::abort();
++    }
++}
++
++} // namespace
++
++int main() {
++    ggml_backend_load_all();
++    ggml_backend_dev_t device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (device == nullptr) {
++        std::printf("SKIP: no GPU backend\n");
++        return 0;
++    }
++
++    ggml_backend_ptr backend(ggml_backend_dev_init(device, nullptr));
++    require(backend != nullptr);
++
++    constexpr int64_t n_in = 8;
++    constexpr int64_t n_out = 5;
++    constexpr int64_t n_expert = 4;
++    constexpr int64_t n_expert_used = 2;
++    constexpr int64_t n_tokens = 3;
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(64, false),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx(ggml_init(params));
++    require(ctx != nullptr);
++
++    ggml_tensor * logical_weights = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_in, n_out, n_expert);
++    ggml_tensor * slot_weights = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_in, n_out, n_expert);
++    ggml_tensor * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_in, n_expert_used, n_tokens);
++    ggml_tensor * logical_ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_expert_used, n_tokens);
++    ggml_tensor * page_table = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, n_expert);
++
++    ggml_tensor * ids_flat = ggml_reshape_1d(ctx.get(), logical_ids, n_expert_used * n_tokens);
++    ggml_tensor * slot_ids = ggml_get_rows(ctx.get(), page_table, ids_flat);
++    slot_ids = ggml_reshape_2d(ctx.get(), slot_ids, n_expert_used, n_tokens);
++
++    ggml_tensor * reference = ggml_mul_mat_id(ctx.get(), logical_weights, input, logical_ids);
++    ggml_tensor * slotted = ggml_mul_mat_id(ctx.get(), slot_weights, input, slot_ids);
++
++    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), 64, false);
++    ggml_build_forward_expand(graph, reference);
++    ggml_build_forward_expand(graph, slotted);
++
++    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
++    require(buffer != nullptr);
++
++    std::vector<float> logical_data((size_t) n_in * n_out * n_expert);
++    for (int64_t expert = 0; expert < n_expert; ++expert) {
++        for (int64_t output = 0; output < n_out; ++output) {
++            for (int64_t input_index = 0; input_index < n_in; ++input_index) {
++                const size_t index = (size_t) expert * n_in * n_out + output * n_in + input_index;
++                logical_data[index] = 0.01f * (float) (1 + input_index + 3 * output + 11 * expert);
++            }
++        }
++    }
++
++    std::vector<float> slot_data(logical_data.size());
++    const size_t expert_elements = (size_t) n_in * n_out;
++    for (int64_t physical = 0; physical < n_expert; ++physical) {
++        const int64_t logical = n_expert - 1 - physical;
++        std::copy_n(
++            logical_data.data() + logical * expert_elements,
++            expert_elements,
++            slot_data.data() + physical * expert_elements);
++    }
++
++    std::vector<float> input_data((size_t) n_in * n_expert_used * n_tokens);
++    for (size_t i = 0; i < input_data.size(); ++i) {
++        input_data[i] = 0.02f * (float) ((int) (i % 13) - 6);
++    }
++    const std::vector<int32_t> logical_id_data = {0, 3, 2, 1, 1, 0};
++    const std::vector<int32_t> page_data = {3, 2, 1, 0};
++    const std::vector<int32_t> expected_slot_ids = {3, 0, 1, 2, 2, 3};
++
++    ggml_backend_tensor_set(logical_weights, logical_data.data(), 0, logical_data.size() * sizeof(float));
++    ggml_backend_tensor_set(slot_weights, slot_data.data(), 0, slot_data.size() * sizeof(float));
++    ggml_backend_tensor_set(input, input_data.data(), 0, input_data.size() * sizeof(float));
++    ggml_backend_tensor_set(logical_ids, logical_id_data.data(), 0, logical_id_data.size() * sizeof(int32_t));
++    ggml_backend_tensor_set(page_table, page_data.data(), 0, page_data.size() * sizeof(int32_t));
++
++    require(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS);
++
++    std::vector<int32_t> actual_slot_ids(expected_slot_ids.size());
++    ggml_backend_tensor_get(slot_ids, actual_slot_ids.data(), 0, actual_slot_ids.size() * sizeof(int32_t));
++    require(actual_slot_ids == expected_slot_ids);
++
++    std::vector<float> reference_data(ggml_nelements(reference));
++    std::vector<float> slotted_data(ggml_nelements(slotted));
++    ggml_backend_tensor_get(reference, reference_data.data(), 0, reference_data.size() * sizeof(float));
++    ggml_backend_tensor_get(slotted, slotted_data.data(), 0, slotted_data.size() * sizeof(float));
++
++    float max_abs_error = 0.0f;
++    for (size_t i = 0; i < reference_data.size(); ++i) {
++        max_abs_error = std::max(max_abs_error, std::abs(reference_data[i] - slotted_data[i]));
++    }
++    require(max_abs_error <= 1e-6f);
++    std::printf("device=%s mapped_ids=%zu max_abs_error=%.9g\n",
++        ggml_backend_dev_name(device), actual_slot_ids.size(), max_abs_error);
++    return 0;
++}
+diff --git a/tests/test-moe-static.cpp b/tests/test-moe-static.cpp
+new file mode 100644
+index 000000000..a0505ab39
+--- /dev/null
++++ b/tests/test-moe-static.cpp
+@@ -0,0 +1,62 @@
++#include "llama-moe-static.h"
++
++#include <cstdlib>
++#include <functional>
++#include <stdexcept>
++#include <vector>
++
++namespace {
++
++void require(bool condition) {
++    if (!condition) {
++        std::abort();
++    }
++}
++
++void require_throws(const std::function<void()> & function) {
++    bool threw = false;
++    try {
++        function();
++    } catch (const std::exception &) {
++        threw = true;
++    }
++    require(threw);
++}
++
++void test_identity() {
++    const auto table = llama_moe_static_page_table::identity(4);
++    require(table.n_expert() == 4);
++    require(table.n_slots() == 4);
++    for (uint32_t expert = 0; expert < 4; ++expert) {
++        require(table.slot(expert) == (int32_t) expert);
++        require(table.slot_to_logical()[expert] == expert);
++        require(table.logical_to_slot()[expert] == (int32_t) expert);
++    }
++}
++
++void test_permutation_and_absent() {
++    const llama_moe_static_page_table table(4, {2, 0, 3}, false);
++    require(table.slot(0) == 1);
++    require(table.slot(2) == 0);
++    require(table.slot(3) == 2);
++    require(table.logical_to_slot()[1] == -1);
++    require_throws([&] { table.slot(1); });
++    require_throws([&] { table.slot(4); });
++}
++
++void test_invalid_tables() {
++    require_throws([] { llama_moe_static_page_table(0, {}, false); });
++    require_throws([] { llama_moe_static_page_table(4, {}, false); });
++    require_throws([] { llama_moe_static_page_table(4, {0, 0}, false); });
++    require_throws([] { llama_moe_static_page_table(4, {4}, false); });
++    require_throws([] { llama_moe_static_page_table(4, {0, 1, 2}, true); });
++}
++
++} // namespace
++
++int main() {
++    test_identity();
++    test_permutation_and_absent();
++    test_invalid_tables();
++    return 0;
++}
+diff --git a/tests/test-moe-store.cpp b/tests/test-moe-store.cpp
+index 00d2fa079..7edbd6392 100644
+--- a/tests/test-moe-store.cpp
++++ b/tests/test-moe-store.cpp
+@@ -214,7 +214,9 @@ void test_round_trip_and_lifetime(const std::filesystem::path & dir) {
+         require(llama_moe_verify_store_against_gguf(first, model.string(), 0) == 18);
+         require(first.get(0, 0, llama_moe_expert_kind::gate).second > 0);
+         require(first.get(1, 2, llama_moe_expert_kind::down).second > 0);
++        require(first.entry(1, 2, llama_moe_expert_kind::down).expert == 2);
+         require_throws([&] { first.get(0, 0, llama_moe_expert_kind::gate_up); });
++        require_throws([&] { first.entry(0, 0, llama_moe_expert_kind::gate_up); });
+ 
+         llama_moe_host_ram_store second(store_path.string(), &manifest.source_sha256);
+         require(second.size() == first.size());

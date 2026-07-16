@@ -1,0 +1,7 @@
+0.05.481.895 I 
+0.05.482.003 I system_info: n_threads = 16 (n_threads_batch = 16) / 128 | CUDA : ARCHS = 890 | USE_GRAPHS = 1 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.05.482.004 I 
+
+real	0m6.394s
+user	0m2.933s
+sys	0m3.417s

@@ -1,0 +1,1 @@
+ctest --test-dir build-phase3 -R \^test-moe-\(store\|static\|static-slots\|telemetry\)\$ --output-on-failure 

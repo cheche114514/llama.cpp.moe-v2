@@ -1,0 +1,1 @@
+cmake --build build-phase3-sanitize --target test-moe-store test-moe-static --parallel 32 

@@ -214,7 +214,9 @@ void test_round_trip_and_lifetime(const std::filesystem::path & dir) {
         require(llama_moe_verify_store_against_gguf(first, model.string(), 0) == 18);
         require(first.get(0, 0, llama_moe_expert_kind::gate).second > 0);
         require(first.get(1, 2, llama_moe_expert_kind::down).second > 0);
+        require(first.entry(1, 2, llama_moe_expert_kind::down).expert == 2);
         require_throws([&] { first.get(0, 0, llama_moe_expert_kind::gate_up); });
+        require_throws([&] { first.entry(0, 0, llama_moe_expert_kind::gate_up); });
 
         llama_moe_host_ram_store second(store_path.string(), &manifest.source_sha256);
         require(second.size() == first.size());

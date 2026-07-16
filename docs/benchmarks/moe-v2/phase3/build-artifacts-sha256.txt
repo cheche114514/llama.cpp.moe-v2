@@ -1,0 +1,5 @@
+9e3e473e8fb0743aaecc898edff314963d19e5633bb0b8379227b8ebcd78839f  build-phase3/bin/llama-bench
+07e9459e993ec094a5a781e35ef0dc4e9f633628e77232559c07fb88f223a331  build-phase3/bin/llama-debug
+fb91801f41636230ae82466e25a8a86a0c0105d9ca82f8cc519c9de01bf502b9  build-phase3/bin/test-moe-static
+8af4fa8759832c2107b841f183b81a1f1c734633d62c86d5db0756ea177dd95f  build-phase3/bin/test-moe-static-slots
+ff9380f16af09da70f3ef33df0b96ba07a762137b44bd9aad2f3c9388a4c8f54  build-phase3/bin/test-moe-store

@@ -1,0 +1,17 @@
+Added generic eval callback or callback page-fault lines:
+
+Added n_ubatch assignments:
+
+Backend/device synchronization in Phase 3 implementation:
+
+Mutable static-storage runtime candidates in Phase 3 implementation:
+
+Phase 4+ demand, eviction, EAMC, prefetch, or SSD implementation:
+
+Runtime HostRamStore access sites (must be constructor/upload only):
+187:    return store_.entry(layer, expert, kind);
+197:    const auto first = store_.get(layer, 0, kind);
+204:        const auto second = store_.get(layer, 1, kind);
+213:        const auto slice = store_.get(layer, expert, kind);
+
+Full-store pinned allocation candidates:

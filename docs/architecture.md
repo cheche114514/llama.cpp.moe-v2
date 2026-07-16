@@ -146,6 +146,45 @@ accepted only when its slot and generation still match. Inflight or referenced
 slots cannot be evicted. The page table becomes compute-visible only after the
 required H2D ticket completes.
 
+#### Phase 3 static-slot implementation
+
+Phase 3 implements the correctness subset of this design with a complete,
+immutable resident set. It creates one physical slot for every logical expert
+in every routed layer. This deliberately has the same expert VRAM capacity as
+full resident execution; bounded capacity, `ABSENT` entries, replacement, and
+demand tickets remain Phase 4 work.
+
+When `moe_static_slots_path` is set, source expert tensors remain in the CPU
+mmap buffer while dense, attention, router, shared-expert, and other weights
+keep their upstream placement. After normal model loading, a model-owned
+runtime performs these steps once:
+
+```text
+source GGUF SHA-256
+  -> strict HostRamStore open and complete validation
+  -> allocate per-layer GPU slot tensors and I32 page tables
+  -> upload each complete gate/up/down expert group
+  -> publish slot tensor and page-table pointers to graph construction
+```
+
+The Phase 3 page table is identity-mapped but is still an explicit GPU tensor.
+The graph keeps upstream router IDs logical for telemetry and routing-weight
+lookup, then makes the selected ID view contiguous, flattens it, applies one
+device `GET_ROWS` against the page table, and restores the original
+`[top_k, n_tokens]` shape for every slot-backed `MUL_MAT_ID`. This avoids an
+I32 repeat, which CUDA does not support, and does not move the mapping to CPU.
+
+Slot groups and page tables are allocated in one buffer owned below the model.
+The HostRamStore remains ordinary DRAM backing and is retained for the model
+lifetime, but Phase 3 inference never calls it after initialization. There is
+no transfer worker, event ticket, slot generation, refcount, eviction, or
+prefetch queue yet.
+
+The initial integration is intentionally restricted to a single CUDA device,
+`qwen35moe`, one file-backed GGUF, a complete expert store, no MTP side model,
+and expert tensors without separate bias or scale sidecars. Unsupported cases
+fail during model loading.
+
 ### RouterBridge
 
 The router boundary produces exact top-k IDs and token counts. The preferred
