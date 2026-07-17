@@ -38,10 +38,18 @@ static enum ggml_status llama_moe_demand_boundary(
         ggml_tensor * physical_ids,
         ggml_tensor * page_table,
         ggml_tensor * logical_ids,
+        ggml_tensor * route_indices,
+        ggml_tensor * token_indices,
+        ggml_tensor * route_presence,
+        ggml_tensor * physical_slots,
+        int32_t wave_index,
+        int32_t wave_count,
         void * user_data) {
     (void) physical_ids;
     const auto * model = static_cast<const llama_model *>(user_data);
-    return model->moe_demand_prepare(ids_backend, compute_backend, page_table, logical_ids);
+    return model->moe_demand_prepare(
+        ids_backend, compute_backend, page_table, logical_ids,
+        route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count);
 }
 
 static void llama_configure_moe_scheduler(ggml_backend_sched_t sched, const llama_model & model) {

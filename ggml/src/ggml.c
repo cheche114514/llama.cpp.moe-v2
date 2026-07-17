@@ -7717,6 +7717,35 @@ void ggml_set_param(struct ggml_tensor * tensor) {
     tensor->flags |= GGML_TENSOR_FLAG_PARAM;
 }
 
+void ggml_set_moe_boundary(
+        struct ggml_tensor * tensor,
+        int32_t wave_index,
+        int32_t wave_count,
+        struct ggml_tensor * route_indices,
+        struct ggml_tensor * token_indices,
+        struct ggml_tensor * route_presence,
+        struct ggml_tensor * physical_slots) {
+    GGML_ASSERT(tensor->op == GGML_OP_GET_ROWS);
+    GGML_ASSERT(wave_index >= 0 && wave_count > 0 && wave_index < wave_count);
+    tensor->flags |= GGML_TENSOR_FLAG_MOE_BOUNDARY;
+    ggml_set_op_params_i32(tensor, 0, wave_index);
+    ggml_set_op_params_i32(tensor, 1, wave_count);
+    tensor->src[2] = route_indices;
+    tensor->src[3] = token_indices;
+    tensor->src[4] = route_presence;
+    tensor->src[5] = physical_slots;
+}
+
+int32_t ggml_get_moe_boundary_wave_index(const struct ggml_tensor * tensor) {
+    GGML_ASSERT((tensor->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0);
+    return ggml_get_op_params_i32(tensor, 0);
+}
+
+int32_t ggml_get_moe_boundary_wave_count(const struct ggml_tensor * tensor) {
+    GGML_ASSERT((tensor->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0);
+    return ggml_get_op_params_i32(tensor, 1);
+}
+
 void ggml_set_loss(struct ggml_tensor * tensor) {
     GGML_ASSERT(ggml_is_scalar(tensor));
     GGML_ASSERT(tensor->type == GGML_TYPE_F32);

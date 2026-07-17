@@ -41,6 +41,9 @@ struct llama_moe_static_source_layer {
 struct llama_moe_static_slot_layer {
     uint32_t layer = 0;
     ggml_tensor * page_table = nullptr;
+    ggml_tensor * presence_table = nullptr;
+    ggml_tensor * page_table_alt = nullptr;
+    ggml_tensor * presence_table_alt = nullptr;
     ggml_tensor * gate = nullptr;
     ggml_tensor * up = nullptr;
     ggml_tensor * down = nullptr;

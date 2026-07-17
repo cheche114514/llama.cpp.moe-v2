@@ -513,7 +513,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s,
             nullptr,
-            model.moe_static_page_table(il));
+            model.moe_graph_config(il));
     cb(moe_out, "ffn_moe_out", il);
 
     // Add shared experts if present - following Qwen3Next reference implementation
@@ -693,7 +693,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
             layer.ffn_gate_exps_s,
             layer.ffn_down_exps_s,
             nullptr,
-            model.moe_static_page_table(il));
+            model.moe_graph_config(il));
     cb(moe_out, "mtp_ffn_moe_out", il);
 
     if (layer.ffn_up_shexp != nullptr) {

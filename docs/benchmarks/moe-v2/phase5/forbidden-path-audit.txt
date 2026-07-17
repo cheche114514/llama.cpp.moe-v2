@@ -1,0 +1,16 @@
+Generic eval callback additions:
+
+n_ubatch assignments:
+
+Added backend/device-wide synchronize:
+
+Event synchronization used for router completion:
+src/llama-moe-demand.h:120:    uint64_t router_event_wait_us = 0;
+src/llama-moe-demand.cpp:578:        ggml_backend_event_record(router_event_.get(), ids_backend);
+src/llama-moe-demand.cpp:579:        ggml_backend_event_synchronize(router_event_.get());
+src/llama-moe-demand.cpp:581:        metrics_.router_event_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+src/llama-moe-demand.cpp:700:        ggml_backend_event_record(transfer_event_.get(), compute_backend);
+
+EAMC/predictive prefetch/SSD:
+
+Mutable process-global runtime:

@@ -1,0 +1,1 @@
+expert_waves=123 empty_waves=77 max_waves_per_layer=3 n_ubatch=512 capacity_failures=0 stale_tickets=0

@@ -320,6 +320,12 @@ extern "C" {
             struct ggml_tensor * physical_ids,
             struct ggml_tensor * page_table,
             struct ggml_tensor * logical_ids,
+            struct ggml_tensor * route_indices,
+            struct ggml_tensor * token_indices,
+            struct ggml_tensor * route_presence,
+            struct ggml_tensor * physical_slots,
+            int32_t wave_index,
+            int32_t wave_count,
             void * user_data);
 
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index

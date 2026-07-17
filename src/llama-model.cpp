@@ -1050,11 +1050,17 @@ llama_model::~llama_model() {
         LLAMA_LOG_INFO("%s: demand MoE metrics: boundaries=%" PRIu64 " ids=%" PRIu64
             " hits=%" PRIu64 " misses=%" PRIu64 " evictions=%" PRIu64
             " h2d_bytes=%" PRIu64 " router_wait_us=%" PRIu64 " tickets=%" PRIu64
-            " capacity_failures=%" PRIu64 " stale_tickets=%" PRIu64 "\n",
+            " capacity_failures=%" PRIu64 " stale_tickets=%" PRIu64
+            " wave_boundaries=%" PRIu64 " expert_waves=%" PRIu64 " empty_waves=%" PRIu64
+            " wave_routes=%" PRIu64 " wave_active_experts=%" PRIu64
+            " mapping_h2d_bytes=%" PRIu64 " max_waves_per_layer=%u\n",
             __func__, metrics.router_boundaries, metrics.logical_ids,
             metrics.cache_hits, metrics.cache_misses, metrics.evictions,
             metrics.h2d_bytes, metrics.router_event_wait_us, metrics.transfer_tickets,
-            metrics.capacity_failures, metrics.stale_ticket_rejections);
+            metrics.capacity_failures, metrics.stale_ticket_rejections,
+            metrics.wave_boundaries, metrics.expert_waves, metrics.empty_waves,
+            metrics.wave_routes, metrics.wave_active_experts,
+            metrics.mapping_h2d_bytes, metrics.max_waves_per_layer);
     }
     for (auto * lora : loras) {
         delete lora;
@@ -1782,6 +1788,15 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
         layer.ffn_down_exps = slots.down;
         layer.ffn_gate_up_exps = slots.gate_up;
         tensors_by_name.emplace_back(ggml_get_name(slots.page_table), slots.page_table);
+        if (slots.presence_table) {
+            tensors_by_name.emplace_back(ggml_get_name(slots.presence_table), slots.presence_table);
+        }
+        if (slots.page_table_alt) {
+            tensors_by_name.emplace_back(ggml_get_name(slots.page_table_alt), slots.page_table_alt);
+        }
+        if (slots.presence_table_alt) {
+            tensors_by_name.emplace_back(ggml_get_name(slots.presence_table_alt), slots.presence_table_alt);
+        }
         if (slots.gate) {
             tensors_by_name.emplace_back(ggml_get_name(slots.gate), slots.gate);
         }
@@ -1801,7 +1816,7 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
             pimpl->moe_static->host_bytes() / 1024.0 / 1024.0,
             pimpl->moe_static->gpu_bytes() / 1024.0 / 1024.0);
     } else {
-        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_layer=%u host=%.2f MiB gpu=%.2f MiB policy=lru\n",
+        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_bank=%u banks=2 host=%.2f MiB gpu=%.2f MiB policy=lru-waves\n",
             __func__, pimpl->moe_demand->n_layer(), pimpl->moe_demand->n_expert(),
             pimpl->moe_demand->n_slots(),
             pimpl->moe_demand->host_bytes() / 1024.0 / 1024.0,
@@ -2147,17 +2162,25 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
             });
 }
 
-ggml_tensor * llama_model::moe_static_page_table(int il) const {
+llm_moe_graph_config llama_model::moe_graph_config(int il) const {
+    llm_moe_graph_config result;
     if (il < 0) {
-        return nullptr;
+        return result;
     }
     if (pimpl->moe_static && (uint32_t) il < pimpl->moe_static->n_layer()) {
-        return pimpl->moe_static->layer((uint32_t) il).page_table;
+        result.page_tables[0] = pimpl->moe_static->layer((uint32_t) il).page_table;
+        result.slots_per_bank = pimpl->moe_static->n_expert();
+        result.n_banks = 1;
+        return result;
     }
     if (pimpl->moe_demand && (uint32_t) il < pimpl->moe_demand->n_layer()) {
-        return pimpl->moe_demand->layer((uint32_t) il).page_table;
+        const auto & layer = pimpl->moe_demand->layer((uint32_t) il);
+        result.page_tables = {layer.page_table, layer.page_table_alt};
+        result.presence_tables = {layer.presence_table, layer.presence_table_alt};
+        result.slots_per_bank = pimpl->moe_demand->n_slots();
+        result.n_banks = 2;
     }
-    return nullptr;
+    return result;
 }
 
 bool llama_model::moe_static_slots_enabled() const {
@@ -2172,12 +2195,20 @@ ggml_status llama_model::moe_demand_prepare(
         ggml_backend_t ids_backend,
         ggml_backend_t compute_backend,
         ggml_tensor * page_table,
-        const ggml_tensor * logical_ids) const {
+        const ggml_tensor * logical_ids,
+        ggml_tensor * route_indices,
+        ggml_tensor * token_indices,
+        ggml_tensor * route_presence,
+        ggml_tensor * physical_slots,
+        int32_t wave_index,
+        int32_t wave_count) const {
     if (!pimpl->moe_demand) {
         return GGML_STATUS_FAILED;
     }
     std::string error;
-    if (!pimpl->moe_demand->prepare(ids_backend, compute_backend, page_table, logical_ids, error)) {
+    if (!pimpl->moe_demand->prepare(
+            ids_backend, compute_backend, page_table, logical_ids,
+            route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count, error)) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, error.c_str());
         return GGML_STATUS_FAILED;
     }

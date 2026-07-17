@@ -1555,26 +1555,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
-        if (sched->callback_moe && split->graph.n_nodes > 0) {
-            struct ggml_tensor * boundary = split->graph.nodes[0];
-            if ((boundary->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0) {
-                GGML_ASSERT(boundary->op == GGML_OP_GET_ROWS);
-                struct ggml_tensor * page_table = boundary->src[0];
-                struct ggml_tensor * logical_ids = boundary->src[1];
-                ggml_backend_t ids_backend = ggml_backend_sched_get_tensor_backend(sched, logical_ids);
-                enum ggml_status ec = sched->callback_moe(
-                    ids_backend,
-                    split_backend,
-                    boundary,
-                    page_table,
-                    logical_ids,
-                    sched->callback_moe_user_data);
-                if (ec != GGML_STATUS_SUCCESS) {
-                    return ec;
-                }
-            }
-        }
-
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
@@ -1694,6 +1674,49 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         }
                         ggml_backend_tensor_copy(input, input_cpy);
                     }
+                }
+            }
+        }
+
+        // Invoke the dedicated MoE boundary after split inputs have reached the
+        // compute backend. This lets the callback publish page/route tensors
+        // without a later scheduler copy overwriting them.
+        if (sched->callback_moe && split->graph.n_nodes > 0) {
+            struct ggml_tensor * boundary = split->graph.nodes[0];
+            if ((boundary->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0) {
+                GGML_ASSERT(boundary->op == GGML_OP_GET_ROWS);
+                struct ggml_tensor * page_table = boundary->src[0];
+                struct ggml_tensor * logical_ids = boundary->src[1];
+                struct ggml_tensor * route_indices = boundary->src[2];
+                struct ggml_tensor * token_indices = boundary->src[3];
+                struct ggml_tensor * route_presence = boundary->src[4];
+                struct ggml_tensor * physical_slots = boundary->src[5];
+                if (route_indices != nullptr) {
+                    struct ggml_tensor * route_indices_copy = tensor_copy(route_indices, split_backend_id, sched->cur_copy);
+                    struct ggml_tensor * token_indices_copy = tensor_copy(token_indices, split_backend_id, sched->cur_copy);
+                    struct ggml_tensor * route_presence_copy = tensor_copy(route_presence, split_backend_id, sched->cur_copy);
+                    struct ggml_tensor * physical_slots_copy = tensor_copy(physical_slots, split_backend_id, sched->cur_copy);
+                    route_indices = route_indices_copy ? route_indices_copy : route_indices;
+                    token_indices = token_indices_copy ? token_indices_copy : token_indices;
+                    route_presence = route_presence_copy ? route_presence_copy : route_presence;
+                    physical_slots = physical_slots_copy ? physical_slots_copy : physical_slots;
+                }
+                ggml_backend_t ids_backend = ggml_backend_sched_get_tensor_backend(sched, logical_ids);
+                enum ggml_status ec = sched->callback_moe(
+                    ids_backend,
+                    split_backend,
+                    boundary,
+                    page_table,
+                    logical_ids,
+                    route_indices,
+                    token_indices,
+                    route_presence,
+                    physical_slots,
+                    ggml_get_moe_boundary_wave_index(boundary),
+                    ggml_get_moe_boundary_wave_count(boundary),
+                    sched->callback_moe_user_data);
+                if (ec != GGML_STATUS_SUCCESS) {
+                    return ec;
                 }
             }
         }

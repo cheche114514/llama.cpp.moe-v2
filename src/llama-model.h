@@ -660,14 +660,20 @@ struct llama_model {
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 
-    ggml_tensor * moe_static_page_table(int il) const;
+    llm_moe_graph_config moe_graph_config(int il) const;
     bool moe_static_slots_enabled() const;
     bool moe_demand_slots_enabled() const;
     ggml_status moe_demand_prepare(
             ggml_backend_t ids_backend,
             ggml_backend_t compute_backend,
             ggml_tensor * page_table,
-            const ggml_tensor * logical_ids) const;
+            const ggml_tensor * logical_ids,
+            ggml_tensor * route_indices,
+            ggml_tensor * token_indices,
+            ggml_tensor * route_presence,
+            ggml_tensor * physical_slots,
+            int32_t wave_index,
+            int32_t wave_count) const;
 
     bool has_tensor_overrides() const;
 

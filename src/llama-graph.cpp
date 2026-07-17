@@ -1783,7 +1783,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_exps_s,
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
-         ggml_tensor * expert_page_table) const {
+   llm_moe_graph_config expert_slots) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -1805,7 +1805,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         gate_exps_s,
         down_exps_s,
         selected_experts_in,
-        expert_page_table
+        expert_slots
     );
 }
 
@@ -1834,7 +1834,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_exps_s,
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
-         ggml_tensor * expert_page_table) const {
+   llm_moe_graph_config expert_slots) const {
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
@@ -1975,177 +1975,256 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights, "ffn_moe_weights_scaled", il);
     }
 
-    ggml_tensor * selected_slots = selected_experts;
-    if (expert_page_table != nullptr) {
+    // Call early so the CUDA top-k MoE fusion still sees the complete router subgraph.
+    ggml_build_forward_expand(gf, weights);
+
+    ggml_tensor * moe_input = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+
+    const auto bank_tensor = [&](ggml_tensor * tensor, uint32_t bank) -> ggml_tensor * {
+        if (tensor == nullptr || !expert_slots.waves_enabled()) {
+            return tensor;
+        }
+        GGML_ASSERT(bank < expert_slots.n_banks);
+        GGML_ASSERT(tensor->ne[2] == (int64_t) expert_slots.slots_per_bank * expert_slots.n_banks);
+        return tensor;
+    };
+
+    const auto build_wave = [&](uint32_t bank, ggml_tensor * selected_slots,
+                                ggml_tensor * wave_weights, ggml_tensor * wave_input) {
+        ggml_tensor * wave_cur = wave_input;
+        ggml_tensor * wave_up = nullptr;
+        ggml_tensor * wave_experts = nullptr;
+
+        ggml_tensor * wave_gate_up_exps = bank_tensor(gate_up_exps, bank);
+        ggml_tensor * wave_up_exps = bank_tensor(up_exps, bank);
+        ggml_tensor * wave_gate_exps = bank_tensor(gate_exps, bank);
+        ggml_tensor * wave_down_exps = bank_tensor(down_exps, bank);
+
+        if (weight_before_ffn) {
+            if (wave_cur->ne[1] == selected_slots->ne[0]) {
+                wave_cur = ggml_mul(ctx0, wave_cur, wave_weights);
+            } else {
+                ggml_tensor * repeated = ggml_repeat_4d(
+                    ctx0, wave_cur, n_embd, selected_slots->ne[0], wave_cur->ne[2], 1);
+                wave_cur = ggml_mul(ctx0, repeated, wave_weights);
+            }
+            cb(wave_cur, "ffn_moe_weighted", il);
+        }
+
+        if (wave_gate_up_exps) {
+            ggml_tensor * gate_up = build_lora_mm_id(wave_gate_up_exps, wave_cur, selected_slots, up_exps_s);
+            cb(gate_up, "ffn_moe_gate_up", il);
+            if (up_exps_s) {
+                cb(gate_up, "ffn_moe_gate_up_scaled", il);
+            }
+            if (gate_up_exps_b) {
+                gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_slots);
+                cb(gate_up, "ffn_moe_gate_up_biased", il);
+            }
+
+            const int64_t n_ff = gate_up->ne[0] / 2;
+            wave_cur = ggml_view_3d(
+                ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+            wave_up = ggml_view_3d(
+                ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2],
+                n_ff * gate_up->nb[0]);
+            cb(wave_cur, "ffn_moe_gate", il);
+            cb(wave_up, "ffn_moe_up", il);
+        } else {
+            wave_up = build_lora_mm_id(wave_up_exps, wave_cur, selected_slots, up_exps_s);
+            cb(wave_up, "ffn_moe_up", il);
+            if (up_exps_s) {
+                cb(wave_up, "ffn_moe_up_scaled", il);
+            }
+            if (up_exps_b) {
+                wave_up = ggml_add_id(ctx0, wave_up, up_exps_b, selected_slots);
+                cb(wave_up, "ffn_moe_up_biased", il);
+            }
+
+            if (wave_gate_exps) {
+                wave_cur = build_lora_mm_id(wave_gate_exps, wave_cur, selected_slots, gate_exps_s);
+                cb(wave_cur, "ffn_moe_gate", il);
+            } else {
+                wave_cur = wave_up;
+            }
+            if (gate_exps_s) {
+                cb(wave_cur, "ffn_moe_gate_scaled", il);
+            }
+            if (gate_exps_b) {
+                wave_cur = ggml_add_id(ctx0, wave_cur, gate_exps_b, selected_slots);
+                cb(wave_cur, "ffn_moe_gate_biased", il);
+            }
+        }
+
+        const bool has_gate = wave_gate_exps || wave_gate_up_exps;
+        switch (type_op) {
+            case LLM_FFN_SILU:
+                if (wave_gate_exps && il >= 0) {
+                    const float limit = hparams.swiglu_clamp_exp[il];
+                    constexpr float eps = 1e-6f;
+                    if (limit > eps) {
+                        wave_up = ggml_clamp(ctx0, wave_up, -limit, limit);
+                        cb(wave_up, "ffn_moe_up_clamped", il);
+                        if (arch == LLM_ARCH_DEEPSEEK4) {
+                            wave_cur = ggml_clamp(ctx0, wave_cur, -INFINITY, limit);
+                            cb(wave_cur, "ffn_moe_gate_clamped", il);
+                            wave_cur = ggml_swiglu_split(ctx0, wave_cur, wave_up);
+                        } else {
+                            ggml_tensor * gate_act = ggml_silu(ctx0, wave_cur);
+                            cb(gate_act, "ffn_moe_silu", il);
+                            gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
+                            cb(gate_act, "ffn_moe_silu_clamped", il);
+                            wave_cur = ggml_mul(ctx0, gate_act, wave_up);
+                        }
+                        cb(wave_cur, "ffn_moe_swiglu_limited", il);
+                        break;
+                    }
+                }
+                if (has_gate) {
+                    wave_cur = ggml_swiglu_split(ctx0, wave_cur, wave_up);
+                    cb(wave_cur, "ffn_moe_swiglu", il);
+                } else {
+                    wave_cur = ggml_silu(ctx0, wave_cur);
+                    cb(wave_cur, "ffn_moe_silu", il);
+                }
+                break;
+            case LLM_FFN_GELU:
+                wave_cur = has_gate ? ggml_geglu_split(ctx0, wave_cur, wave_up) : ggml_gelu(ctx0, wave_cur);
+                cb(wave_cur, has_gate ? "ffn_moe_geglu" : "ffn_moe_gelu", il);
+                break;
+            case LLM_FFN_SWIGLU_OAI_MOE:
+                wave_cur = ggml_swiglu_oai(ctx0, wave_cur, wave_up, 1.702f, 7.0f);
+                cb(wave_cur, "ffn_moe_swiglu_oai", il);
+                break;
+            case LLM_FFN_RELU:
+                wave_cur = has_gate ? ggml_reglu_split(ctx0, wave_cur, wave_up) : ggml_relu(ctx0, wave_cur);
+                cb(wave_cur, has_gate ? "ffn_moe_reglu" : "ffn_moe_relu", il);
+                break;
+            case LLM_FFN_RELU_SQR:
+                if (has_gate) {
+                    GGML_ABORT("fatal error: gated squared relu not implemented");
+                }
+                wave_cur = ggml_sqr(ctx0, ggml_relu(ctx0, wave_cur));
+                cb(wave_cur, "ffn_moe_relu_sqr", il);
+                break;
+            default:
+                GGML_ABORT("fatal error");
+        }
+
+        wave_experts = build_lora_mm_id(wave_down_exps, wave_cur, selected_slots, down_exps_s);
+        cb(wave_experts, "ffn_moe_down", il);
+        if (down_exps_s) {
+            cb(wave_experts, "ffn_moe_down_scaled", il);
+        }
+        if (down_exps_b) {
+            wave_experts = ggml_add_id(ctx0, wave_experts, down_exps_b, selected_slots);
+            cb(wave_experts, "ffn_moe_down_biased", il);
+        }
+        if (!weight_before_ffn) {
+            wave_experts = ggml_mul(ctx0, wave_experts, wave_weights);
+            cb(wave_experts, "ffn_moe_weighted", il);
+        }
+        ggml_build_forward_expand(gf, wave_experts);
+        return wave_experts;
+    };
+
+    ggml_tensor * selected_flat = nullptr;
+    uint32_t n_waves = 1;
+    if (expert_slots.enabled()) {
         ggml_set_output(selected_experts);
         if (selected_experts->view_src != nullptr) {
             ggml_set_output(selected_experts->view_src);
         }
-        ggml_tensor * selected_flat = ggml_cont(ctx0, selected_experts);
+        selected_flat = ggml_cont(ctx0, selected_experts);
         selected_flat = ggml_reshape_1d(ctx0, selected_flat, n_expert_used * n_tokens);
-        selected_slots = ggml_get_rows(ctx0, expert_page_table, selected_flat);
-        selected_slots->flags |= GGML_TENSOR_FLAG_MOE_BOUNDARY;
-        ggml_set_output(selected_slots);
-        selected_slots = ggml_reshape_2d(ctx0, selected_slots, n_expert_used, n_tokens);
-        cb(selected_slots, "ffn_moe_slots", il);
+        if (expert_slots.waves_enabled()) {
+            const uint64_t max_active = std::min<uint64_t>(n_expert, n_expert_used * n_tokens);
+            n_waves = (uint32_t) std::max<uint64_t>(
+                1, (max_active + expert_slots.slots_per_bank - 1) / expert_slots.slots_per_bank);
+        }
     }
 
-    //call early so that topk-moe can be used
-    ggml_build_forward_expand(gf, weights);
-
-    cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
-
-    if (weight_before_ffn) {
-        // repeat cur to [n_embd, n_expert_used, n_tokens]
-        ggml_tensor * repeated = ggml_repeat_4d(ctx0, cur, n_embd, n_expert_used, n_tokens, 1);
-        cur = ggml_mul(ctx0, repeated, weights);
-        cb(cur, "ffn_moe_weighted", il);
-    }
-
-    ggml_tensor * up = nullptr;
     ggml_tensor * experts = nullptr;
-
-    if (gate_up_exps) {
-        // merged gate_up path: one mul_mat_id, then split into gate and up views
-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_slots, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
-        cb(gate_up, "ffn_moe_gate_up", il);
-
-        if (up_exps_s) {
-            cb(gate_up, "ffn_moe_gate_up_scaled", il);
-        }
-
-        if (gate_up_exps_b) {
-            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_slots);
-            cb(gate_up, "ffn_moe_gate_up_biased", il);
-        }
-
-        const int64_t n_ff = gate_up->ne[0] / 2;
-        cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
-        cb(cur, "ffn_moe_gate", il);
-        up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
-        cb(up, "ffn_moe_up", il);
-    } else {
-        // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_slots, up_exps_s); // [n_ff, n_expert_used, n_tokens]
-        cb(up, "ffn_moe_up", il);
-
-        if (up_exps_s) {
-            cb(up, "ffn_moe_up_scaled", il);
-        }
-
-        if (up_exps_b) {
-            up = ggml_add_id(ctx0, up, up_exps_b, selected_slots);
-            cb(up, "ffn_moe_up_biased", il);
-        }
-
-        if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, selected_slots, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
-            cb(cur, "ffn_moe_gate", il);
-        } else {
-            cur = up;
-        }
-
-        if (gate_exps_s) {
-            cb(cur, "ffn_moe_gate_scaled", il);
-        }
-
-        if (gate_exps_b) {
-            cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_slots);
-            cb(cur, "ffn_moe_gate_biased", il);
-        }
+    ggml_tensor * moe_input_rows = nullptr;
+    ggml_tensor * weights_flat = nullptr;
+    ggml_tensor * scatter_shape = nullptr;
+    const bool route_waves = expert_slots.waves_enabled() && n_waves > 1;
+    const int64_t route_count = n_expert_used * n_tokens;
+    if (route_waves) {
+        moe_input_rows = ggml_reshape_2d(ctx0, moe_input, n_embd, n_tokens);
+        weights_flat = ggml_reshape_2d(ctx0, weights, 1, route_count);
+        scatter_shape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, route_count);
     }
+    for (uint32_t wave = 0; wave < n_waves; ++wave) {
+        const uint32_t bank = expert_slots.waves_enabled() ? wave % expert_slots.n_banks : 0;
+        ggml_tensor * selected_slots = selected_experts;
+        ggml_tensor * wave_weights = weights;
+        ggml_tensor * wave_input = moe_input;
+        ggml_tensor * wave_route_indices = nullptr;
+        if (expert_slots.enabled()) {
+            if (route_waves) {
+                // This boundary is deliberately independent of the compact route
+                // gather.  The callback fills the route inputs before the next
+                // nodes consume them, while the dummy GET_ROWS keeps the scheduler
+                // split at the router/device ownership boundary.
+                ggml_tensor * boundary = ggml_get_rows(ctx0, expert_slots.page_tables[bank], selected_flat);
+                ggml_tensor * route_indices = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, route_count);
+                ggml_tensor * token_indices = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+                ggml_tensor * route_presence = ggml_new_tensor_2d(
+                    ctx0, GGML_TYPE_F32, n_expert_used, n_tokens);
+                ggml_tensor * physical_slots = ggml_new_tensor_2d(
+                    ctx0, GGML_TYPE_I32, n_expert_used, n_tokens);
+                // These are callback-published graph-local control tensors, not
+                // application inputs. Retaining their sole backend allocation
+                // avoids the scheduler's rotating user-input copy machinery.
+                ggml_set_output(route_indices);
+                ggml_set_output(token_indices);
+                ggml_set_output(route_presence);
+                ggml_set_output(physical_slots);
+                wave_route_indices = route_indices;
+                ggml_set_moe_boundary(
+                    boundary, (int32_t) wave, (int32_t) n_waves,
+                    route_indices, token_indices, route_presence, physical_slots);
+                ggml_set_output(boundary);
+                ggml_build_forward_expand(gf, boundary);
 
-    const bool has_gate = gate_exps || gate_up_exps;
+                selected_slots = physical_slots;
+                cb(selected_slots, "ffn_moe_slots", il);
 
-    switch (type_op) {
-        case LLM_FFN_SILU:
-            if (gate_exps) {
-                if (il >= 0) {
-                    const float limit = hparams.swiglu_clamp_exp[il];
-                    constexpr float eps = 1e-6f;
-                    if (limit > eps) {
-                        up = ggml_clamp(ctx0, up, -limit, limit);
-                        cb(up, "ffn_moe_up_clamped", il);
+                wave_input = ggml_get_rows(ctx0, moe_input_rows, token_indices);
+                wave_input = ggml_reshape_3d(ctx0, wave_input, n_embd, 1, n_tokens);
 
-                        if (arch == LLM_ARCH_DEEPSEEK4) {
-                            cur = ggml_clamp(ctx0, cur, -INFINITY, limit);
-                            cb(cur, "ffn_moe_gate_clamped", il);
-                            cur = ggml_swiglu_split(ctx0, cur, up);
-                        } else {
-                            ggml_tensor * gate_act = ggml_silu(ctx0, cur);
-                            cb(gate_act, "ffn_moe_silu", il);
-                            gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
-                            cb(gate_act, "ffn_moe_silu_clamped", il);
-                            cur = ggml_mul(ctx0, gate_act, up);
-                        }
-                        cb(cur, "ffn_moe_swiglu_limited", il);
-                        break;
-                    }
-                }
+                ggml_tensor * gathered_weights = ggml_get_rows(ctx0, weights_flat, route_indices);
+                ggml_tensor * gathered_presence = ggml_reshape_2d(ctx0, route_presence, 1, route_count);
+                wave_weights = ggml_mul(ctx0, gathered_weights, gathered_presence);
+                wave_weights = ggml_reshape_3d(ctx0, wave_weights, 1, n_expert_used, n_tokens);
+                cb(wave_weights, "ffn_moe_wave_weights", il);
+            } else {
+                selected_slots = ggml_get_rows(ctx0, expert_slots.page_tables[bank], selected_flat);
+                ggml_set_moe_boundary(
+                    selected_slots, (int32_t) wave, (int32_t) n_waves,
+                    nullptr, nullptr, nullptr, nullptr);
+                ggml_set_output(selected_slots);
+                selected_slots = ggml_reshape_2d(ctx0, selected_slots, n_expert_used, n_tokens);
+                cb(selected_slots, "ffn_moe_slots", il);
             }
+        }
 
-            if (has_gate) {
-                cur = ggml_swiglu_split(ctx0, cur, up);
-                cb(cur, "ffn_moe_swiglu", il);
-            } else {
-                cur = ggml_silu(ctx0, cur);
-                cb(cur, "ffn_moe_silu", il);
-            } break;
-        case LLM_FFN_GELU:
-            if (has_gate) {
-                cur = ggml_geglu_split(ctx0, cur, up);
-                cb(cur, "ffn_moe_geglu", il);
-            } else {
-                cur = ggml_gelu(ctx0, cur);
-                cb(cur, "ffn_moe_gelu", il);
-            } break;
-        case LLM_FFN_SWIGLU_OAI_MOE:
-            {
-                // TODO: move to hparams?
-                constexpr float alpha = 1.702f;
-                constexpr float limit = 7.0f;
-                cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
-                cb(cur, "ffn_moe_swiglu_oai", il);
-            } break;
-        case LLM_FFN_RELU:
-            if (has_gate) {
-                cur = ggml_reglu_split(ctx0, cur, up);
-                cb(cur, "ffn_moe_reglu", il);
-            } else {
-                cur = ggml_relu(ctx0, cur);
-                cb(cur, "ffn_moe_relu", il);
-            } break;
-        case LLM_FFN_RELU_SQR:
-            if (has_gate) {
-                // TODO: add support for gated squared relu
-                GGML_ABORT("fatal error: gated squared relu not implemented");
-            } else {
-                cur = ggml_relu(ctx0, cur);
-                cur = ggml_sqr(ctx0, cur);
-                cb(cur, "ffn_moe_relu_sqr", il);
-            } break;
-        default:
-            GGML_ABORT("fatal error");
+        ggml_tensor * wave_experts = build_wave(bank, selected_slots, wave_weights, wave_input);
+        if (route_waves) {
+            ggml_tensor * wave_experts_rows = ggml_reshape_2d(ctx0, wave_experts, n_embd, route_count);
+            GGML_ASSERT(wave_route_indices != nullptr);
+            wave_experts_rows = ggml_get_rows_back(ctx0, wave_experts_rows, wave_route_indices, scatter_shape);
+            experts = experts == nullptr ? wave_experts_rows : ggml_add(ctx0, experts, wave_experts_rows);
+        } else {
+            experts = experts == nullptr ? wave_experts : ggml_add(ctx0, experts, wave_experts);
+        }
+        ggml_build_forward_expand(gf, experts);
     }
 
-    experts = build_lora_mm_id(down_exps, cur, selected_slots, down_exps_s); // [n_embd, n_expert_used, n_tokens]
-    cb(experts, "ffn_moe_down", il);
-
-    if (down_exps_s) {
-        cb(experts, "ffn_moe_down_scaled", il);
+    if (route_waves) {
+        experts = ggml_reshape_3d(ctx0, experts, n_embd, n_expert_used, n_tokens);
     }
-
-    if (down_exps_b) {
-        experts = ggml_add_id(ctx0, experts, down_exps_b, selected_slots);
-        cb(experts, "ffn_moe_down_biased", il);
-    }
-
-    if (!weight_before_ffn) {
-        experts = ggml_mul(ctx0, experts, weights);
-        cb(experts, "ffn_moe_weighted", il);
-    }
-
-    ggml_build_forward_expand(gf, experts);
 
     ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
 

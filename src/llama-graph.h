@@ -6,6 +6,7 @@
 #include "llama-adapter.h"
 
 #include <cstdint>
+#include <array>
 #include <vector>
 #include <memory>
 #include <set>
@@ -890,6 +891,16 @@ struct llm_graph_qkv {
     ggml_tensor * v; // [n_embd_head, n_head_kv, n_tokens]
 };
 
+struct llm_moe_graph_config {
+    std::array<ggml_tensor *, 2> page_tables = { nullptr, nullptr };
+    std::array<ggml_tensor *, 2> presence_tables = { nullptr, nullptr };
+    uint32_t slots_per_bank = 0;
+    uint32_t n_banks = 0;
+
+    bool enabled() const { return page_tables[0] != nullptr; }
+    bool waves_enabled() const { return n_banks == 2 && presence_tables[0] != nullptr && presence_tables[1] != nullptr; }
+};
+
 struct llm_graph_context {
     const llm_arch arch;
 
@@ -1026,7 +1037,7 @@ struct llm_graph_context {
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
-             ggml_tensor * expert_page_table = nullptr) const;
+       llm_moe_graph_config expert_slots = {}) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1053,7 +1064,7 @@ struct llm_graph_context {
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
-             ggml_tensor * expert_page_table = nullptr) const;
+       llm_moe_graph_config expert_slots = {}) const;
 
     //
     // inputs

@@ -1,6 +1,6 @@
 # MoE Offload v2 Progress
 
-Last updated: 2026-07-16 UTC
+Last updated: 2026-07-17 UTC
 
 This document is the authoritative completion record for the v2 worktree. A
 phase is complete only after its implementation, required tests, raw results,
@@ -58,7 +58,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
 | 2 - strict manifest and HostRamStore | COMPLETE | Build 689/689; CTest 47/47; sanitizer, corruption, target repack, golden, and performance gates passed |
 | 3 - static GPU slots and page table | COMPLETE | Build 694/694; CTest 49/49; sanitizers, target static-slot golden, and Patched-off gates passed |
 | 4 - event-ticket LRU demand load | COMPLETE | Build 699/699; CTest 51/51; sanitizers, bounded target golden with misses/evictions, capacity fault, and Patched-off gates passed |
-| 5 - prefill expert waves | NOT STARTED | Phase 4 must pass first |
+| 5 - prefill expert waves | COMPLETE | Build 310/310; CTest 51/51; deterministic token-packed waves, sanitizers, 48-slot target golden, and Patched-off gates passed |
 | 6 - asynchronous transfer overlap | NOT STARTED | Phase 5 must pass first |
 | 7 - credible LRU baseline | NOT STARTED | Phase 6 must pass first |
 | 8 - decode-only EAMC eviction | NOT STARTED | Phases 0-7 must all pass first |
@@ -526,8 +526,100 @@ output, checksums, failed-attempt provenance, and derived gates are in
 `docs/benchmarks/moe-v2/phase4/phase4-summary.md` and adjacent files.
 
 Phase 4 implements no waves, H2D/compute overlap, EAMC, predictive prefetch, or
-SSD tier. Phase 5 remains NOT STARTED. The independent Phase 4 commit is the
-commit containing this record.
+SSD tier. Phase 5 was still NOT STARTED at the Phase 4 gate. The independent
+Phase 4 commit is the commit containing this record.
+
+## Phase 5 record
+
+### Scope and invariants
+
+Phase 5 starts from commit
+`7d7da49f905a5b64481d7ec25448bc60573d16ee`. It adds correct prefill expert
+waves when one router working set exceeds the configured slots per bank. It
+does not add EAMC, predictive prefetch, SSD, or a claim of transfer/compute
+overlap.
+
+The implementation must preserve these invariants:
+
+- The exact upstream router top-k IDs and normalized weights remain
+  authoritative. Wave planning must not reroute, renormalize, or deduplicate
+  token contributions.
+- Active logical experts are deterministically grouped into slot-sized waves.
+  Every selected `(token, top-k position)` route contributes in exactly one
+  wave.
+- Each wave uses a page table plus an explicit presence mask. Inactive routes
+  may use a safe physical ID for shape stability but must contribute exact
+  zero before route aggregation.
+- Per-route wave contributions are accumulated before the existing ordered
+  route scatter-add, preserving the original aggregation order.
+- Two model/device-owned slot banks alternate by wave. Phase 5 proves the
+  double-buffer ownership and dependency structure; Phase 6 must still prove
+  real next-wave H2D/current-wave compute overlap.
+- Decode with batch 1 remains one wave because its top-k fits the minimum slot
+  capacity. Phase 5 introduces no decode EAMC behavior.
+- Prefill performs no EAMC query, eviction, corpus update, predictive prefetch,
+  or synchronous sidecar persistence.
+- Slot pressure never changes the configured `n_ubatch` and never splits the
+  user micro-batch into one-token calls.
+- Wave transitions use dedicated scheduler boundaries and backend events, not
+  the generic eval callback or backend/device-wide synchronization.
+- Disabled mode does not allocate wave state, add wave graph nodes, install a
+  callback, or change Stock graph splits/performance.
+
+The gate requires deterministic planner/mask tests, CPU and CUDA multi-wave
+scheduler tests, generation/refcount/fault coverage, sanitizer coverage, and a
+target-model golden run where active experts exceed slots and at least two
+non-empty waves execute. It must record effective `n_ubatch`, wave counts,
+slot-bank bytes, H2D bytes, misses/evictions, and Patched-off Stock parity.
+### Implemented path
+
+Phase 5 keeps the upstream top-k IDs and normalized weights authoritative. It
+partitions first-seen active experts into deterministic slot-sized waves, then
+packs only tokens with a route in the current wave while preserving the
+original top-k dimension. Each packed row has distinct physical IDs: active
+routes map to resident slots and inactive routes map to distinct safe slots
+with an exact-zero presence weight. The output is scattered to the original
+`(token, top-k position)` route and aggregated in upstream top-k order.
+
+Two complete slot banks are model/device owned and alternate by wave. A
+single-wave graph takes the Phase 4 direct page-table path. Multi-wave control
+tensors are graph-local output-retained leaves, not application inputs; this
+ensures the dedicated scheduler callback and expert split use the same backend
+allocation. An earlier input-copy version published to a different scheduler
+copy and produced zero wave-weight sums. The target diagnostic now proves that
+the four layer-0 graph waves sum to `21.000000` for the 21-token prompt.
+
+Phase 5 deliberately keeps transfer and compute serialized. Small route maps
+are synchronously published for correctness, and no overlap ratio is claimed.
+Phase 6 must replace this with an explicit transfer-backend/event dependency.
+
+### Gate results
+
+- CUDA Release build completed 310 generated build steps after the dedicated
+  Phase 5 configure; MoE tests passed 6/6.
+- Main-label CTest passed 51/51 in 1581.00 seconds. The unchanged exhaustive
+  `test-backend-ops` accounted for 1500.47 seconds.
+- ASan+UBSan passed 4/4. Compute Sanitizer reported zero errors and zero leaked
+  bytes for the scheduler and F32/Q4_K/Q5_K/Q6_K wave tests.
+- The target used 48 slots per bank, two banks, 6998.41 MiB of expert slot
+  storage, and retained `n_ubatch=512`.
+- The 21-token target executed 123 non-empty and 77 empty graph waves across
+  prefill plus the debug decode call; maximum actual waves per layer was 3.
+  It transferred 6,401,081,344 expert bytes with zero capacity failures and
+  zero stale tickets.
+- Patched-off remained within the 2% gate: pp512 was 5133.108416 tok/s
+  (`+0.044546%` vs Stock) and tg128 was 157.772355 tok/s (`+0.026764%`).
+- Prompt bytes and token IDs are exact, and top-1 logit ID is 271 in both
+  Patched-off and wave runs. Quantized remap/wave ordering produces bounded
+  numerical differences: max absolute 0.383041263, mean absolute 0.0578490774,
+  RMSE 0.0732805576. The gate limits are 0.5, 0.1, and 0.12 respectively.
+- The target prompt evaluation was 11.58 tok/s. This is correctness evidence,
+  not the credible LRU performance baseline required in Phase 7.
+
+Complete commands and raw output are under
+`docs/benchmarks/moe-v2/phase5/`. Phase 5 adds no EAMC, predictive prefetch,
+SSD tier, generic eval callback page faults, `n_ubatch` reduction, or
+backend/device-wide synchronization.
 
 ## Design corrections applied to the source documents
 

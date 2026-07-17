@@ -1,0 +1,4 @@
+1a4bb953afc5418270e6ac27c7c4b116b1ba13ebf6c95526c96aeb10d81529d6  docs/benchmarks/moe-v2/phase5/demand-waves-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M-prompt.txt
+3c96a8f9807133199e5414e99675b0f41723cc4a10053e44298a3cdf822327c4  docs/benchmarks/moe-v2/phase5/demand-waves-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.txt
+b5f616d8660c94bedc323b85e61aee6ea2c8a1362975c2155928c5b8dc366eec  docs/benchmarks/moe-v2/phase5/demand-waves-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M-tokens.bin
+f481f20d99a3078f928cab12197ec9378fe0009291d89fd4a911aad61b78382b  docs/benchmarks/moe-v2/phase5/demand-waves-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin

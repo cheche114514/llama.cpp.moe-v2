@@ -286,6 +286,42 @@ same backend instance on the runtime device. A different stream/backend is
 rejected because Phase 4 has not yet introduced the cross-stream event graph
 required for safe staging reuse; that is Phase 6 work.
 
+#### Phase 5 expert waves
+
+Phase 5 extends the dedicated boundary rather than the generic eval callback.
+The exact logical routes are planned once at wave zero. First-seen active
+experts are partitioned into slot-sized waves; no route is changed,
+renormalized, or deduplicated.
+
+For multi-wave graphs, each wave packs active tokens but retains the upstream
+top-k dimension:
+
+```text
+logical top-k [K,T]
+  -> active experts in deterministic waves
+  -> packed token map [T]
+  -> packed original-route map [K,T]
+  -> distinct physical slots + zero/one presence [K,T]
+  -> gathered input [D,1,T]
+  -> existing MUL_MAT_ID gate/up/down [D,K,T]
+  -> GET_ROWS_BACK to original route positions
+  -> upstream ordered top-k aggregation
+```
+
+Inactive routes never duplicate a physical ID within one packed token. This
+is required by the CUDA `MUL_MAT_ID` helper. They execute against a distinct
+safe slot but are multiplied by exact zero before scatter. Empty graph waves
+use the same safe-ID rule and contribute zero. A single-wave graph bypasses
+packing and uses the Phase 4 page-table path.
+
+The two slot banks are model/device scoped. Expert storage uses global physical
+IDs across the two banks, while each bank has independent cache generations,
+refcounts, LRU state, and page table. Phase 5 serializes wave publication and
+compute and therefore makes no overlap claim. Graph-local route control
+tensors are output-retained leaves; marking them as application inputs creates
+scheduler copies and can publish the mask to a tensor the expert split does
+not read.
+
 ### TransferScheduler
 
 The scheduler owns bounded queues and event tickets. Priority order starts with:

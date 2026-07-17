@@ -1,0 +1,20 @@
+ docs/architecture.md            |  36 ++++
+ docs/integration-map.md         |  23 +++
+ docs/v2-progress.md             | 100 +++++++++-
+ ggml/include/ggml-backend.h     |   6 +
+ ggml/include/ggml.h             |   9 +
+ ggml/src/ggml-backend.cpp       |  63 ++++--
+ ggml/src/ggml.c                 |  29 +++
+ src/llama-context.cpp           |  10 +-
+ src/llama-graph.cpp             | 361 ++++++++++++++++++++-------------
+ src/llama-graph.h               |  15 +-
+ src/llama-model.cpp             |  51 ++++-
+ src/llama-model.h               |  10 +-
+ src/llama-moe-demand.cpp        | 428 ++++++++++++++++++++++++++++++++++------
+ src/llama-moe-demand.h          |  67 ++++++-
+ src/llama-moe-static.h          |   3 +
+ src/models/qwen35moe.cpp        |   4 +-
+ tests/test-moe-demand.cpp       |  69 +++++++
+ tests/test-moe-scheduler.cpp    | 181 ++++++++++++++---
+ tests/test-moe-static-slots.cpp | 142 +++++++++++--
+ 19 files changed, 1320 insertions(+), 287 deletions(-)

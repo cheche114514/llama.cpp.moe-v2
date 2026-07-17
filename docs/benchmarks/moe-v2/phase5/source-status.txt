@@ -1,0 +1,27 @@
+ M docs/architecture.md
+ M docs/integration-map.md
+ M docs/v2-progress.md
+ M ggml/include/ggml-backend.h
+ M ggml/include/ggml.h
+ M ggml/src/ggml-backend.cpp
+ M ggml/src/ggml.c
+ M src/llama-context.cpp
+ M src/llama-graph.cpp
+ M src/llama-graph.h
+ M src/llama-model.cpp
+ M src/llama-model.h
+ M src/llama-moe-demand.cpp
+ M src/llama-moe-demand.h
+ M src/llama-moe-static.h
+ M src/models/qwen35moe.cpp
+ M tests/test-moe-demand.cpp
+ M tests/test-moe-scheduler.cpp
+ M tests/test-moe-static-slots.cpp
+?? docs/benchmarks/moe-v2/phase5/
+?? scripts/moe-v2/phase5-audit.sh
+?? scripts/moe-v2/phase5-build.sh
+?? scripts/moe-v2/phase5-compute-sanitize.sh
+?? scripts/moe-v2/phase5-finalize.sh
+?? scripts/moe-v2/phase5-run.sh
+?? scripts/moe-v2/phase5-sanitize.sh
+?? scripts/moe-v2/phase5-test.sh

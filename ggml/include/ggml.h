@@ -875,6 +875,15 @@ extern "C" {
     GGML_API void ggml_set_input(struct ggml_tensor * tensor);
     GGML_API void ggml_set_output(struct ggml_tensor * tensor);
     GGML_API void ggml_set_param(struct ggml_tensor * tensor);
+
+    // Mark a GET_ROWS tensor as a dedicated MoE scheduler boundary.
+    GGML_API void    ggml_set_moe_boundary(struct ggml_tensor * tensor, int32_t wave_index, int32_t wave_count,
+                                           struct ggml_tensor * route_indices,
+                                           struct ggml_tensor * token_indices,
+                                           struct ggml_tensor * route_presence,
+                                           struct ggml_tensor * physical_slots);
+    GGML_API int32_t ggml_get_moe_boundary_wave_index(const struct ggml_tensor * tensor);
+    GGML_API int32_t ggml_get_moe_boundary_wave_count(const struct ggml_tensor * tensor);
     GGML_API void ggml_set_loss(struct ggml_tensor * tensor);
 
     //

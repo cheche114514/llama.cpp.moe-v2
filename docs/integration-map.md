@@ -253,3 +253,26 @@ Phase 4 supports only router working sets that fit one layer's configured
 slots. It does not reduce `n_ubatch`, create expert waves, overlap H2D with
 expert compute, query EAMC, create predictive prefetch work, or read an SSD.
 Those capabilities remain behind Phases 5, 6, 8, 9, and 10 respectively.
+
+## Phase 5 wave integration
+
+| Area | Phase 5 location | Implemented behavior |
+| --- | --- | --- |
+| Wave metadata | `ggml/include/ggml.h`, `ggml/src/ggml.c` | Carries wave index/count plus route, token, presence, and physical-slot controls on the dedicated boundary |
+| Scheduler publication | `ggml/src/ggml-backend.cpp` | Publishes graph-local control tensors after the router split and before the corresponding expert split |
+| Wave planner/packer | `src/llama-moe-demand.{h,cpp}` | Deterministic first-seen expert waves and token-packed top-k maps with distinct safe IDs |
+| Double slot banks | `src/llama-moe-demand.cpp` | Two model/device-owned banks with independent LRU, generations, refcounts, tickets, and page tables |
+| Gather/compute/scatter | `src/llama-graph.cpp` | Gathers active tokens, reuses upstream `MUL_MAT_ID` FFNs, scatters to original routes, and preserves ordered aggregation |
+| Single-wave fast path | `src/llama-graph.cpp` | Reuses the Phase 4 direct page-table graph when the route-count upper bound fits one bank |
+| Planner and CUDA tests | `tests/test-moe-{demand,scheduler,static-slots}.cpp` | Route conservation, distinct padding IDs, callback publication, failure propagation, quantized banks, and scatter-add |
+
+Route controls are output-retained graph-local leaves, not application inputs.
+This avoids scheduler input copies: publishing a presence mask to the metadata
+copy while the expert split reads another copy produces zero routed weights.
+The target gate verifies each layer-0 wave and a total normalized weight sum of
+21 for the 21-token prompt.
+
+Phase 5 serializes control publication, expert H2D, and wave compute. Phase 6
+must introduce an explicit transfer backend/stream plus event waits from each
+bank upload to its compute use, and must record a real event timeline before
+claiming overlap.

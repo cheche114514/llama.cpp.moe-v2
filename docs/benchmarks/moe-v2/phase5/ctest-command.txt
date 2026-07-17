@@ -1,0 +1,1 @@
+ctest --test-dir build-phase5 --label-regex main --timeout 3600 --output-on-failure 

@@ -1,0 +1,2257 @@
+diff --git a/docs/architecture.md b/docs/architecture.md
+index bcc47a686..44acfe083 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -286,6 +286,42 @@ same backend instance on the runtime device. A different stream/backend is
+ rejected because Phase 4 has not yet introduced the cross-stream event graph
+ required for safe staging reuse; that is Phase 6 work.
+ 
++#### Phase 5 expert waves
++
++Phase 5 extends the dedicated boundary rather than the generic eval callback.
++The exact logical routes are planned once at wave zero. First-seen active
++experts are partitioned into slot-sized waves; no route is changed,
++renormalized, or deduplicated.
++
++For multi-wave graphs, each wave packs active tokens but retains the upstream
++top-k dimension:
++
++```text
++logical top-k [K,T]
++  -> active experts in deterministic waves
++  -> packed token map [T]
++  -> packed original-route map [K,T]
++  -> distinct physical slots + zero/one presence [K,T]
++  -> gathered input [D,1,T]
++  -> existing MUL_MAT_ID gate/up/down [D,K,T]
++  -> GET_ROWS_BACK to original route positions
++  -> upstream ordered top-k aggregation
++```
++
++Inactive routes never duplicate a physical ID within one packed token. This
++is required by the CUDA `MUL_MAT_ID` helper. They execute against a distinct
++safe slot but are multiplied by exact zero before scatter. Empty graph waves
++use the same safe-ID rule and contribute zero. A single-wave graph bypasses
++packing and uses the Phase 4 page-table path.
++
++The two slot banks are model/device scoped. Expert storage uses global physical
++IDs across the two banks, while each bank has independent cache generations,
++refcounts, LRU state, and page table. Phase 5 serializes wave publication and
++compute and therefore makes no overlap claim. Graph-local route control
++tensors are output-retained leaves; marking them as application inputs creates
++scheduler copies and can publish the mask to a tensor the expert split does
++not read.
++
+ ### TransferScheduler
+ 
+ The scheduler owns bounded queues and event tickets. Priority order starts with:
+diff --git a/docs/integration-map.md b/docs/integration-map.md
+index 88f27917a..ef76ea208 100644
+--- a/docs/integration-map.md
++++ b/docs/integration-map.md
+@@ -253,3 +253,26 @@ Phase 4 supports only router working sets that fit one layer's configured
+ slots. It does not reduce `n_ubatch`, create expert waves, overlap H2D with
+ expert compute, query EAMC, create predictive prefetch work, or read an SSD.
+ Those capabilities remain behind Phases 5, 6, 8, 9, and 10 respectively.
++
++## Phase 5 wave integration
++
++| Area | Phase 5 location | Implemented behavior |
++| --- | --- | --- |
++| Wave metadata | `ggml/include/ggml.h`, `ggml/src/ggml.c` | Carries wave index/count plus route, token, presence, and physical-slot controls on the dedicated boundary |
++| Scheduler publication | `ggml/src/ggml-backend.cpp` | Publishes graph-local control tensors after the router split and before the corresponding expert split |
++| Wave planner/packer | `src/llama-moe-demand.{h,cpp}` | Deterministic first-seen expert waves and token-packed top-k maps with distinct safe IDs |
++| Double slot banks | `src/llama-moe-demand.cpp` | Two model/device-owned banks with independent LRU, generations, refcounts, tickets, and page tables |
++| Gather/compute/scatter | `src/llama-graph.cpp` | Gathers active tokens, reuses upstream `MUL_MAT_ID` FFNs, scatters to original routes, and preserves ordered aggregation |
++| Single-wave fast path | `src/llama-graph.cpp` | Reuses the Phase 4 direct page-table graph when the route-count upper bound fits one bank |
++| Planner and CUDA tests | `tests/test-moe-{demand,scheduler,static-slots}.cpp` | Route conservation, distinct padding IDs, callback publication, failure propagation, quantized banks, and scatter-add |
++
++Route controls are output-retained graph-local leaves, not application inputs.
++This avoids scheduler input copies: publishing a presence mask to the metadata
++copy while the expert split reads another copy produces zero routed weights.
++The target gate verifies each layer-0 wave and a total normalized weight sum of
++21 for the 21-token prompt.
++
++Phase 5 serializes control publication, expert H2D, and wave compute. Phase 6
++must introduce an explicit transfer backend/stream plus event waits from each
++bank upload to its compute use, and must record a real event timeline before
++claiming overlap.
+diff --git a/docs/v2-progress.md b/docs/v2-progress.md
+index af3d7f982..cbd9d89b7 100644
+--- a/docs/v2-progress.md
++++ b/docs/v2-progress.md
+@@ -1,6 +1,6 @@
+ # MoE Offload v2 Progress
+ 
+-Last updated: 2026-07-16 UTC
++Last updated: 2026-07-17 UTC
+ 
+ This document is the authoritative completion record for the v2 worktree. A
+ phase is complete only after its implementation, required tests, raw results,
+@@ -58,7 +58,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
+ | 2 - strict manifest and HostRamStore | COMPLETE | Build 689/689; CTest 47/47; sanitizer, corruption, target repack, golden, and performance gates passed |
+ | 3 - static GPU slots and page table | COMPLETE | Build 694/694; CTest 49/49; sanitizers, target static-slot golden, and Patched-off gates passed |
+ | 4 - event-ticket LRU demand load | COMPLETE | Build 699/699; CTest 51/51; sanitizers, bounded target golden with misses/evictions, capacity fault, and Patched-off gates passed |
+-| 5 - prefill expert waves | NOT STARTED | Phase 4 must pass first |
++| 5 - prefill expert waves | COMPLETE | Build 310/310; CTest 51/51; deterministic token-packed waves, sanitizers, 48-slot target golden, and Patched-off gates passed |
+ | 6 - asynchronous transfer overlap | NOT STARTED | Phase 5 must pass first |
+ | 7 - credible LRU baseline | NOT STARTED | Phase 6 must pass first |
+ | 8 - decode-only EAMC eviction | NOT STARTED | Phases 0-7 must all pass first |
+@@ -526,8 +526,100 @@ output, checksums, failed-attempt provenance, and derived gates are in
+ `docs/benchmarks/moe-v2/phase4/phase4-summary.md` and adjacent files.
+ 
+ Phase 4 implements no waves, H2D/compute overlap, EAMC, predictive prefetch, or
+-SSD tier. Phase 5 remains NOT STARTED. The independent Phase 4 commit is the
+-commit containing this record.
++SSD tier. Phase 5 was still NOT STARTED at the Phase 4 gate. The independent
++Phase 4 commit is the commit containing this record.
++
++## Phase 5 record
++
++### Scope and invariants
++
++Phase 5 starts from commit
++`7d7da49f905a5b64481d7ec25448bc60573d16ee`. It adds correct prefill expert
++waves when one router working set exceeds the configured slots per bank. It
++does not add EAMC, predictive prefetch, SSD, or a claim of transfer/compute
++overlap.
++
++The implementation must preserve these invariants:
++
++- The exact upstream router top-k IDs and normalized weights remain
++  authoritative. Wave planning must not reroute, renormalize, or deduplicate
++  token contributions.
++- Active logical experts are deterministically grouped into slot-sized waves.
++  Every selected `(token, top-k position)` route contributes in exactly one
++  wave.
++- Each wave uses a page table plus an explicit presence mask. Inactive routes
++  may use a safe physical ID for shape stability but must contribute exact
++  zero before route aggregation.
++- Per-route wave contributions are accumulated before the existing ordered
++  route scatter-add, preserving the original aggregation order.
++- Two model/device-owned slot banks alternate by wave. Phase 5 proves the
++  double-buffer ownership and dependency structure; Phase 6 must still prove
++  real next-wave H2D/current-wave compute overlap.
++- Decode with batch 1 remains one wave because its top-k fits the minimum slot
++  capacity. Phase 5 introduces no decode EAMC behavior.
++- Prefill performs no EAMC query, eviction, corpus update, predictive prefetch,
++  or synchronous sidecar persistence.
++- Slot pressure never changes the configured `n_ubatch` and never splits the
++  user micro-batch into one-token calls.
++- Wave transitions use dedicated scheduler boundaries and backend events, not
++  the generic eval callback or backend/device-wide synchronization.
++- Disabled mode does not allocate wave state, add wave graph nodes, install a
++  callback, or change Stock graph splits/performance.
++
++The gate requires deterministic planner/mask tests, CPU and CUDA multi-wave
++scheduler tests, generation/refcount/fault coverage, sanitizer coverage, and a
++target-model golden run where active experts exceed slots and at least two
++non-empty waves execute. It must record effective `n_ubatch`, wave counts,
++slot-bank bytes, H2D bytes, misses/evictions, and Patched-off Stock parity.
++### Implemented path
++
++Phase 5 keeps the upstream top-k IDs and normalized weights authoritative. It
++partitions first-seen active experts into deterministic slot-sized waves, then
++packs only tokens with a route in the current wave while preserving the
++original top-k dimension. Each packed row has distinct physical IDs: active
++routes map to resident slots and inactive routes map to distinct safe slots
++with an exact-zero presence weight. The output is scattered to the original
++`(token, top-k position)` route and aggregated in upstream top-k order.
++
++Two complete slot banks are model/device owned and alternate by wave. A
++single-wave graph takes the Phase 4 direct page-table path. Multi-wave control
++tensors are graph-local output-retained leaves, not application inputs; this
++ensures the dedicated scheduler callback and expert split use the same backend
++allocation. An earlier input-copy version published to a different scheduler
++copy and produced zero wave-weight sums. The target diagnostic now proves that
++the four layer-0 graph waves sum to `21.000000` for the 21-token prompt.
++
++Phase 5 deliberately keeps transfer and compute serialized. Small route maps
++are synchronously published for correctness, and no overlap ratio is claimed.
++Phase 6 must replace this with an explicit transfer-backend/event dependency.
++
++### Gate results
++
++- CUDA Release build completed 310 generated build steps after the dedicated
++  Phase 5 configure; MoE tests passed 6/6.
++- Main-label CTest passed 51/51 in 1581.00 seconds. The unchanged exhaustive
++  `test-backend-ops` accounted for 1500.47 seconds.
++- ASan+UBSan passed 4/4. Compute Sanitizer reported zero errors and zero leaked
++  bytes for the scheduler and F32/Q4_K/Q5_K/Q6_K wave tests.
++- The target used 48 slots per bank, two banks, 6998.41 MiB of expert slot
++  storage, and retained `n_ubatch=512`.
++- The 21-token target executed 123 non-empty and 77 empty graph waves across
++  prefill plus the debug decode call; maximum actual waves per layer was 3.
++  It transferred 6,401,081,344 expert bytes with zero capacity failures and
++  zero stale tickets.
++- Patched-off remained within the 2% gate: pp512 was 5133.108416 tok/s
++  (`+0.044546%` vs Stock) and tg128 was 157.772355 tok/s (`+0.026764%`).
++- Prompt bytes and token IDs are exact, and top-1 logit ID is 271 in both
++  Patched-off and wave runs. Quantized remap/wave ordering produces bounded
++  numerical differences: max absolute 0.383041263, mean absolute 0.0578490774,
++  RMSE 0.0732805576. The gate limits are 0.5, 0.1, and 0.12 respectively.
++- The target prompt evaluation was 11.58 tok/s. This is correctness evidence,
++  not the credible LRU performance baseline required in Phase 7.
++
++Complete commands and raw output are under
++`docs/benchmarks/moe-v2/phase5/`. Phase 5 adds no EAMC, predictive prefetch,
++SSD tier, generic eval callback page faults, `n_ubatch` reduction, or
++backend/device-wide synchronization.
+ 
+ ## Design corrections applied to the source documents
+ 
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 1f38a6832..90bf40bb0 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -320,6 +320,12 @@ extern "C" {
+             struct ggml_tensor * physical_ids,
+             struct ggml_tensor * page_table,
+             struct ggml_tensor * logical_ids,
++            struct ggml_tensor * route_indices,
++            struct ggml_tensor * token_indices,
++            struct ggml_tensor * route_presence,
++            struct ggml_tensor * physical_slots,
++            int32_t wave_index,
++            int32_t wave_count,
+             void * user_data);
+ 
+     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 0a9cc7559..b3d96c496 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -875,6 +875,15 @@ extern "C" {
+     GGML_API void ggml_set_input(struct ggml_tensor * tensor);
+     GGML_API void ggml_set_output(struct ggml_tensor * tensor);
+     GGML_API void ggml_set_param(struct ggml_tensor * tensor);
++
++    // Mark a GET_ROWS tensor as a dedicated MoE scheduler boundary.
++    GGML_API void    ggml_set_moe_boundary(struct ggml_tensor * tensor, int32_t wave_index, int32_t wave_count,
++                                           struct ggml_tensor * route_indices,
++                                           struct ggml_tensor * token_indices,
++                                           struct ggml_tensor * route_presence,
++                                           struct ggml_tensor * physical_slots);
++    GGML_API int32_t ggml_get_moe_boundary_wave_index(const struct ggml_tensor * tensor);
++    GGML_API int32_t ggml_get_moe_boundary_wave_count(const struct ggml_tensor * tensor);
+     GGML_API void ggml_set_loss(struct ggml_tensor * tensor);
+ 
+     //
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index bbe8cdb5d..3d5a4844c 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1555,26 +1555,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+ 
+-        if (sched->callback_moe && split->graph.n_nodes > 0) {
+-            struct ggml_tensor * boundary = split->graph.nodes[0];
+-            if ((boundary->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0) {
+-                GGML_ASSERT(boundary->op == GGML_OP_GET_ROWS);
+-                struct ggml_tensor * page_table = boundary->src[0];
+-                struct ggml_tensor * logical_ids = boundary->src[1];
+-                ggml_backend_t ids_backend = ggml_backend_sched_get_tensor_backend(sched, logical_ids);
+-                enum ggml_status ec = sched->callback_moe(
+-                    ids_backend,
+-                    split_backend,
+-                    boundary,
+-                    page_table,
+-                    logical_ids,
+-                    sched->callback_moe_user_data);
+-                if (ec != GGML_STATUS_SUCCESS) {
+-                    return ec;
+-                }
+-            }
+-        }
+-
+         // copy the input tensors to the split backend
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
+@@ -1698,6 +1678,49 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        // Invoke the dedicated MoE boundary after split inputs have reached the
++        // compute backend. This lets the callback publish page/route tensors
++        // without a later scheduler copy overwriting them.
++        if (sched->callback_moe && split->graph.n_nodes > 0) {
++            struct ggml_tensor * boundary = split->graph.nodes[0];
++            if ((boundary->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0) {
++                GGML_ASSERT(boundary->op == GGML_OP_GET_ROWS);
++                struct ggml_tensor * page_table = boundary->src[0];
++                struct ggml_tensor * logical_ids = boundary->src[1];
++                struct ggml_tensor * route_indices = boundary->src[2];
++                struct ggml_tensor * token_indices = boundary->src[3];
++                struct ggml_tensor * route_presence = boundary->src[4];
++                struct ggml_tensor * physical_slots = boundary->src[5];
++                if (route_indices != nullptr) {
++                    struct ggml_tensor * route_indices_copy = tensor_copy(route_indices, split_backend_id, sched->cur_copy);
++                    struct ggml_tensor * token_indices_copy = tensor_copy(token_indices, split_backend_id, sched->cur_copy);
++                    struct ggml_tensor * route_presence_copy = tensor_copy(route_presence, split_backend_id, sched->cur_copy);
++                    struct ggml_tensor * physical_slots_copy = tensor_copy(physical_slots, split_backend_id, sched->cur_copy);
++                    route_indices = route_indices_copy ? route_indices_copy : route_indices;
++                    token_indices = token_indices_copy ? token_indices_copy : token_indices;
++                    route_presence = route_presence_copy ? route_presence_copy : route_presence;
++                    physical_slots = physical_slots_copy ? physical_slots_copy : physical_slots;
++                }
++                ggml_backend_t ids_backend = ggml_backend_sched_get_tensor_backend(sched, logical_ids);
++                enum ggml_status ec = sched->callback_moe(
++                    ids_backend,
++                    split_backend,
++                    boundary,
++                    page_table,
++                    logical_ids,
++                    route_indices,
++                    token_indices,
++                    route_presence,
++                    physical_slots,
++                    ggml_get_moe_boundary_wave_index(boundary),
++                    ggml_get_moe_boundary_wave_count(boundary),
++                    sched->callback_moe_user_data);
++                if (ec != GGML_STATUS_SUCCESS) {
++                    return ec;
++                }
++            }
++        }
++
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 5d8804991..0c02fe849 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -7717,6 +7717,35 @@ void ggml_set_param(struct ggml_tensor * tensor) {
+     tensor->flags |= GGML_TENSOR_FLAG_PARAM;
+ }
+ 
++void ggml_set_moe_boundary(
++        struct ggml_tensor * tensor,
++        int32_t wave_index,
++        int32_t wave_count,
++        struct ggml_tensor * route_indices,
++        struct ggml_tensor * token_indices,
++        struct ggml_tensor * route_presence,
++        struct ggml_tensor * physical_slots) {
++    GGML_ASSERT(tensor->op == GGML_OP_GET_ROWS);
++    GGML_ASSERT(wave_index >= 0 && wave_count > 0 && wave_index < wave_count);
++    tensor->flags |= GGML_TENSOR_FLAG_MOE_BOUNDARY;
++    ggml_set_op_params_i32(tensor, 0, wave_index);
++    ggml_set_op_params_i32(tensor, 1, wave_count);
++    tensor->src[2] = route_indices;
++    tensor->src[3] = token_indices;
++    tensor->src[4] = route_presence;
++    tensor->src[5] = physical_slots;
++}
++
++int32_t ggml_get_moe_boundary_wave_index(const struct ggml_tensor * tensor) {
++    GGML_ASSERT((tensor->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0);
++    return ggml_get_op_params_i32(tensor, 0);
++}
++
++int32_t ggml_get_moe_boundary_wave_count(const struct ggml_tensor * tensor) {
++    GGML_ASSERT((tensor->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0);
++    return ggml_get_op_params_i32(tensor, 1);
++}
++
+ void ggml_set_loss(struct ggml_tensor * tensor) {
+     GGML_ASSERT(ggml_is_scalar(tensor));
+     GGML_ASSERT(tensor->type == GGML_TYPE_F32);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e9989797c..55b79f2c3 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -38,10 +38,18 @@ static enum ggml_status llama_moe_demand_boundary(
+         ggml_tensor * physical_ids,
+         ggml_tensor * page_table,
+         ggml_tensor * logical_ids,
++        ggml_tensor * route_indices,
++        ggml_tensor * token_indices,
++        ggml_tensor * route_presence,
++        ggml_tensor * physical_slots,
++        int32_t wave_index,
++        int32_t wave_count,
+         void * user_data) {
+     (void) physical_ids;
+     const auto * model = static_cast<const llama_model *>(user_data);
+-    return model->moe_demand_prepare(ids_backend, compute_backend, page_table, logical_ids);
++    return model->moe_demand_prepare(
++        ids_backend, compute_backend, page_table, logical_ids,
++        route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count);
+ }
+ 
+ static void llama_configure_moe_scheduler(ggml_backend_sched_t sched, const llama_model & model) {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 58055a074..1654c992b 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1783,7 +1783,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_exps_s,
+          ggml_tensor * down_exps_s,
+          ggml_tensor * selected_experts_in,
+-         ggml_tensor * expert_page_table) const {
++   llm_moe_graph_config expert_slots) const {
+     return build_moe_ffn(
+         cur,
+         gate_inp,  /* gate_inp_b  */ nullptr,
+@@ -1805,7 +1805,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         gate_exps_s,
+         down_exps_s,
+         selected_experts_in,
+-        expert_page_table
++        expert_slots
+     );
+ }
+ 
+@@ -1834,7 +1834,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_exps_s,
+          ggml_tensor * down_exps_s,
+          ggml_tensor * selected_experts_in,
+-         ggml_tensor * expert_page_table) const {
++   llm_moe_graph_config expert_slots) const {
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
+@@ -1975,177 +1975,256 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(weights, "ffn_moe_weights_scaled", il);
+     }
+ 
+-    ggml_tensor * selected_slots = selected_experts;
+-    if (expert_page_table != nullptr) {
+-        ggml_set_output(selected_experts);
+-        if (selected_experts->view_src != nullptr) {
+-            ggml_set_output(selected_experts->view_src);
+-        }
+-        ggml_tensor * selected_flat = ggml_cont(ctx0, selected_experts);
+-        selected_flat = ggml_reshape_1d(ctx0, selected_flat, n_expert_used * n_tokens);
+-        selected_slots = ggml_get_rows(ctx0, expert_page_table, selected_flat);
+-        selected_slots->flags |= GGML_TENSOR_FLAG_MOE_BOUNDARY;
+-        ggml_set_output(selected_slots);
+-        selected_slots = ggml_reshape_2d(ctx0, selected_slots, n_expert_used, n_tokens);
+-        cb(selected_slots, "ffn_moe_slots", il);
+-    }
+-
+-    //call early so that topk-moe can be used
++    // Call early so the CUDA top-k MoE fusion still sees the complete router subgraph.
+     ggml_build_forward_expand(gf, weights);
+ 
+-    cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+-
+-    if (weight_before_ffn) {
+-        // repeat cur to [n_embd, n_expert_used, n_tokens]
+-        ggml_tensor * repeated = ggml_repeat_4d(ctx0, cur, n_embd, n_expert_used, n_tokens, 1);
+-        cur = ggml_mul(ctx0, repeated, weights);
+-        cb(cur, "ffn_moe_weighted", il);
+-    }
+-
+-    ggml_tensor * up = nullptr;
+-    ggml_tensor * experts = nullptr;
++    ggml_tensor * moe_input = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+-    if (gate_up_exps) {
+-        // merged gate_up path: one mul_mat_id, then split into gate and up views
+-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_slots, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
+-        cb(gate_up, "ffn_moe_gate_up", il);
+-
+-        if (up_exps_s) {
+-            cb(gate_up, "ffn_moe_gate_up_scaled", il);
++    const auto bank_tensor = [&](ggml_tensor * tensor, uint32_t bank) -> ggml_tensor * {
++        if (tensor == nullptr || !expert_slots.waves_enabled()) {
++            return tensor;
+         }
++        GGML_ASSERT(bank < expert_slots.n_banks);
++        GGML_ASSERT(tensor->ne[2] == (int64_t) expert_slots.slots_per_bank * expert_slots.n_banks);
++        return tensor;
++    };
+ 
+-        if (gate_up_exps_b) {
+-            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_slots);
+-            cb(gate_up, "ffn_moe_gate_up_biased", il);
+-        }
++    const auto build_wave = [&](uint32_t bank, ggml_tensor * selected_slots,
++                                ggml_tensor * wave_weights, ggml_tensor * wave_input) {
++        ggml_tensor * wave_cur = wave_input;
++        ggml_tensor * wave_up = nullptr;
++        ggml_tensor * wave_experts = nullptr;
+ 
+-        const int64_t n_ff = gate_up->ne[0] / 2;
+-        cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+-        cb(cur, "ffn_moe_gate", il);
+-        up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+-        cb(up, "ffn_moe_up", il);
+-    } else {
+-        // separate gate and up path
+-        up = build_lora_mm_id(up_exps, cur, selected_slots, up_exps_s); // [n_ff, n_expert_used, n_tokens]
+-        cb(up, "ffn_moe_up", il);
++        ggml_tensor * wave_gate_up_exps = bank_tensor(gate_up_exps, bank);
++        ggml_tensor * wave_up_exps = bank_tensor(up_exps, bank);
++        ggml_tensor * wave_gate_exps = bank_tensor(gate_exps, bank);
++        ggml_tensor * wave_down_exps = bank_tensor(down_exps, bank);
+ 
+-        if (up_exps_s) {
+-            cb(up, "ffn_moe_up_scaled", il);
++        if (weight_before_ffn) {
++            if (wave_cur->ne[1] == selected_slots->ne[0]) {
++                wave_cur = ggml_mul(ctx0, wave_cur, wave_weights);
++            } else {
++                ggml_tensor * repeated = ggml_repeat_4d(
++                    ctx0, wave_cur, n_embd, selected_slots->ne[0], wave_cur->ne[2], 1);
++                wave_cur = ggml_mul(ctx0, repeated, wave_weights);
++            }
++            cb(wave_cur, "ffn_moe_weighted", il);
+         }
+ 
+-        if (up_exps_b) {
+-            up = ggml_add_id(ctx0, up, up_exps_b, selected_slots);
+-            cb(up, "ffn_moe_up_biased", il);
+-        }
++        if (wave_gate_up_exps) {
++            ggml_tensor * gate_up = build_lora_mm_id(wave_gate_up_exps, wave_cur, selected_slots, up_exps_s);
++            cb(gate_up, "ffn_moe_gate_up", il);
++            if (up_exps_s) {
++                cb(gate_up, "ffn_moe_gate_up_scaled", il);
++            }
++            if (gate_up_exps_b) {
++                gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_slots);
++                cb(gate_up, "ffn_moe_gate_up_biased", il);
++            }
+ 
+-        if (gate_exps) {
+-            cur = build_lora_mm_id(gate_exps, cur, selected_slots, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
+-            cb(cur, "ffn_moe_gate", il);
++            const int64_t n_ff = gate_up->ne[0] / 2;
++            wave_cur = ggml_view_3d(
++                ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
++            wave_up = ggml_view_3d(
++                ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2],
++                n_ff * gate_up->nb[0]);
++            cb(wave_cur, "ffn_moe_gate", il);
++            cb(wave_up, "ffn_moe_up", il);
+         } else {
+-            cur = up;
+-        }
+-
+-        if (gate_exps_s) {
+-            cb(cur, "ffn_moe_gate_scaled", il);
+-        }
++            wave_up = build_lora_mm_id(wave_up_exps, wave_cur, selected_slots, up_exps_s);
++            cb(wave_up, "ffn_moe_up", il);
++            if (up_exps_s) {
++                cb(wave_up, "ffn_moe_up_scaled", il);
++            }
++            if (up_exps_b) {
++                wave_up = ggml_add_id(ctx0, wave_up, up_exps_b, selected_slots);
++                cb(wave_up, "ffn_moe_up_biased", il);
++            }
+ 
+-        if (gate_exps_b) {
+-            cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_slots);
+-            cb(cur, "ffn_moe_gate_biased", il);
++            if (wave_gate_exps) {
++                wave_cur = build_lora_mm_id(wave_gate_exps, wave_cur, selected_slots, gate_exps_s);
++                cb(wave_cur, "ffn_moe_gate", il);
++            } else {
++                wave_cur = wave_up;
++            }
++            if (gate_exps_s) {
++                cb(wave_cur, "ffn_moe_gate_scaled", il);
++            }
++            if (gate_exps_b) {
++                wave_cur = ggml_add_id(ctx0, wave_cur, gate_exps_b, selected_slots);
++                cb(wave_cur, "ffn_moe_gate_biased", il);
++            }
+         }
+-    }
+-
+-    const bool has_gate = gate_exps || gate_up_exps;
+ 
+-    switch (type_op) {
+-        case LLM_FFN_SILU:
+-            if (gate_exps) {
+-                if (il >= 0) {
++        const bool has_gate = wave_gate_exps || wave_gate_up_exps;
++        switch (type_op) {
++            case LLM_FFN_SILU:
++                if (wave_gate_exps && il >= 0) {
+                     const float limit = hparams.swiglu_clamp_exp[il];
+                     constexpr float eps = 1e-6f;
+                     if (limit > eps) {
+-                        up = ggml_clamp(ctx0, up, -limit, limit);
+-                        cb(up, "ffn_moe_up_clamped", il);
+-
++                        wave_up = ggml_clamp(ctx0, wave_up, -limit, limit);
++                        cb(wave_up, "ffn_moe_up_clamped", il);
+                         if (arch == LLM_ARCH_DEEPSEEK4) {
+-                            cur = ggml_clamp(ctx0, cur, -INFINITY, limit);
+-                            cb(cur, "ffn_moe_gate_clamped", il);
+-                            cur = ggml_swiglu_split(ctx0, cur, up);
++                            wave_cur = ggml_clamp(ctx0, wave_cur, -INFINITY, limit);
++                            cb(wave_cur, "ffn_moe_gate_clamped", il);
++                            wave_cur = ggml_swiglu_split(ctx0, wave_cur, wave_up);
+                         } else {
+-                            ggml_tensor * gate_act = ggml_silu(ctx0, cur);
++                            ggml_tensor * gate_act = ggml_silu(ctx0, wave_cur);
+                             cb(gate_act, "ffn_moe_silu", il);
+                             gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
+                             cb(gate_act, "ffn_moe_silu_clamped", il);
+-                            cur = ggml_mul(ctx0, gate_act, up);
++                            wave_cur = ggml_mul(ctx0, gate_act, wave_up);
+                         }
+-                        cb(cur, "ffn_moe_swiglu_limited", il);
++                        cb(wave_cur, "ffn_moe_swiglu_limited", il);
+                         break;
+                     }
+                 }
+-            }
+-
+-            if (has_gate) {
+-                cur = ggml_swiglu_split(ctx0, cur, up);
+-                cb(cur, "ffn_moe_swiglu", il);
+-            } else {
+-                cur = ggml_silu(ctx0, cur);
+-                cb(cur, "ffn_moe_silu", il);
+-            } break;
+-        case LLM_FFN_GELU:
+-            if (has_gate) {
+-                cur = ggml_geglu_split(ctx0, cur, up);
+-                cb(cur, "ffn_moe_geglu", il);
+-            } else {
+-                cur = ggml_gelu(ctx0, cur);
+-                cb(cur, "ffn_moe_gelu", il);
+-            } break;
+-        case LLM_FFN_SWIGLU_OAI_MOE:
+-            {
+-                // TODO: move to hparams?
+-                constexpr float alpha = 1.702f;
+-                constexpr float limit = 7.0f;
+-                cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
+-                cb(cur, "ffn_moe_swiglu_oai", il);
+-            } break;
+-        case LLM_FFN_RELU:
+-            if (has_gate) {
+-                cur = ggml_reglu_split(ctx0, cur, up);
+-                cb(cur, "ffn_moe_reglu", il);
+-            } else {
+-                cur = ggml_relu(ctx0, cur);
+-                cb(cur, "ffn_moe_relu", il);
+-            } break;
+-        case LLM_FFN_RELU_SQR:
+-            if (has_gate) {
+-                // TODO: add support for gated squared relu
+-                GGML_ABORT("fatal error: gated squared relu not implemented");
+-            } else {
+-                cur = ggml_relu(ctx0, cur);
+-                cur = ggml_sqr(ctx0, cur);
+-                cb(cur, "ffn_moe_relu_sqr", il);
+-            } break;
+-        default:
+-            GGML_ABORT("fatal error");
+-    }
++                if (has_gate) {
++                    wave_cur = ggml_swiglu_split(ctx0, wave_cur, wave_up);
++                    cb(wave_cur, "ffn_moe_swiglu", il);
++                } else {
++                    wave_cur = ggml_silu(ctx0, wave_cur);
++                    cb(wave_cur, "ffn_moe_silu", il);
++                }
++                break;
++            case LLM_FFN_GELU:
++                wave_cur = has_gate ? ggml_geglu_split(ctx0, wave_cur, wave_up) : ggml_gelu(ctx0, wave_cur);
++                cb(wave_cur, has_gate ? "ffn_moe_geglu" : "ffn_moe_gelu", il);
++                break;
++            case LLM_FFN_SWIGLU_OAI_MOE:
++                wave_cur = ggml_swiglu_oai(ctx0, wave_cur, wave_up, 1.702f, 7.0f);
++                cb(wave_cur, "ffn_moe_swiglu_oai", il);
++                break;
++            case LLM_FFN_RELU:
++                wave_cur = has_gate ? ggml_reglu_split(ctx0, wave_cur, wave_up) : ggml_relu(ctx0, wave_cur);
++                cb(wave_cur, has_gate ? "ffn_moe_reglu" : "ffn_moe_relu", il);
++                break;
++            case LLM_FFN_RELU_SQR:
++                if (has_gate) {
++                    GGML_ABORT("fatal error: gated squared relu not implemented");
++                }
++                wave_cur = ggml_sqr(ctx0, ggml_relu(ctx0, wave_cur));
++                cb(wave_cur, "ffn_moe_relu_sqr", il);
++                break;
++            default:
++                GGML_ABORT("fatal error");
++        }
+ 
+-    experts = build_lora_mm_id(down_exps, cur, selected_slots, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+-    cb(experts, "ffn_moe_down", il);
++        wave_experts = build_lora_mm_id(wave_down_exps, wave_cur, selected_slots, down_exps_s);
++        cb(wave_experts, "ffn_moe_down", il);
++        if (down_exps_s) {
++            cb(wave_experts, "ffn_moe_down_scaled", il);
++        }
++        if (down_exps_b) {
++            wave_experts = ggml_add_id(ctx0, wave_experts, down_exps_b, selected_slots);
++            cb(wave_experts, "ffn_moe_down_biased", il);
++        }
++        if (!weight_before_ffn) {
++            wave_experts = ggml_mul(ctx0, wave_experts, wave_weights);
++            cb(wave_experts, "ffn_moe_weighted", il);
++        }
++        ggml_build_forward_expand(gf, wave_experts);
++        return wave_experts;
++    };
+ 
+-    if (down_exps_s) {
+-        cb(experts, "ffn_moe_down_scaled", il);
++    ggml_tensor * selected_flat = nullptr;
++    uint32_t n_waves = 1;
++    if (expert_slots.enabled()) {
++        ggml_set_output(selected_experts);
++        if (selected_experts->view_src != nullptr) {
++            ggml_set_output(selected_experts->view_src);
++        }
++        selected_flat = ggml_cont(ctx0, selected_experts);
++        selected_flat = ggml_reshape_1d(ctx0, selected_flat, n_expert_used * n_tokens);
++        if (expert_slots.waves_enabled()) {
++            const uint64_t max_active = std::min<uint64_t>(n_expert, n_expert_used * n_tokens);
++            n_waves = (uint32_t) std::max<uint64_t>(
++                1, (max_active + expert_slots.slots_per_bank - 1) / expert_slots.slots_per_bank);
++        }
+     }
+ 
+-    if (down_exps_b) {
+-        experts = ggml_add_id(ctx0, experts, down_exps_b, selected_slots);
+-        cb(experts, "ffn_moe_down_biased", il);
+-    }
++    ggml_tensor * experts = nullptr;
++    ggml_tensor * moe_input_rows = nullptr;
++    ggml_tensor * weights_flat = nullptr;
++    ggml_tensor * scatter_shape = nullptr;
++    const bool route_waves = expert_slots.waves_enabled() && n_waves > 1;
++    const int64_t route_count = n_expert_used * n_tokens;
++    if (route_waves) {
++        moe_input_rows = ggml_reshape_2d(ctx0, moe_input, n_embd, n_tokens);
++        weights_flat = ggml_reshape_2d(ctx0, weights, 1, route_count);
++        scatter_shape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, route_count);
++    }
++    for (uint32_t wave = 0; wave < n_waves; ++wave) {
++        const uint32_t bank = expert_slots.waves_enabled() ? wave % expert_slots.n_banks : 0;
++        ggml_tensor * selected_slots = selected_experts;
++        ggml_tensor * wave_weights = weights;
++        ggml_tensor * wave_input = moe_input;
++        ggml_tensor * wave_route_indices = nullptr;
++        if (expert_slots.enabled()) {
++            if (route_waves) {
++                // This boundary is deliberately independent of the compact route
++                // gather.  The callback fills the route inputs before the next
++                // nodes consume them, while the dummy GET_ROWS keeps the scheduler
++                // split at the router/device ownership boundary.
++                ggml_tensor * boundary = ggml_get_rows(ctx0, expert_slots.page_tables[bank], selected_flat);
++                ggml_tensor * route_indices = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, route_count);
++                ggml_tensor * token_indices = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++                ggml_tensor * route_presence = ggml_new_tensor_2d(
++                    ctx0, GGML_TYPE_F32, n_expert_used, n_tokens);
++                ggml_tensor * physical_slots = ggml_new_tensor_2d(
++                    ctx0, GGML_TYPE_I32, n_expert_used, n_tokens);
++                // These are callback-published graph-local control tensors, not
++                // application inputs. Retaining their sole backend allocation
++                // avoids the scheduler's rotating user-input copy machinery.
++                ggml_set_output(route_indices);
++                ggml_set_output(token_indices);
++                ggml_set_output(route_presence);
++                ggml_set_output(physical_slots);
++                wave_route_indices = route_indices;
++                ggml_set_moe_boundary(
++                    boundary, (int32_t) wave, (int32_t) n_waves,
++                    route_indices, token_indices, route_presence, physical_slots);
++                ggml_set_output(boundary);
++                ggml_build_forward_expand(gf, boundary);
++
++                selected_slots = physical_slots;
++                cb(selected_slots, "ffn_moe_slots", il);
++
++                wave_input = ggml_get_rows(ctx0, moe_input_rows, token_indices);
++                wave_input = ggml_reshape_3d(ctx0, wave_input, n_embd, 1, n_tokens);
++
++                ggml_tensor * gathered_weights = ggml_get_rows(ctx0, weights_flat, route_indices);
++                ggml_tensor * gathered_presence = ggml_reshape_2d(ctx0, route_presence, 1, route_count);
++                wave_weights = ggml_mul(ctx0, gathered_weights, gathered_presence);
++                wave_weights = ggml_reshape_3d(ctx0, wave_weights, 1, n_expert_used, n_tokens);
++                cb(wave_weights, "ffn_moe_wave_weights", il);
++            } else {
++                selected_slots = ggml_get_rows(ctx0, expert_slots.page_tables[bank], selected_flat);
++                ggml_set_moe_boundary(
++                    selected_slots, (int32_t) wave, (int32_t) n_waves,
++                    nullptr, nullptr, nullptr, nullptr);
++                ggml_set_output(selected_slots);
++                selected_slots = ggml_reshape_2d(ctx0, selected_slots, n_expert_used, n_tokens);
++                cb(selected_slots, "ffn_moe_slots", il);
++            }
++        }
+ 
+-    if (!weight_before_ffn) {
+-        experts = ggml_mul(ctx0, experts, weights);
+-        cb(experts, "ffn_moe_weighted", il);
++        ggml_tensor * wave_experts = build_wave(bank, selected_slots, wave_weights, wave_input);
++        if (route_waves) {
++            ggml_tensor * wave_experts_rows = ggml_reshape_2d(ctx0, wave_experts, n_embd, route_count);
++            GGML_ASSERT(wave_route_indices != nullptr);
++            wave_experts_rows = ggml_get_rows_back(ctx0, wave_experts_rows, wave_route_indices, scatter_shape);
++            experts = experts == nullptr ? wave_experts_rows : ggml_add(ctx0, experts, wave_experts_rows);
++        } else {
++            experts = experts == nullptr ? wave_experts : ggml_add(ctx0, experts, wave_experts);
++        }
++        ggml_build_forward_expand(gf, experts);
+     }
+ 
+-    ggml_build_forward_expand(gf, experts);
++    if (route_waves) {
++        experts = ggml_reshape_3d(ctx0, experts, n_embd, n_expert_used, n_tokens);
++    }
+ 
+     ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index b4d844eea..d45f908c2 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -6,6 +6,7 @@
+ #include "llama-adapter.h"
+ 
+ #include <cstdint>
++#include <array>
+ #include <vector>
+ #include <memory>
+ #include <set>
+@@ -890,6 +891,16 @@ struct llm_graph_qkv {
+     ggml_tensor * v; // [n_embd_head, n_head_kv, n_tokens]
+ };
+ 
++struct llm_moe_graph_config {
++    std::array<ggml_tensor *, 2> page_tables = { nullptr, nullptr };
++    std::array<ggml_tensor *, 2> presence_tables = { nullptr, nullptr };
++    uint32_t slots_per_bank = 0;
++    uint32_t n_banks = 0;
++
++    bool enabled() const { return page_tables[0] != nullptr; }
++    bool waves_enabled() const { return n_banks == 2 && presence_tables[0] != nullptr && presence_tables[1] != nullptr; }
++};
++
+ struct llm_graph_context {
+     const llm_arch arch;
+ 
+@@ -1026,7 +1037,7 @@ struct llm_graph_context {
+              ggml_tensor * gate_exps_s = nullptr,
+              ggml_tensor * down_exps_s = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+-             ggml_tensor * expert_page_table = nullptr) const;
++       llm_moe_graph_config expert_slots = {}) const;
+ 
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+@@ -1053,7 +1064,7 @@ struct llm_graph_context {
+              ggml_tensor * gate_exps_s = nullptr,
+              ggml_tensor * down_exps_s = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+-             ggml_tensor * expert_page_table = nullptr) const;
++       llm_moe_graph_config expert_slots = {}) const;
+ 
+     //
+     // inputs
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4ba29e422..0894c83a2 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1050,11 +1050,17 @@ llama_model::~llama_model() {
+         LLAMA_LOG_INFO("%s: demand MoE metrics: boundaries=%" PRIu64 " ids=%" PRIu64
+             " hits=%" PRIu64 " misses=%" PRIu64 " evictions=%" PRIu64
+             " h2d_bytes=%" PRIu64 " router_wait_us=%" PRIu64 " tickets=%" PRIu64
+-            " capacity_failures=%" PRIu64 " stale_tickets=%" PRIu64 "\n",
++            " capacity_failures=%" PRIu64 " stale_tickets=%" PRIu64
++            " wave_boundaries=%" PRIu64 " expert_waves=%" PRIu64 " empty_waves=%" PRIu64
++            " wave_routes=%" PRIu64 " wave_active_experts=%" PRIu64
++            " mapping_h2d_bytes=%" PRIu64 " max_waves_per_layer=%u\n",
+             __func__, metrics.router_boundaries, metrics.logical_ids,
+             metrics.cache_hits, metrics.cache_misses, metrics.evictions,
+             metrics.h2d_bytes, metrics.router_event_wait_us, metrics.transfer_tickets,
+-            metrics.capacity_failures, metrics.stale_ticket_rejections);
++            metrics.capacity_failures, metrics.stale_ticket_rejections,
++            metrics.wave_boundaries, metrics.expert_waves, metrics.empty_waves,
++            metrics.wave_routes, metrics.wave_active_experts,
++            metrics.mapping_h2d_bytes, metrics.max_waves_per_layer);
+     }
+     for (auto * lora : loras) {
+         delete lora;
+@@ -1782,6 +1788,15 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
+         layer.ffn_down_exps = slots.down;
+         layer.ffn_gate_up_exps = slots.gate_up;
+         tensors_by_name.emplace_back(ggml_get_name(slots.page_table), slots.page_table);
++        if (slots.presence_table) {
++            tensors_by_name.emplace_back(ggml_get_name(slots.presence_table), slots.presence_table);
++        }
++        if (slots.page_table_alt) {
++            tensors_by_name.emplace_back(ggml_get_name(slots.page_table_alt), slots.page_table_alt);
++        }
++        if (slots.presence_table_alt) {
++            tensors_by_name.emplace_back(ggml_get_name(slots.presence_table_alt), slots.presence_table_alt);
++        }
+         if (slots.gate) {
+             tensors_by_name.emplace_back(ggml_get_name(slots.gate), slots.gate);
+         }
+@@ -1801,7 +1816,7 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
+             pimpl->moe_static->host_bytes() / 1024.0 / 1024.0,
+             pimpl->moe_static->gpu_bytes() / 1024.0 / 1024.0);
+     } else {
+-        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_layer=%u host=%.2f MiB gpu=%.2f MiB policy=lru\n",
++        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_bank=%u banks=2 host=%.2f MiB gpu=%.2f MiB policy=lru-waves\n",
+             __func__, pimpl->moe_demand->n_layer(), pimpl->moe_demand->n_expert(),
+             pimpl->moe_demand->n_slots(),
+             pimpl->moe_demand->host_bytes() / 1024.0 / 1024.0,
+@@ -2147,17 +2162,25 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
+             });
+ }
+ 
+-ggml_tensor * llama_model::moe_static_page_table(int il) const {
++llm_moe_graph_config llama_model::moe_graph_config(int il) const {
++    llm_moe_graph_config result;
+     if (il < 0) {
+-        return nullptr;
++        return result;
+     }
+     if (pimpl->moe_static && (uint32_t) il < pimpl->moe_static->n_layer()) {
+-        return pimpl->moe_static->layer((uint32_t) il).page_table;
++        result.page_tables[0] = pimpl->moe_static->layer((uint32_t) il).page_table;
++        result.slots_per_bank = pimpl->moe_static->n_expert();
++        result.n_banks = 1;
++        return result;
+     }
+     if (pimpl->moe_demand && (uint32_t) il < pimpl->moe_demand->n_layer()) {
+-        return pimpl->moe_demand->layer((uint32_t) il).page_table;
++        const auto & layer = pimpl->moe_demand->layer((uint32_t) il);
++        result.page_tables = {layer.page_table, layer.page_table_alt};
++        result.presence_tables = {layer.presence_table, layer.presence_table_alt};
++        result.slots_per_bank = pimpl->moe_demand->n_slots();
++        result.n_banks = 2;
+     }
+-    return nullptr;
++    return result;
+ }
+ 
+ bool llama_model::moe_static_slots_enabled() const {
+@@ -2172,12 +2195,20 @@ ggml_status llama_model::moe_demand_prepare(
+         ggml_backend_t ids_backend,
+         ggml_backend_t compute_backend,
+         ggml_tensor * page_table,
+-        const ggml_tensor * logical_ids) const {
++        const ggml_tensor * logical_ids,
++        ggml_tensor * route_indices,
++        ggml_tensor * token_indices,
++        ggml_tensor * route_presence,
++        ggml_tensor * physical_slots,
++        int32_t wave_index,
++        int32_t wave_count) const {
+     if (!pimpl->moe_demand) {
+         return GGML_STATUS_FAILED;
+     }
+     std::string error;
+-    if (!pimpl->moe_demand->prepare(ids_backend, compute_backend, page_table, logical_ids, error)) {
++    if (!pimpl->moe_demand->prepare(
++            ids_backend, compute_backend, page_table, logical_ids,
++            route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count, error)) {
+         LLAMA_LOG_ERROR("%s: %s\n", __func__, error.c_str());
+         return GGML_STATUS_FAILED;
+     }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 64f86ba90..fe435c982 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -660,14 +660,20 @@ struct llama_model {
+ 
+     ggml_backend_buffer_type_t select_buft(int il) const;
+ 
+-    ggml_tensor * moe_static_page_table(int il) const;
++    llm_moe_graph_config moe_graph_config(int il) const;
+     bool moe_static_slots_enabled() const;
+     bool moe_demand_slots_enabled() const;
+     ggml_status moe_demand_prepare(
+             ggml_backend_t ids_backend,
+             ggml_backend_t compute_backend,
+             ggml_tensor * page_table,
+-            const ggml_tensor * logical_ids) const;
++            const ggml_tensor * logical_ids,
++            ggml_tensor * route_indices,
++            ggml_tensor * token_indices,
++            ggml_tensor * route_presence,
++            ggml_tensor * physical_slots,
++            int32_t wave_index,
++            int32_t wave_count) const;
+ 
+     bool has_tensor_overrides() const;
+ 
+diff --git a/src/llama-moe-demand.cpp b/src/llama-moe-demand.cpp
+index fe69850cb..57997055c 100644
+--- a/src/llama-moe-demand.cpp
++++ b/src/llama-moe-demand.cpp
+@@ -51,6 +51,161 @@ bool records_match(
+ 
+ } // namespace
+ 
++llama_moe_wave_plan llama_moe_plan_waves(
++        const std::vector<int32_t> & logical_ids,
++        uint32_t n_expert,
++        uint32_t n_slots,
++        uint32_t max_waves) {
++    if (n_expert == 0 || n_slots == 0 || n_slots > n_expert || max_waves == 0) {
++        throw std::invalid_argument("invalid MoE wave dimensions");
++    }
++
++    llama_moe_wave_plan result;
++    result.max_waves = max_waves;
++    std::vector<uint8_t> seen(n_expert);
++    for (int32_t logical : logical_ids) {
++        if (logical < 0 || (uint32_t) logical >= n_expert) {
++            throw std::out_of_range("MoE wave logical expert is out of range");
++        }
++        if (!seen[(uint32_t) logical]) {
++            seen[(uint32_t) logical] = 1;
++            result.active_experts.push_back((uint32_t) logical);
++        }
++    }
++    if (result.active_experts.empty()) {
++        throw std::invalid_argument("MoE wave planner received no experts");
++    }
++
++    const uint32_t actual_waves =
++        (uint32_t) ((result.active_experts.size() + n_slots - 1) / n_slots);
++    if (actual_waves > max_waves) {
++        throw std::length_error("active MoE experts exceed the graph wave capacity");
++    }
++
++    result.waves.resize(actual_waves);
++    std::vector<uint32_t> expert_wave(n_expert);
++    for (size_t i = 0; i < result.active_experts.size(); ++i) {
++        const uint32_t wave = (uint32_t) (i / n_slots);
++        result.waves[wave].push_back(result.active_experts[i]);
++        expert_wave[result.active_experts[i]] = wave;
++    }
++
++    result.route_counts.resize(actual_waves);
++    result.route_indices.resize(actual_waves);
++    for (size_t route = 0; route < logical_ids.size(); ++route) {
++        const uint32_t wave = expert_wave[(uint32_t) logical_ids[route]];
++        result.route_indices[wave].push_back((uint32_t) route);
++        result.route_counts[wave]++;
++    }
++    return result;
++}
++
++llama_moe_packed_routes llama_moe_pack_wave_routes(
++        const std::vector<int32_t> & logical_ids,
++        const llama_moe_wave_plan & plan,
++        const std::vector<int32_t> & page_table,
++        uint32_t n_expert_used,
++        uint32_t n_slots,
++        uint32_t bank,
++        uint32_t wave_index) {
++    if (logical_ids.empty() || n_expert_used == 0 || logical_ids.size() % n_expert_used != 0 ||
++            n_slots < n_expert_used || bank >= 2 || wave_index >= plan.max_waves ||
++            page_table.empty()) {
++        throw std::invalid_argument("invalid MoE packed-route dimensions");
++    }
++
++    const size_t n_tokens = logical_ids.size() / n_expert_used;
++    llama_moe_packed_routes result;
++    result.route_indices.resize(logical_ids.size());
++    result.token_indices.resize(n_tokens);
++    result.physical_slots.resize(logical_ids.size());
++    result.presence.resize(logical_ids.size());
++    const int32_t bank_offset = (int32_t) (bank * n_slots);
++
++    for (size_t token = 0; token < n_tokens; ++token) {
++        result.token_indices[token] = (int32_t) token;
++        for (size_t route = 0; route < n_expert_used; ++route) {
++            const size_t index = token * n_expert_used + route;
++            result.route_indices[index] = (int32_t) index;
++            result.physical_slots[index] = bank_offset + (int32_t) route;
++        }
++    }
++    if (wave_index >= plan.waves.size()) {
++        return result;
++    }
++
++    std::vector<uint8_t> in_wave(page_table.size());
++    for (uint32_t logical : plan.waves[wave_index]) {
++        if (logical >= page_table.size()) {
++            throw std::out_of_range("MoE packed-route expert is out of range");
++        }
++        in_wave[logical] = 1;
++    }
++    std::vector<size_t> active_tokens;
++    active_tokens.reserve(n_tokens);
++    for (size_t token = 0; token < n_tokens; ++token) {
++        for (size_t route = 0; route < n_expert_used; ++route) {
++            const int32_t logical = logical_ids[token * n_expert_used + route];
++            if (logical < 0 || (size_t) logical >= page_table.size()) {
++                throw std::out_of_range("MoE packed-route logical expert is out of range");
++            }
++            if (in_wave[(size_t) logical]) {
++                active_tokens.push_back(token);
++                break;
++            }
++        }
++    }
++
++    for (size_t packed_token = 0; packed_token < n_tokens; ++packed_token) {
++        const bool active_token = packed_token < active_tokens.size();
++        const size_t source_token = active_token ? active_tokens[packed_token] : 0;
++        result.token_indices[packed_token] = (int32_t) source_token;
++        std::vector<uint8_t> used_slots(n_slots);
++
++        for (size_t route = 0; route < n_expert_used; ++route) {
++            const size_t packed = packed_token * n_expert_used + route;
++            const size_t source = source_token * n_expert_used + route;
++            result.route_indices[packed] = (int32_t) source;
++            if (!active_token) {
++                continue;
++            }
++            const uint32_t logical = (uint32_t) logical_ids[source];
++            if (!in_wave[logical]) {
++                continue;
++            }
++            const int32_t slot = page_table[logical];
++            if (slot < 0 || (uint32_t) slot >= n_slots || used_slots[(size_t) slot]) {
++                throw std::runtime_error("MoE packed route has an invalid or duplicate active slot");
++            }
++            result.physical_slots[packed] = bank_offset + slot;
++            result.presence[packed] = 1.0f;
++            used_slots[(size_t) slot] = 1;
++        }
++
++        size_t dummy_slot = 0;
++        for (size_t route = 0; route < n_expert_used; ++route) {
++            const size_t packed = packed_token * n_expert_used + route;
++            if (result.presence[packed] != 0.0f) {
++                continue;
++            }
++            while (dummy_slot < used_slots.size() && used_slots[dummy_slot]) {
++                ++dummy_slot;
++            }
++            if (dummy_slot == used_slots.size()) {
++                throw std::runtime_error("MoE packed route has no distinct padding slot");
++            }
++            result.physical_slots[packed] = bank_offset + (int32_t) dummy_slot;
++            used_slots[dummy_slot++] = 1;
++        }
++    }
++
++    const uint64_t packed_count = (uint64_t) std::count(result.presence.begin(), result.presence.end(), 1.0f);
++    if (wave_index >= plan.route_counts.size() || packed_count != plan.route_counts[wave_index]) {
++        throw std::runtime_error("MoE packed-route mask lost selected routes");
++    }
++    return result;
++}
++
+ llama_moe_lru_slot_cache::llama_moe_lru_slot_cache(uint32_t n_expert, uint32_t n_slots) :
+     n_expert_(n_expert),
+     slots_(n_slots),
+@@ -257,6 +412,7 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+     store_(store_path, &source_model_sha256),
+     device_(device),
+     n_expert_(n_expert),
++    n_expert_used_(n_expert_used),
+     n_slots_(n_slots) {
+     const auto & manifest = store_.manifest();
+     if (architecture != manifest.architecture || n_layer != manifest.n_layer ||
+@@ -281,7 +437,7 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+         throw std::runtime_error("Phase 4 demand MoE slots require backend event support");
+     }
+ 
+-    const size_t n_tensors = sources.size() * 5 + 1;
++    const size_t n_tensors = sources.size() * 8 + 1;
+     ggml_init_params ctx_params = {
+         /*.mem_size   =*/ ggml_tensor_overhead() * n_tensors,
+         /*.mem_buffer =*/ nullptr,
+@@ -306,16 +462,22 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+         slots.layer = il;
+         slots.page_table = ggml_new_tensor_2d(ctx_.get(), GGML_TYPE_I32, 1, n_expert);
+         ggml_set_name(slots.page_table, ("blk." + std::to_string(il) + ".moe_page_table").c_str());
++        slots.presence_table = ggml_new_tensor_2d(ctx_.get(), GGML_TYPE_F32, 1, n_expert);
++        ggml_set_name(slots.presence_table, ("blk." + std::to_string(il) + ".moe_presence_table").c_str());
++        slots.page_table_alt = ggml_new_tensor_2d(ctx_.get(), GGML_TYPE_I32, 1, n_expert);
++        ggml_set_name(slots.page_table_alt, ("blk." + std::to_string(il) + ".moe_page_table_alt").c_str());
++        slots.presence_table_alt = ggml_new_tensor_2d(ctx_.get(), GGML_TYPE_F32, 1, n_expert);
++        ggml_set_name(slots.presence_table_alt, ("blk." + std::to_string(il) + ".moe_presence_table_alt").c_str());
+         slots.down = create_slot_tensor(
+-            ctx_.get(), source.down, n_expert, n_slots, "blk." + std::to_string(il) + ".ffn_down_demand_slots.weight");
++            ctx_.get(), source.down, n_expert, 2 * n_slots, "blk." + std::to_string(il) + ".ffn_down_demand_slots.weight");
+         if (source.gate_up != nullptr) {
+             slots.gate_up = create_slot_tensor(
+-                ctx_.get(), source.gate_up, n_expert, n_slots, "blk." + std::to_string(il) + ".ffn_gate_up_demand_slots.weight");
++                ctx_.get(), source.gate_up, n_expert, 2 * n_slots, "blk." + std::to_string(il) + ".ffn_gate_up_demand_slots.weight");
+         } else {
+             slots.gate = create_slot_tensor(
+-                ctx_.get(), source.gate, n_expert, n_slots, "blk." + std::to_string(il) + ".ffn_gate_demand_slots.weight");
++                ctx_.get(), source.gate, n_expert, 2 * n_slots, "blk." + std::to_string(il) + ".ffn_gate_demand_slots.weight");
+             slots.up = create_slot_tensor(
+-                ctx_.get(), source.up, n_expert, n_slots, "blk." + std::to_string(il) + ".ffn_up_demand_slots.weight");
++                ctx_.get(), source.up, n_expert, 2 * n_slots, "blk." + std::to_string(il) + ".ffn_up_demand_slots.weight");
+         }
+         layers_.push_back(slots);
+         states_.emplace_back(n_expert, n_slots);
+@@ -326,14 +488,20 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+         throw std::runtime_error("failed to allocate bounded demand MoE GPU slots");
+     }
+     ggml_backend_buffer_set_usage(buffer_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    ggml_backend_buffer_clear(buffer_.get(), 0);
+ 
+     page_table_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, n_expert * sizeof(int32_t)));
+-    if (!page_table_staging_) {
+-        throw std::runtime_error("failed to allocate demand MoE page-table staging");
++    presence_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, n_expert * sizeof(float)));
++    if (!page_table_staging_ || !presence_staging_) {
++        throw std::runtime_error("failed to allocate demand MoE mapping staging");
+     }
+-    std::vector<int32_t> absent(n_expert, -1);
++    std::vector<int32_t> safe_page(n_expert, 0);
++    std::vector<float> absent(n_expert, 0.0f);
+     for (const auto & slots : layers_) {
+-        ggml_backend_tensor_set(slots.page_table, absent.data(), 0, absent.size() * sizeof(absent[0]));
++        ggml_backend_tensor_set(slots.page_table, safe_page.data(), 0, safe_page.size() * sizeof(safe_page[0]));
++        ggml_backend_tensor_set(slots.page_table_alt, safe_page.data(), 0, safe_page.size() * sizeof(safe_page[0]));
++        ggml_backend_tensor_set(slots.presence_table, absent.data(), 0, absent.size() * sizeof(absent[0]));
++        ggml_backend_tensor_set(slots.presence_table_alt, absent.data(), 0, absent.size() * sizeof(absent[0]));
+     }
+ }
+ 
+@@ -351,6 +519,12 @@ bool llama_moe_demand_runtime::prepare(
+         ggml_backend_t compute_backend,
+         ggml_tensor * page_table,
+         const ggml_tensor * logical_ids,
++        ggml_tensor * route_indices,
++        ggml_tensor * token_indices,
++        ggml_tensor * route_presence,
++        ggml_tensor * physical_slots,
++        int32_t wave_index,
++        int32_t wave_count,
+         std::string & error) {
+     std::lock_guard<std::mutex> lock(mutex_);
+     try {
+@@ -363,14 +537,44 @@ bool llama_moe_demand_runtime::prepare(
+                 logical_ids->ne[1] != 1 || logical_ids->ne[2] != 1 || logical_ids->ne[3] != 1) {
+             throw std::runtime_error("invalid demand MoE logical-ID tensor layout");
+         }
++        const bool packed_routes = route_indices != nullptr;
++        const bool all_route_tensors = packed_routes && token_indices != nullptr &&
++            route_presence != nullptr && physical_slots != nullptr;
++        const bool no_route_tensors = route_indices == nullptr && token_indices == nullptr &&
++            route_presence == nullptr && physical_slots == nullptr;
++        if ((!all_route_tensors && !no_route_tensors) || (!packed_routes && wave_count != 1) ||
++                (packed_routes && (route_indices->type != GGML_TYPE_I32 || !ggml_is_contiguous(route_indices) ||
++                    token_indices->type != GGML_TYPE_I32 || !ggml_is_contiguous(token_indices) ||
++                    route_presence->type != GGML_TYPE_F32 || !ggml_is_contiguous(route_presence) ||
++                    physical_slots->type != GGML_TYPE_I32 || !ggml_is_contiguous(physical_slots) ||
++                    ggml_nelements(route_indices) != ggml_nelements(route_presence) ||
++                    ggml_nelements(route_indices) != ggml_nelements(physical_slots) ||
++                    ggml_nelements(token_indices) * n_expert_used_ != ggml_nelements(route_indices)))) {
++            throw std::runtime_error("invalid demand MoE route-gather tensor layout");
++        }
++        if (wave_index < 0 || wave_count <= 0 || wave_index >= wave_count) {
++            throw std::runtime_error("invalid demand MoE wave metadata");
++        }
+ 
+-        const uint32_t il = find_layer(page_table);
++        const layer_bank location = find_layer_bank(page_table);
++        const uint32_t il = location.layer;
++        const uint32_t bank = location.bank;
++        if (bank != (uint32_t) wave_index % 2) {
++            throw std::runtime_error("demand MoE wave does not match its slot bank");
++        }
+         const size_t bytes = ggml_nbytes(logical_ids);
+-        ensure_router_staging(bytes);
+-        void * router_data = ggml_backend_buffer_get_base(router_staging_.get());
++        if (bytes == 0 || bytes % sizeof(int32_t) != 0 ||
++                bytes / sizeof(int32_t) % n_expert_used_ != 0) {
++            throw std::runtime_error("invalid demand MoE router byte count");
++        }
+ 
+         const auto wait_start = std::chrono::steady_clock::now();
+-        ggml_backend_tensor_get_async(ids_backend, logical_ids, router_data, 0, bytes);
++        void * router_data = nullptr;
++        if (wave_index == 0) {
++            ensure_router_staging(bytes);
++            router_data = ggml_backend_buffer_get_base(router_staging_.get());
++            ggml_backend_tensor_get_async(ids_backend, logical_ids, router_data, 0, bytes);
++        }
+         ggml_backend_event_record(router_event_.get(), ids_backend);
+         ggml_backend_event_synchronize(router_event_.get());
+         const auto wait_end = std::chrono::steady_clock::now();
+@@ -378,58 +582,139 @@ bool llama_moe_demand_runtime::prepare(
+             wait_end - wait_start).count();
+ 
+         auto & state = states_[il];
+-        if (state.pending_ticket) {
+-            if (!state.cache.complete(*state.pending_ticket) || !state.cache.release(*state.pending_ticket)) {
+-                metrics_.stale_ticket_rejections++;
+-                throw std::runtime_error("stale demand MoE completion ticket");
++        if (wave_index == 0) {
++            release_pending(state, 0);
++            release_pending(state, 1);
++
++            std::vector<int32_t> ids(bytes / sizeof(int32_t));
++            std::memcpy(ids.data(), router_data, bytes);
++            try {
++                state.wave_plan = llama_moe_plan_waves(ids, n_expert_, n_slots_, (uint32_t) wave_count);
++                state.logical_ids = ids;
++            } catch (const std::length_error &) {
++                metrics_.capacity_failures++;
++                throw;
+             }
+-            state.pending_ticket.reset();
++            metrics_.router_boundaries++;
++            metrics_.logical_ids += ids.size();
++            metrics_.max_waves_per_layer = std::max(
++                metrics_.max_waves_per_layer, (uint32_t) state.wave_plan->waves.size());
++        } else {
++            release_pending(state, bank);
+         }
+ 
+-        std::vector<int32_t> ids(bytes / sizeof(int32_t));
+-        std::memcpy(ids.data(), router_data, bytes);
+-
+-        llama_moe_slot_plan plan;
+-        try {
+-            plan = state.cache.plan(ids);
+-        } catch (const std::length_error &) {
+-            metrics_.capacity_failures++;
+-            throw;
++        if (!state.wave_plan || state.wave_plan->max_waves != (uint32_t) wave_count) {
++            throw std::runtime_error("missing or stale demand MoE wave plan");
+         }
+ 
+         size_t h2d_bytes = 0;
+         const auto & slots = layers_[il];
+-        for (const auto & load : plan.loads) {
+-            h2d_bytes += upload_slice(compute_backend, slots.down, il, load.logical_expert, load.slot,
+-                llama_moe_expert_kind::down);
+-            if (slots.gate_up != nullptr) {
+-                h2d_bytes += upload_slice(compute_backend, slots.gate_up, il, load.logical_expert, load.slot,
+-                    llama_moe_expert_kind::gate_up);
+-            } else {
+-                h2d_bytes += upload_slice(compute_backend, slots.gate, il, load.logical_expert, load.slot,
+-                    llama_moe_expert_kind::gate);
+-                h2d_bytes += upload_slice(compute_backend, slots.up, il, load.logical_expert, load.slot,
+-                    llama_moe_expert_kind::up);
++        llama_moe_slot_plan cache_plan;
++        const bool nonempty = (size_t) wave_index < state.wave_plan->waves.size();
++        const size_t route_capacity = packed_routes ? (size_t) ggml_nelements(route_indices) : 0;
++        const size_t token_capacity = packed_routes ? (size_t) ggml_nelements(token_indices) : 0;
++        if (packed_routes) {
++            ensure_route_staging(route_capacity);
++        }
++        if (nonempty) {
++            std::vector<int32_t> wave_ids;
++            wave_ids.reserve(state.wave_plan->waves[(size_t) wave_index].size());
++            for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
++                wave_ids.push_back((int32_t) logical);
++            }
++            cache_plan = state.caches[bank].plan(wave_ids);
++
++            for (const auto & load : cache_plan.loads) {
++                h2d_bytes += upload_slice(compute_backend, slots.down, il, load.logical_expert, load.slot,
++                    bank, llama_moe_expert_kind::down);
++                if (slots.gate_up != nullptr) {
++                    h2d_bytes += upload_slice(compute_backend, slots.gate_up, il, load.logical_expert, load.slot,
++                        bank, llama_moe_expert_kind::gate_up);
++                } else {
++                    h2d_bytes += upload_slice(compute_backend, slots.gate, il, load.logical_expert, load.slot,
++                        bank, llama_moe_expert_kind::gate);
++                    h2d_bytes += upload_slice(compute_backend, slots.up, il, load.logical_expert, load.slot,
++                        bank, llama_moe_expert_kind::up);
++                }
+             }
+         }
+ 
+-        if (!plan.loads.empty()) {
+-            void * table_data = ggml_backend_buffer_get_base(page_table_staging_.get());
+-            std::memcpy(table_data, plan.page_table_after.data(), n_expert_ * sizeof(int32_t));
+-            ggml_backend_tensor_set_async(
+-                compute_backend, page_table, table_data, 0, n_expert_ * sizeof(int32_t));
+-            ggml_backend_event_record(transfer_event_.get(), compute_backend);
+-            metrics_.transfer_tickets++;
++        std::vector<int32_t> safe_page(n_expert_, 0);
++        std::vector<float> presence(n_expert_, 0.0f);
++        if (nonempty) {
++            for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
++                const int32_t slot = cache_plan.page_table_after[logical];
++                if (slot < 0 || (uint32_t) slot >= n_slots_) {
++                    throw std::runtime_error("demand MoE wave lost a required expert mapping");
++                }
++                safe_page[logical] = slot + (int32_t) (bank * n_slots_);
++                presence[logical] = 1.0f;
++            }
++        }
+ 
++        llama_moe_packed_routes packed;
++        if (packed_routes) {
++            const size_t n_routes = bytes / sizeof(int32_t);
++            const size_t n_tokens = n_routes / n_expert_used_;
++            if (n_routes != route_capacity || n_tokens != token_capacity) {
++                throw std::runtime_error("demand MoE packed-route capacity does not match router output");
++            }
++            const std::vector<int32_t> empty_page(n_expert_, -1);
++            packed = llama_moe_pack_wave_routes(
++                state.logical_ids, *state.wave_plan,
++                nonempty ? cache_plan.page_table_after : empty_page,
++                n_expert_used_, n_slots_, bank, (uint32_t) wave_index);
+         }
+ 
+-        state.pending_ticket = state.cache.commit(plan, next_ticket_id_++);
+-        metrics_.router_boundaries++;
+-        metrics_.logical_ids += ids.size();
+-        metrics_.cache_hits += plan.hits;
+-        metrics_.cache_misses += plan.misses;
+-        metrics_.evictions += plan.evictions;
++        void * table_data = ggml_backend_buffer_get_base(page_table_staging_.get());
++        void * presence_data = ggml_backend_buffer_get_base(presence_staging_.get());
++        std::memcpy(table_data, safe_page.data(), n_expert_ * sizeof(int32_t));
++        std::memcpy(presence_data, presence.data(), n_expert_ * sizeof(float));
++        ggml_backend_tensor_set_async(
++            compute_backend, page_table, table_data, 0, n_expert_ * sizeof(int32_t));
++        ggml_tensor * presence_table = bank == 0 ? slots.presence_table : slots.presence_table_alt;
++        ggml_backend_tensor_set_async(
++            compute_backend, presence_table, presence_data, 0, n_expert_ * sizeof(float));
++        if (packed_routes) {
++            auto * route_data = static_cast<uint8_t *>(ggml_backend_buffer_get_base(route_staging_.get()));
++            auto * route_map_data = reinterpret_cast<int32_t *>(route_data);
++            auto * token_map_data = reinterpret_cast<int32_t *>(
++                route_data + route_capacity * sizeof(int32_t));
++            auto * physical_map_data = reinterpret_cast<int32_t *>(
++                route_data + 2 * route_capacity * sizeof(int32_t));
++            auto * route_mask_data = reinterpret_cast<float *>(
++                route_data + 3 * route_capacity * sizeof(int32_t));
++            std::memcpy(route_map_data, packed.route_indices.data(), route_capacity * sizeof(int32_t));
++            std::memcpy(token_map_data, packed.token_indices.data(), token_capacity * sizeof(int32_t));
++            std::memcpy(physical_map_data, packed.physical_slots.data(), route_capacity * sizeof(int32_t));
++            std::memcpy(route_mask_data, packed.presence.data(), route_capacity * sizeof(float));
++            ggml_backend_tensor_set(
++                route_indices, route_map_data, 0, route_capacity * sizeof(route_map_data[0]));
++            ggml_backend_tensor_set(
++                token_indices, token_map_data, 0, token_capacity * sizeof(token_map_data[0]));
++            ggml_backend_tensor_set(
++                route_presence, route_mask_data, 0, route_capacity * sizeof(route_mask_data[0]));
++            ggml_backend_tensor_set(
++                physical_slots, physical_map_data, 0, route_capacity * sizeof(physical_map_data[0]));
++        }
++        ggml_backend_event_record(transfer_event_.get(), compute_backend);
++
++        if (nonempty) {
++            state.pending_tickets[bank] = state.caches[bank].commit(cache_plan, next_ticket_id_++);
++            metrics_.cache_hits += cache_plan.hits;
++            metrics_.cache_misses += cache_plan.misses;
++            metrics_.evictions += cache_plan.evictions;
++            metrics_.expert_waves++;
++            metrics_.wave_routes += state.wave_plan->route_counts[(size_t) wave_index];
++            metrics_.wave_active_experts += state.wave_plan->waves[(size_t) wave_index].size();
++        } else {
++            metrics_.empty_waves++;
++        }
++        metrics_.wave_boundaries++;
++        metrics_.transfer_tickets++;
+         metrics_.h2d_bytes += h2d_bytes;
++        metrics_.mapping_h2d_bytes += n_expert_ * (sizeof(int32_t) + sizeof(float)) +
++            route_capacity * (2 * sizeof(int32_t) + sizeof(float)) + token_capacity * sizeof(int32_t);
+         return true;
+     } catch (const std::exception & e) {
+         error = e.what();
+@@ -487,8 +772,9 @@ size_t llama_moe_demand_runtime::upload_slice(
+         uint32_t layer,
+         uint32_t expert,
+         uint32_t slot,
++        uint32_t bank,
+         llama_moe_expert_kind kind) {
+-    if (dst == nullptr || slot >= n_slots_) {
++    if (dst == nullptr || slot >= n_slots_ || bank >= 2) {
+         throw std::runtime_error("invalid demand MoE upload destination");
+     }
+     const auto & entry = find_entry(layer, expert, kind);
+@@ -496,19 +782,36 @@ size_t llama_moe_demand_runtime::upload_slice(
+     if (slice.second != entry.length || slice.second != dst->nb[2]) {
+         throw std::runtime_error("demand MoE slot size does not match manifest");
+     }
+-    ggml_backend_tensor_set_async(backend, dst, slice.first, (size_t) slot * dst->nb[2], slice.second);
++    const size_t physical_slot = (size_t) bank * n_slots_ + slot;
++    ggml_backend_tensor_set_async(backend, dst, slice.first, physical_slot * dst->nb[2], slice.second);
+     return slice.second;
+ }
+ 
+-uint32_t llama_moe_demand_runtime::find_layer(const ggml_tensor * page_table) const {
++llama_moe_demand_runtime::layer_bank llama_moe_demand_runtime::find_layer_bank(
++        const ggml_tensor * page_table) const {
+     for (uint32_t il = 0; il < layers_.size(); ++il) {
+         if (layers_[il].page_table == page_table) {
+-            return il;
++            return {il, 0};
++        }
++        if (layers_[il].page_table_alt == page_table) {
++            return {il, 1};
+         }
+     }
+     throw std::runtime_error("demand MoE boundary has an unknown page table");
+ }
+ 
++void llama_moe_demand_runtime::release_pending(layer_state & state, uint32_t bank) {
++    if (bank >= state.pending_tickets.size() || !state.pending_tickets[bank]) {
++        return;
++    }
++    const auto & ticket = *state.pending_tickets[bank];
++    if (!state.caches[bank].complete(ticket) || !state.caches[bank].release(ticket)) {
++        metrics_.stale_ticket_rejections++;
++        throw std::runtime_error("stale demand MoE completion ticket");
++    }
++    state.pending_tickets[bank].reset();
++}
++
+ void llama_moe_demand_runtime::ensure_router_staging(size_t size) {
+     if (size == 0) {
+         throw std::runtime_error("demand MoE router staging size is zero");
+@@ -522,3 +825,18 @@ void llama_moe_demand_runtime::ensure_router_staging(size_t size) {
+     }
+     router_staging_size_ = size;
+ }
++
++void llama_moe_demand_runtime::ensure_route_staging(size_t route_capacity) {
++    if (route_capacity == 0) {
++        throw std::runtime_error("demand MoE route staging capacity is zero");
++    }
++    if (route_staging_ && route_staging_capacity_ >= route_capacity) {
++        return;
++    }
++    const size_t bytes = route_capacity * (3 * sizeof(int32_t) + sizeof(float));
++    route_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, bytes));
++    if (!route_staging_) {
++        throw std::runtime_error("failed to allocate demand MoE route staging");
++    }
++    route_staging_capacity_ = route_capacity;
++}
+diff --git a/src/llama-moe-demand.h b/src/llama-moe-demand.h
+index fd0922fc6..1ce54d9a7 100644
+--- a/src/llama-moe-demand.h
++++ b/src/llama-moe-demand.h
+@@ -6,6 +6,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <array>
+ #include <mutex>
+ #include <optional>
+ #include <string>
+@@ -55,6 +56,36 @@ struct llama_moe_slot_ticket {
+     std::vector<llama_moe_slot_ticket_ref> refs;
+ };
+ 
++struct llama_moe_wave_plan {
++    uint32_t max_waves = 0;
++    std::vector<uint32_t> active_experts;
++    std::vector<std::vector<uint32_t>> waves;
++    std::vector<std::vector<uint32_t>> route_indices;
++    std::vector<uint64_t> route_counts;
++};
++
++struct llama_moe_packed_routes {
++    std::vector<int32_t> route_indices;
++    std::vector<int32_t> token_indices;
++    std::vector<int32_t> physical_slots;
++    std::vector<float> presence;
++};
++
++llama_moe_wave_plan llama_moe_plan_waves(
++        const std::vector<int32_t> & logical_ids,
++        uint32_t n_expert,
++        uint32_t n_slots,
++        uint32_t max_waves);
++
++llama_moe_packed_routes llama_moe_pack_wave_routes(
++        const std::vector<int32_t> & logical_ids,
++        const llama_moe_wave_plan & plan,
++        const std::vector<int32_t> & page_table,
++        uint32_t n_expert_used,
++        uint32_t n_slots,
++        uint32_t bank,
++        uint32_t wave_index);
++
+ class llama_moe_lru_slot_cache {
+ public:
+     llama_moe_lru_slot_cache(uint32_t n_expert, uint32_t n_slots);
+@@ -90,6 +121,13 @@ struct llama_moe_demand_metrics {
+     uint64_t transfer_tickets = 0;
+     uint64_t capacity_failures = 0;
+     uint64_t stale_ticket_rejections = 0;
++    uint64_t wave_boundaries = 0;
++    uint64_t expert_waves = 0;
++    uint64_t empty_waves = 0;
++    uint64_t wave_routes = 0;
++    uint64_t wave_active_experts = 0;
++    uint64_t mapping_h2d_bytes = 0;
++    uint32_t max_waves_per_layer = 0;
+ };
+ 
+ class llama_moe_demand_runtime {
+@@ -115,6 +153,12 @@ public:
+             ggml_backend_t compute_backend,
+             ggml_tensor * page_table,
+             const ggml_tensor * logical_ids,
++            ggml_tensor * route_indices,
++            ggml_tensor * token_indices,
++            ggml_tensor * route_presence,
++            ggml_tensor * physical_slots,
++            int32_t wave_index,
++            int32_t wave_count,
+             std::string & error);
+ 
+     llama_moe_demand_metrics metrics() const;
+@@ -127,10 +171,18 @@ public:
+ 
+ private:
+     struct layer_state {
+-        llama_moe_lru_slot_cache cache;
+-        std::optional<llama_moe_slot_ticket> pending_ticket;
++        std::array<llama_moe_lru_slot_cache, 2> caches;
++        std::array<std::optional<llama_moe_slot_ticket>, 2> pending_tickets;
++        std::optional<llama_moe_wave_plan> wave_plan;
++        std::vector<int32_t> logical_ids;
++
++        layer_state(uint32_t n_expert, uint32_t n_slots) :
++            caches{llama_moe_lru_slot_cache(n_expert, n_slots), llama_moe_lru_slot_cache(n_expert, n_slots)} {}
++    };
+ 
+-        layer_state(uint32_t n_expert, uint32_t n_slots) : cache(n_expert, n_slots) {}
++    struct layer_bank {
++        uint32_t layer = 0;
++        uint32_t bank = 0;
+     };
+ 
+     const llama_moe_store_entry & find_entry(
+@@ -148,16 +200,21 @@ private:
+             uint32_t layer,
+             uint32_t expert,
+             uint32_t slot,
++            uint32_t bank,
+             llama_moe_expert_kind kind);
+ 
+-    uint32_t find_layer(const ggml_tensor * page_table) const;
++    layer_bank find_layer_bank(const ggml_tensor * page_table) const;
+     void ensure_router_staging(size_t size);
++    void ensure_route_staging(size_t route_capacity);
++    void release_pending(layer_state & state, uint32_t bank);
+ 
+     llama_moe_host_ram_store store_;
+     ggml_context_ptr ctx_ = nullptr;
+     ggml_backend_buffer_ptr buffer_ = nullptr;
+     ggml_backend_buffer_ptr router_staging_ = nullptr;
+     ggml_backend_buffer_ptr page_table_staging_ = nullptr;
++    ggml_backend_buffer_ptr presence_staging_ = nullptr;
++    ggml_backend_buffer_ptr route_staging_ = nullptr;
+     ggml_backend_event_ptr router_event_ = nullptr;
+     ggml_backend_event_ptr transfer_event_ = nullptr;
+     std::vector<llama_moe_static_slot_layer> layers_;
+@@ -165,7 +222,9 @@ private:
+     ggml_backend_dev_t device_ = nullptr;
+     ggml_backend_buffer_type_t host_buft_ = nullptr;
+     size_t router_staging_size_ = 0;
++    size_t route_staging_capacity_ = 0;
+     uint32_t n_expert_ = 0;
++    uint32_t n_expert_used_ = 0;
+     uint32_t n_slots_ = 0;
+     uint64_t next_ticket_id_ = 1;
+     mutable std::mutex mutex_;
+diff --git a/src/llama-moe-static.h b/src/llama-moe-static.h
+index a177e47b6..a29cfd69c 100644
+--- a/src/llama-moe-static.h
++++ b/src/llama-moe-static.h
+@@ -41,6 +41,9 @@ struct llama_moe_static_source_layer {
+ struct llama_moe_static_slot_layer {
+     uint32_t layer = 0;
+     ggml_tensor * page_table = nullptr;
++    ggml_tensor * presence_table = nullptr;
++    ggml_tensor * page_table_alt = nullptr;
++    ggml_tensor * presence_table_alt = nullptr;
+     ggml_tensor * gate = nullptr;
+     ggml_tensor * up = nullptr;
+     ggml_tensor * down = nullptr;
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index bcfd2aa1d..ca3537852 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -513,7 +513,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+             model.layers[il].ffn_gate_exps_s,
+             model.layers[il].ffn_down_exps_s,
+             nullptr,
+-            model.moe_static_page_table(il));
++            model.moe_graph_config(il));
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // Add shared experts if present - following Qwen3Next reference implementation
+@@ -693,7 +693,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
+             layer.ffn_gate_exps_s,
+             layer.ffn_down_exps_s,
+             nullptr,
+-            model.moe_static_page_table(il));
++            model.moe_graph_config(il));
+     cb(moe_out, "mtp_ffn_moe_out", il);
+ 
+     if (layer.ffn_up_shexp != nullptr) {
+diff --git a/tests/test-moe-demand.cpp b/tests/test-moe-demand.cpp
+index 6cdbc0f0f..eae75782f 100644
+--- a/tests/test-moe-demand.cpp
++++ b/tests/test-moe-demand.cpp
+@@ -114,6 +114,73 @@ void test_full_capacity_uses_identity_slots() {
+     require(plan.loads[1].logical_expert == 1 && plan.loads[1].slot == 1);
+ }
+ 
++void test_wave_planner_preserves_routes() {
++    const std::vector<int32_t> ids = {3, 1, 3, 4, 2, 1, 5};
++    const auto plan = llama_moe_plan_waves(ids, 6, 2, 3);
++    require(plan.active_experts == std::vector<uint32_t>({3, 1, 4, 2, 5}));
++    require(plan.waves == std::vector<std::vector<uint32_t>>({{3, 1}, {4, 2}, {5}}));
++    require(plan.route_indices == std::vector<std::vector<uint32_t>>({{0, 1, 2, 5}, {3, 4}, {6}}));
++    require(plan.route_counts == std::vector<uint64_t>({4, 2, 1}));
++
++    uint64_t total_routes = 0;
++    for (uint64_t routes : plan.route_counts) {
++        total_routes += routes;
++    }
++    require(total_routes == ids.size());
++    require_throws([&] { llama_moe_plan_waves(ids, 6, 2, 2); });
++    require_throws([] { llama_moe_plan_waves({}, 6, 2, 3); });
++    require_throws([] { llama_moe_plan_waves({6}, 6, 2, 3); });
++}
++
++void test_wave_route_packing() {
++    constexpr uint32_t n_expert_used = 2;
++    constexpr uint32_t n_slots = 2;
++    const std::vector<int32_t> ids = {3, 1, 3, 4, 2, 1, 5, 4};
++    const auto plan = llama_moe_plan_waves(ids, 6, n_slots, 3);
++    std::vector<uint32_t> reconstructed(ids.size());
++
++    for (uint32_t wave = 0; wave < plan.max_waves; ++wave) {
++        std::vector<int32_t> page_table(6, -1);
++        if (wave < plan.waves.size()) {
++            for (size_t slot = 0; slot < plan.waves[wave].size(); ++slot) {
++                page_table[plan.waves[wave][slot]] = (int32_t) slot;
++            }
++        }
++        const auto packed = llama_moe_pack_wave_routes(
++            ids, plan, page_table, n_expert_used, n_slots, wave % 2, wave);
++        require(packed.route_indices.size() == ids.size());
++        require(packed.token_indices.size() == ids.size() / n_expert_used);
++        require(packed.physical_slots.size() == ids.size());
++        require(packed.presence.size() == ids.size());
++
++        for (size_t token = 0; token < packed.token_indices.size(); ++token) {
++            require(packed.token_indices[token] >= 0 &&
++                (size_t) packed.token_indices[token] < ids.size() / n_expert_used);
++            const int32_t bank_offset = (int32_t) ((wave % 2) * n_slots);
++            std::vector<uint8_t> used(n_slots);
++            for (size_t route = 0; route < n_expert_used; ++route) {
++                const size_t packed_index = token * n_expert_used + route;
++                const int32_t physical = packed.physical_slots[packed_index] - bank_offset;
++                require(physical >= 0 && (uint32_t) physical < n_slots && !used[(size_t) physical]);
++                used[(size_t) physical] = 1;
++                if (packed.presence[packed_index] == 1.0f) {
++                    const int32_t original = packed.route_indices[packed_index];
++                    require(original >= 0 && (size_t) original < ids.size());
++                    reconstructed[(size_t) original]++;
++                } else {
++                    require(packed.presence[packed_index] == 0.0f);
++                }
++            }
++        }
++    }
++    require(reconstructed == std::vector<uint32_t>(ids.size(), 1));
++
++    require_throws([&] {
++        llama_moe_pack_wave_routes(ids, plan, std::vector<int32_t>(6, -1),
++            n_expert_used, 1, 0, 0);
++    });
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -122,5 +189,7 @@ int main() {
+     test_ticket_generation_and_refcount();
+     test_failed_plan_is_not_published();
+     test_full_capacity_uses_identity_slots();
++    test_wave_planner_preserves_routes();
++    test_wave_route_packing();
+     return 0;
+ }
+diff --git a/tests/test-moe-scheduler.cpp b/tests/test-moe-scheduler.cpp
+index 41b310bba..e1f33b990 100644
+--- a/tests/test-moe-scheduler.cpp
++++ b/tests/test-moe-scheduler.cpp
+@@ -3,6 +3,7 @@
+ #include "ggml-cpp.h"
+ 
+ #include <cstdlib>
++#include <cstdint>
+ #include <vector>
+ 
+ namespace {
+@@ -15,7 +16,10 @@ void require(bool condition) {
+ 
+ struct callback_state {
+     int calls = 0;
+-    bool fail = false;
++    int fail_wave = -1;
++    int expected_wave_count = 0;
++    bool use_routes = false;
++    std::vector<std::vector<int32_t>> mappings;
+ };
+ 
+ enum ggml_status boundary_callback(
+@@ -24,12 +28,25 @@ enum ggml_status boundary_callback(
+         ggml_tensor * physical_ids,
+         ggml_tensor * page_table,
+         ggml_tensor * logical_ids,
++        ggml_tensor * route_indices,
++        ggml_tensor * token_indices,
++        ggml_tensor * route_presence,
++        ggml_tensor * physical_slots,
++        int32_t wave_index,
++        int32_t wave_count,
+         void * user_data) {
+     auto * state = static_cast<callback_state *>(user_data);
+     require(ids_backend == compute_backend);
+     require(physical_ids != nullptr);
+-
+-    if (state->fail) {
++    require((route_indices != nullptr) == state->use_routes);
++    require((token_indices != nullptr) == state->use_routes);
++    require((route_presence != nullptr) == state->use_routes);
++    require((physical_slots != nullptr) == state->use_routes);
++    require(wave_index == state->calls);
++    require(wave_count == state->expected_wave_count);
++    require(wave_index >= 0 && (size_t) wave_index < state->mappings.size());
++
++    if (wave_index == state->fail_wave) {
+         state->calls++;
+         return GGML_STATUS_FAILED;
+     }
+@@ -38,17 +55,38 @@ enum ggml_status boundary_callback(
+     ggml_backend_tensor_get(logical_ids, ids.data(), 0, ids.size() * sizeof(ids[0]));
+     require(ids == std::vector<int32_t>({3, 1}));
+ 
+-    const std::vector<int32_t> mapping = {2, 3, 0, 1};
++    const auto & mapping = state->mappings[(size_t) wave_index];
++    require(mapping.size() == (size_t) page_table->ne[1]);
+     ggml_backend_tensor_set(page_table, mapping.data(), 0, mapping.size() * sizeof(mapping[0]));
++    if (state->use_routes) {
++        const std::vector<int32_t> routes = {1, 0};
++        const std::vector<int32_t> tokens = {0, 1};
++        const std::vector<float> presence = {1.0f, 0.0f};
++        const std::vector<int32_t> slots = {2, 3};
++        ggml_backend_tensor_set_async(
++            compute_backend, route_indices, routes.data(), 0, routes.size() * sizeof(routes[0]));
++        ggml_backend_tensor_set_async(
++            compute_backend, token_indices, tokens.data(), 0, tokens.size() * sizeof(tokens[0]));
++        ggml_backend_tensor_set_async(
++            compute_backend, route_presence, presence.data(), 0, presence.size() * sizeof(presence[0]));
++        ggml_backend_tensor_set_async(
++            compute_backend, physical_slots, slots.data(), 0, slots.size() * sizeof(slots[0]));
++    }
+     state->calls++;
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+-void run_case(ggml_backend_ptr backend, ggml_backend_ptr fallback = nullptr) {
++void run_case(
++        ggml_backend_ptr backend,
++        const std::vector<std::vector<int32_t>> & mappings,
++        const std::vector<std::vector<int32_t>> & expected,
++        bool use_routes,
++        ggml_backend_ptr fallback = nullptr) {
+     require(backend != nullptr);
++    require(!mappings.empty() && mappings.size() == expected.size());
+ 
+     ggml_init_params params = {
+-        /*.mem_size   =*/ ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(16, false),
++        /*.mem_size   =*/ ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false),
+         /*.mem_buffer =*/ nullptr,
+         /*.no_alloc   =*/ true,
+     };
+@@ -58,14 +96,50 @@ void run_case(ggml_backend_ptr backend, ggml_backend_ptr fallback = nullptr) {
+     ggml_tensor * ids_input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2);
+     ggml_set_input(ids_input);
+     ggml_tensor * logical_ids = ggml_dup(ctx.get(), ids_input);
+-    ggml_tensor * page_table = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 4);
+-    ggml_set_input(page_table);
+-    ggml_tensor * mapped = ggml_get_rows(ctx.get(), page_table, logical_ids);
+-    mapped->flags |= GGML_TENSOR_FLAG_MOE_BOUNDARY;
+-    ggml_set_output(mapped);
+ 
+-    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), 16, false);
+-    ggml_build_forward_expand(graph, mapped);
++    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), 64, false);
++    std::vector<ggml_tensor *> page_tables;
++    std::vector<ggml_tensor *> mapped;
++    std::vector<ggml_tensor *> routed;
++    std::vector<ggml_tensor *> slotted;
++    std::vector<ggml_tensor *> present;
++    ggml_tensor * logical_table = ggml_reshape_2d(ctx.get(), logical_ids, 1, 2);
++    for (size_t wave = 0; wave < mappings.size(); ++wave) {
++        ggml_tensor * page_table = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 4);
++        ggml_set_input(page_table);
++        ggml_tensor * physical_ids = ggml_get_rows(ctx.get(), page_table, logical_ids);
++        ggml_tensor * route_indices = use_routes ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2) : nullptr;
++        ggml_tensor * token_indices = use_routes ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2) : nullptr;
++        ggml_tensor * route_presence = use_routes ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 2) : nullptr;
++        ggml_tensor * physical_slots = use_routes ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2) : nullptr;
++        if (use_routes) {
++            ggml_set_input(route_indices);
++            ggml_set_input(token_indices);
++            ggml_set_input(route_presence);
++            ggml_set_input(physical_slots);
++        }
++        ggml_set_moe_boundary(
++            physical_ids, (int32_t) wave, (int32_t) mappings.size(),
++            route_indices, token_indices, route_presence, physical_slots);
++        ggml_set_output(physical_ids);
++        ggml_build_forward_expand(graph, physical_ids);
++        if (use_routes) {
++            ggml_tensor * route_output = ggml_get_rows(ctx.get(), logical_table, route_indices);
++            ggml_set_output(route_output);
++            ggml_build_forward_expand(graph, route_output);
++            routed.push_back(route_output);
++            ggml_tensor * slot_output = ggml_dup(ctx.get(), physical_slots);
++            ggml_set_output(slot_output);
++            ggml_build_forward_expand(graph, slot_output);
++            slotted.push_back(slot_output);
++            ggml_tensor * presence_output = ggml_dup(ctx.get(), route_presence);
++            ggml_set_output(presence_output);
++            ggml_build_forward_expand(graph, presence_output);
++            present.push_back(presence_output);
++        }
++        page_tables.push_back(page_table);
++        mapped.push_back(physical_ids);
++    }
+ 
+     ggml_backend_t backends[] = {backend.get(), fallback.get()};
+     ggml_backend_buffer_type_t bufts[] = {
+@@ -73,30 +147,83 @@ void run_case(ggml_backend_ptr backend, ggml_backend_ptr fallback = nullptr) {
+         fallback ? ggml_backend_get_default_buffer_type(fallback.get()) : nullptr,
+     };
+     const int n_backends = fallback ? 2 : 1;
+-    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, n_backends, 16, false, false));
++    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, n_backends, 128, false, false));
+     require(sched != nullptr);
+ 
+-    callback_state state;
++    callback_state state = {
++        /*.calls =*/ 0,
++        /*.fail_wave =*/ -1,
++        /*.expected_wave_count =*/ (int) mappings.size(),
++        /*.use_routes =*/ use_routes,
++        /*.mappings =*/ mappings,
++    };
+     ggml_backend_sched_set_moe_callback(sched.get(), boundary_callback, &state);
+     require(ggml_backend_sched_reserve(sched.get(), graph));
+     require(ggml_backend_sched_alloc_graph(sched.get(), graph));
+-    require(ggml_backend_sched_get_n_splits(sched.get()) == 2);
++    require(ggml_backend_sched_get_n_splits(sched.get()) == (int) mappings.size() + 1);
+ 
+     const std::vector<int32_t> ids = {3, 1};
+     const std::vector<int32_t> absent(4, -1);
+     ggml_backend_tensor_set(ids_input, ids.data(), 0, ids.size() * sizeof(ids[0]));
+-    ggml_backend_tensor_set(page_table, absent.data(), 0, absent.size() * sizeof(absent[0]));
++    for (ggml_tensor * page_table : page_tables) {
++        ggml_backend_tensor_set(page_table, absent.data(), 0, absent.size() * sizeof(absent[0]));
++    }
+ 
+     require(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+-    require(state.calls == 1);
++    require(state.calls == (int) mappings.size());
+ 
+-    std::vector<int32_t> result(2);
+-    ggml_backend_tensor_get(mapped, result.data(), 0, result.size() * sizeof(result[0]));
+-    require(result == std::vector<int32_t>({1, 3}));
++    for (size_t wave = 0; wave < mapped.size(); ++wave) {
++        std::vector<int32_t> result(2);
++        ggml_backend_tensor_get(mapped[wave], result.data(), 0, result.size() * sizeof(result[0]));
++        require(result == expected[wave]);
++    }
++    for (ggml_tensor * route_output : routed) {
++        std::vector<int32_t> result(2);
++        ggml_backend_tensor_get(route_output, result.data(), 0, result.size() * sizeof(result[0]));
++        require(result == std::vector<int32_t>({1, 3}));
++    }
++    for (ggml_tensor * slot_output : slotted) {
++        std::vector<int32_t> result(2);
++        ggml_backend_tensor_get(slot_output, result.data(), 0, result.size() * sizeof(result[0]));
++        require(result == std::vector<int32_t>({2, 3}));
++    }
++    for (ggml_tensor * presence_output : present) {
++        std::vector<float> result(2);
++        ggml_backend_tensor_get(presence_output, result.data(), 0, result.size() * sizeof(result[0]));
++        require(result == std::vector<float>({1.0f, 0.0f}));
++    }
+ 
+-    state.fail = true;
++    state.calls = 0;
++    state.fail_wave = mappings.size() == 1 ? 0 : 1;
++    ggml_backend_tensor_set(ids_input, ids.data(), 0, ids.size() * sizeof(ids[0]));
+     require(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_FAILED);
+-    require(state.calls == 2);
++    require(state.calls == state.fail_wave + 1);
++}
++
++void run_backend_cases(ggml_backend_ptr backend, ggml_backend_ptr fallback = nullptr) {
++    run_case(
++        std::move(backend),
++        {{2, 3, 0, 1}},
++        {{1, 3}},
++        false,
++        std::move(fallback));
++}
++
++void run_backend_multi_wave(ggml_backend_ptr backend, ggml_backend_ptr fallback = nullptr) {
++    run_case(
++        std::move(backend),
++        {
++            {2, 3, 0, 1},
++            {0, 2, 3, 1},
++            {0, 0, 0, 0},
++        },
++        {
++            {1, 3},
++            {1, 2},
++            {0, 0},
++        },
++        true,
++        std::move(fallback));
+ }
+ 
+ } // namespace
+@@ -104,11 +231,15 @@ void run_case(ggml_backend_ptr backend, ggml_backend_ptr fallback = nullptr) {
+ int main() {
+     ggml_backend_load_all();
+ 
+-    run_case(ggml_backend_ptr(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)));
++    run_backend_cases(ggml_backend_ptr(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)));
++    run_backend_multi_wave(ggml_backend_ptr(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)));
+ 
+     ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+     if (gpu != nullptr) {
+-        run_case(
++        run_backend_cases(
++            ggml_backend_ptr(ggml_backend_dev_init(gpu, nullptr)),
++            ggml_backend_ptr(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)));
++        run_backend_multi_wave(
+             ggml_backend_ptr(ggml_backend_dev_init(gpu, nullptr)),
+             ggml_backend_ptr(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)));
+     }
+diff --git a/tests/test-moe-static-slots.cpp b/tests/test-moe-static-slots.cpp
+index e4606254a..c83a68e32 100644
+--- a/tests/test-moe-static-slots.cpp
++++ b/tests/test-moe-static-slots.cpp
+@@ -20,12 +20,12 @@ void require(bool condition) {
+ void run_case(ggml_backend_t backend, ggml_backend_dev_t device, ggml_type weight_type) {
+     constexpr int64_t n_in = 256;
+     constexpr int64_t n_out = 16;
+-    constexpr int64_t n_expert = 4;
+-    constexpr int64_t n_expert_used = 2;
+-    constexpr int64_t n_tokens = 3;
++    constexpr int64_t n_expert = 48;
++    constexpr int64_t n_expert_used = 8;
++    constexpr int64_t n_tokens = 21;
+ 
+     ggml_init_params params = {
+-        /*.mem_size   =*/ ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(64, false),
++        /*.mem_size   =*/ ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(256, false),
+         /*.mem_buffer =*/ nullptr,
+         /*.no_alloc   =*/ true,
+     };
+@@ -33,21 +33,71 @@ void run_case(ggml_backend_t backend, ggml_backend_dev_t device, ggml_type weigh
+     require(ctx != nullptr);
+ 
+     ggml_tensor * logical_weights = ggml_new_tensor_3d(ctx.get(), weight_type, n_in, n_out, n_expert);
+-    ggml_tensor * slot_weights = ggml_new_tensor_3d(ctx.get(), weight_type, n_in, n_out, n_expert);
+-    ggml_tensor * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_in, n_expert_used, n_tokens);
++    ggml_tensor * slot_storage = ggml_new_tensor_3d(ctx.get(), weight_type, n_in, n_out, 2 * n_expert);
++    ggml_tensor * slot_weights[2] = {
++        ggml_view_3d(ctx.get(), slot_storage, n_in, n_out, n_expert,
++            slot_storage->nb[1], slot_storage->nb[2], 0),
++        ggml_view_3d(ctx.get(), slot_storage, n_in, n_out, n_expert,
++            slot_storage->nb[1], slot_storage->nb[2], n_expert * slot_storage->nb[2]),
++    };
++    ggml_tensor * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_in, 1, n_tokens);
+     ggml_tensor * logical_ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_expert_used, n_tokens);
++    ggml_tensor * router_weights = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 1, n_expert_used, n_tokens);
+     ggml_tensor * page_table = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, n_expert);
++    ggml_tensor * route_indices[2] = {
++        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_expert_used * n_tokens),
++        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_expert_used * n_tokens),
++    };
++    ggml_tensor * route_presence[2] = {
++        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_expert_used * n_tokens),
++        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_expert_used * n_tokens),
++    };
++    ggml_tensor * token_indices[2] = {
++        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_expert_used * n_tokens),
++        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_expert_used * n_tokens),
++    };
+ 
+     ggml_tensor * ids_flat = ggml_reshape_1d(ctx.get(), logical_ids, n_expert_used * n_tokens);
+     ggml_tensor * slot_ids = ggml_get_rows(ctx.get(), page_table, ids_flat);
+     slot_ids = ggml_reshape_2d(ctx.get(), slot_ids, n_expert_used, n_tokens);
+ 
+     ggml_tensor * reference = ggml_mul_mat_id(ctx.get(), logical_weights, input, logical_ids);
+-    ggml_tensor * slotted = ggml_mul_mat_id(ctx.get(), slot_weights, input, slot_ids);
++    ggml_tensor * weighted_reference = ggml_mul(ctx.get(), reference, router_weights);
++    ggml_tensor * slotted[2] = {
++        ggml_mul_mat_id(ctx.get(), slot_weights[0], input, slot_ids),
++        ggml_mul_mat_id(ctx.get(), slot_weights[1], input, slot_ids),
++    };
++
++    const int64_t route_count = n_expert_used * n_tokens;
++    ggml_tensor * logical_table = ggml_reshape_2d(ctx.get(), logical_ids, 1, route_count);
++    ggml_tensor * input_rows = ggml_reshape_2d(ctx.get(), input, n_in, n_tokens);
++    ggml_tensor * weights_flat = ggml_reshape_2d(ctx.get(), router_weights, 1, route_count);
++    ggml_tensor * scatter_shape = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_out, route_count);
++    ggml_tensor * wave_sum = nullptr;
++    for (int wave = 0; wave < 2; ++wave) {
++        ggml_tensor * wave_logical = ggml_get_rows(ctx.get(), logical_table, route_indices[wave]);
++        wave_logical = ggml_reshape_1d(ctx.get(), wave_logical, route_count);
++        ggml_tensor * wave_ids = ggml_get_rows(ctx.get(), page_table, wave_logical);
++        ggml_tensor * wave_input = ggml_get_rows(ctx.get(), input_rows, token_indices[wave]);
++        wave_input = ggml_reshape_3d(ctx.get(), wave_input, n_in, 1, route_count);
++        ggml_tensor * wave_output = ggml_mul_mat_id(ctx.get(), slot_weights[wave], wave_input, wave_ids);
++        ggml_tensor * wave_weights = ggml_get_rows(ctx.get(), weights_flat, route_indices[wave]);
++        wave_weights = ggml_mul(ctx.get(), wave_weights,
++            ggml_reshape_2d(ctx.get(), route_presence[wave], 1, route_count));
++        wave_weights = ggml_reshape_3d(ctx.get(), wave_weights, 1, 1, route_count);
++        wave_output = ggml_mul(ctx.get(), wave_output, wave_weights);
++        wave_output = ggml_reshape_2d(ctx.get(), wave_output, n_out, route_count);
++        wave_output = ggml_get_rows_back(ctx.get(), wave_output, route_indices[wave], scatter_shape);
++        wave_sum = wave_sum == nullptr ? wave_output : ggml_add(ctx.get(), wave_sum, wave_output);
++    }
++    ggml_tensor * waved = ggml_reshape_3d(ctx.get(), wave_sum, n_out, n_expert_used, n_tokens);
+ 
+-    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), 64, false);
++    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), 256, false);
+     ggml_build_forward_expand(graph, reference);
+-    ggml_build_forward_expand(graph, slotted);
++    ggml_build_forward_expand(graph, weighted_reference);
++    ggml_build_forward_expand(graph, slotted[0]);
++    ggml_build_forward_expand(graph, slotted[1]);
++    ggml_build_forward_expand(graph, waved);
+ 
+     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+     require(buffer != nullptr);
+@@ -71,29 +121,65 @@ void run_case(ggml_backend_t backend, ggml_backend_dev_t device, ggml_type weigh
+         require(quantized == logical_bytes.size());
+     }
+ 
+-    std::vector<uint8_t> slot_bytes(logical_bytes.size());
++    std::vector<uint8_t> slot_bank_bytes(logical_bytes.size());
+     const size_t expert_bytes = logical_bytes.size() / n_expert;
+     for (int64_t physical = 0; physical < n_expert; ++physical) {
+         const int64_t logical = n_expert - 1 - physical;
+         std::copy_n(
+             logical_bytes.data() + logical * expert_bytes,
+             expert_bytes,
+-            slot_bytes.data() + physical * expert_bytes);
++            slot_bank_bytes.data() + physical * expert_bytes);
+     }
++    std::vector<uint8_t> slot_bytes(2 * slot_bank_bytes.size());
++    std::copy(slot_bank_bytes.begin(), slot_bank_bytes.end(), slot_bytes.begin());
++    std::copy(slot_bank_bytes.begin(), slot_bank_bytes.end(), slot_bytes.begin() + slot_bank_bytes.size());
+ 
+-    std::vector<float> input_data((size_t) n_in * n_expert_used * n_tokens);
++    std::vector<float> input_data((size_t) n_in * n_tokens);
+     for (size_t i = 0; i < input_data.size(); ++i) {
+         input_data[i] = 0.02f * (float) ((int) (i % 13) - 6);
+     }
+-    const std::vector<int32_t> logical_id_data = {0, 3, 2, 1, 1, 0};
+-    const std::vector<int32_t> page_data = {3, 2, 1, 0};
+-    const std::vector<int32_t> expected_slot_ids = {3, 0, 1, 2, 2, 3};
++    std::vector<int32_t> logical_id_data((size_t) n_expert_used * n_tokens);
++    for (int64_t token = 0; token < n_tokens; ++token) {
++        for (int64_t route = 0; route < n_expert_used; ++route) {
++            logical_id_data[(size_t) token * n_expert_used + route] =
++                (int32_t) ((11 * token + 5 * route) % n_expert);
++        }
++    }
++    std::vector<float> router_weight_data((size_t) route_count);
++    for (size_t route = 0; route < router_weight_data.size(); ++route) {
++        router_weight_data[route] = 0.01f * (float) (1 + route % n_expert_used);
++    }
++    std::vector<int32_t> page_data(n_expert);
++    for (int64_t logical = 0; logical < n_expert; ++logical) {
++        page_data[(size_t) logical] = (int32_t) (n_expert - 1 - logical);
++    }
++    std::vector<int32_t> expected_slot_ids(logical_id_data.size());
++    for (size_t i = 0; i < logical_id_data.size(); ++i) {
++        expected_slot_ids[i] = page_data[(size_t) logical_id_data[i]];
++    }
++    std::vector<std::vector<int32_t>> route_maps(2, std::vector<int32_t>((size_t) route_count));
++    std::vector<std::vector<int32_t>> token_maps(2, std::vector<int32_t>((size_t) route_count));
++    std::vector<std::vector<float>> route_masks(2, std::vector<float>((size_t) route_count));
++    size_t route_sizes[2] = {0, 0};
++    for (size_t route = 0; route < logical_id_data.size(); ++route) {
++        const int wave = logical_id_data[route] < n_expert / 2 ? 0 : 1;
++        const size_t compact = route_sizes[wave]++;
++        route_maps[wave][compact] = (int32_t) route;
++        token_maps[wave][compact] = (int32_t) (route / n_expert_used);
++        route_masks[wave][compact] = 1.0f;
++    }
+ 
+     ggml_backend_tensor_set(logical_weights, logical_bytes.data(), 0, logical_bytes.size());
+-    ggml_backend_tensor_set(slot_weights, slot_bytes.data(), 0, slot_bytes.size());
++    ggml_backend_tensor_set(slot_storage, slot_bytes.data(), 0, slot_bytes.size());
+     ggml_backend_tensor_set(input, input_data.data(), 0, input_data.size() * sizeof(float));
+     ggml_backend_tensor_set(logical_ids, logical_id_data.data(), 0, logical_id_data.size() * sizeof(int32_t));
++    ggml_backend_tensor_set(router_weights, router_weight_data.data(), 0, router_weight_data.size() * sizeof(float));
+     ggml_backend_tensor_set(page_table, page_data.data(), 0, page_data.size() * sizeof(int32_t));
++    for (int wave = 0; wave < 2; ++wave) {
++        ggml_backend_tensor_set(route_indices[wave], route_maps[wave].data(), 0, route_maps[wave].size() * sizeof(int32_t));
++        ggml_backend_tensor_set(token_indices[wave], token_maps[wave].data(), 0, token_maps[wave].size() * sizeof(int32_t));
++        ggml_backend_tensor_set(route_presence[wave], route_masks[wave].data(), 0, route_masks[wave].size() * sizeof(float));
++    }
+ 
+     require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+ 
+@@ -102,17 +188,31 @@ void run_case(ggml_backend_t backend, ggml_backend_dev_t device, ggml_type weigh
+     require(actual_slot_ids == expected_slot_ids);
+ 
+     std::vector<float> reference_data(ggml_nelements(reference));
+-    std::vector<float> slotted_data(ggml_nelements(slotted));
+     ggml_backend_tensor_get(reference, reference_data.data(), 0, reference_data.size() * sizeof(float));
+-    ggml_backend_tensor_get(slotted, slotted_data.data(), 0, slotted_data.size() * sizeof(float));
+ 
+     float max_abs_error = 0.0f;
++    for (ggml_tensor * bank_result : slotted) {
++        std::vector<float> slotted_data(ggml_nelements(bank_result));
++        ggml_backend_tensor_get(bank_result, slotted_data.data(), 0, slotted_data.size() * sizeof(float));
++        for (size_t i = 0; i < reference_data.size(); ++i) {
++            max_abs_error = std::max(max_abs_error, std::abs(reference_data[i] - slotted_data[i]));
++        }
++    }
++    std::vector<float> weighted_reference_data(ggml_nelements(weighted_reference));
++    ggml_backend_tensor_get(weighted_reference, weighted_reference_data.data(), 0,
++        weighted_reference_data.size() * sizeof(float));
++    std::vector<float> waved_data(ggml_nelements(waved));
++    ggml_backend_tensor_get(waved, waved_data.data(), 0, waved_data.size() * sizeof(float));
++    float wave_max_abs_error = 0.0f;
+     for (size_t i = 0; i < reference_data.size(); ++i) {
+-        max_abs_error = std::max(max_abs_error, std::abs(reference_data[i] - slotted_data[i]));
++        wave_max_abs_error = std::max(
++            wave_max_abs_error, std::abs(weighted_reference_data[i] - waved_data[i]));
+     }
+     require(max_abs_error <= 1e-6f);
+-    std::printf("device=%s type=%s mapped_ids=%zu max_abs_error=%.9g\n",
+-        ggml_backend_dev_name(device), ggml_type_name(weight_type), actual_slot_ids.size(), max_abs_error);
++    require(wave_max_abs_error <= 1e-6f);
++    std::printf("device=%s type=%s mapped_ids=%zu bank_views=2 max_abs_error=%.9g wave_error=%.9g\n",
++        ggml_backend_dev_name(device), ggml_type_name(weight_type), actual_slot_ids.size(),
++        max_abs_error, wave_max_abs_error);
+ }
+ 
+ } // namespace

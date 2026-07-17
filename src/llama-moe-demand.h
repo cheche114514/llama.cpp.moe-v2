@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -55,6 +56,36 @@ struct llama_moe_slot_ticket {
     std::vector<llama_moe_slot_ticket_ref> refs;
 };
 
+struct llama_moe_wave_plan {
+    uint32_t max_waves = 0;
+    std::vector<uint32_t> active_experts;
+    std::vector<std::vector<uint32_t>> waves;
+    std::vector<std::vector<uint32_t>> route_indices;
+    std::vector<uint64_t> route_counts;
+};
+
+struct llama_moe_packed_routes {
+    std::vector<int32_t> route_indices;
+    std::vector<int32_t> token_indices;
+    std::vector<int32_t> physical_slots;
+    std::vector<float> presence;
+};
+
+llama_moe_wave_plan llama_moe_plan_waves(
+        const std::vector<int32_t> & logical_ids,
+        uint32_t n_expert,
+        uint32_t n_slots,
+        uint32_t max_waves);
+
+llama_moe_packed_routes llama_moe_pack_wave_routes(
+        const std::vector<int32_t> & logical_ids,
+        const llama_moe_wave_plan & plan,
+        const std::vector<int32_t> & page_table,
+        uint32_t n_expert_used,
+        uint32_t n_slots,
+        uint32_t bank,
+        uint32_t wave_index);
+
 class llama_moe_lru_slot_cache {
 public:
     llama_moe_lru_slot_cache(uint32_t n_expert, uint32_t n_slots);
@@ -90,6 +121,13 @@ struct llama_moe_demand_metrics {
     uint64_t transfer_tickets = 0;
     uint64_t capacity_failures = 0;
     uint64_t stale_ticket_rejections = 0;
+    uint64_t wave_boundaries = 0;
+    uint64_t expert_waves = 0;
+    uint64_t empty_waves = 0;
+    uint64_t wave_routes = 0;
+    uint64_t wave_active_experts = 0;
+    uint64_t mapping_h2d_bytes = 0;
+    uint32_t max_waves_per_layer = 0;
 };
 
 class llama_moe_demand_runtime {
@@ -115,6 +153,12 @@ public:
             ggml_backend_t compute_backend,
             ggml_tensor * page_table,
             const ggml_tensor * logical_ids,
+            ggml_tensor * route_indices,
+            ggml_tensor * token_indices,
+            ggml_tensor * route_presence,
+            ggml_tensor * physical_slots,
+            int32_t wave_index,
+            int32_t wave_count,
             std::string & error);
 
     llama_moe_demand_metrics metrics() const;
@@ -127,10 +171,18 @@ public:
 
 private:
     struct layer_state {
-        llama_moe_lru_slot_cache cache;
-        std::optional<llama_moe_slot_ticket> pending_ticket;
+        std::array<llama_moe_lru_slot_cache, 2> caches;
+        std::array<std::optional<llama_moe_slot_ticket>, 2> pending_tickets;
+        std::optional<llama_moe_wave_plan> wave_plan;
+        std::vector<int32_t> logical_ids;
 
-        layer_state(uint32_t n_expert, uint32_t n_slots) : cache(n_expert, n_slots) {}
+        layer_state(uint32_t n_expert, uint32_t n_slots) :
+            caches{llama_moe_lru_slot_cache(n_expert, n_slots), llama_moe_lru_slot_cache(n_expert, n_slots)} {}
+    };
+
+    struct layer_bank {
+        uint32_t layer = 0;
+        uint32_t bank = 0;
     };
 
     const llama_moe_store_entry & find_entry(
@@ -148,16 +200,21 @@ private:
             uint32_t layer,
             uint32_t expert,
             uint32_t slot,
+            uint32_t bank,
             llama_moe_expert_kind kind);
 
-    uint32_t find_layer(const ggml_tensor * page_table) const;
+    layer_bank find_layer_bank(const ggml_tensor * page_table) const;
     void ensure_router_staging(size_t size);
+    void ensure_route_staging(size_t route_capacity);
+    void release_pending(layer_state & state, uint32_t bank);
 
     llama_moe_host_ram_store store_;
     ggml_context_ptr ctx_ = nullptr;
     ggml_backend_buffer_ptr buffer_ = nullptr;
     ggml_backend_buffer_ptr router_staging_ = nullptr;
     ggml_backend_buffer_ptr page_table_staging_ = nullptr;
+    ggml_backend_buffer_ptr presence_staging_ = nullptr;
+    ggml_backend_buffer_ptr route_staging_ = nullptr;
     ggml_backend_event_ptr router_event_ = nullptr;
     ggml_backend_event_ptr transfer_event_ = nullptr;
     std::vector<llama_moe_static_slot_layer> layers_;
@@ -165,7 +222,9 @@ private:
     ggml_backend_dev_t device_ = nullptr;
     ggml_backend_buffer_type_t host_buft_ = nullptr;
     size_t router_staging_size_ = 0;
+    size_t route_staging_capacity_ = 0;
     uint32_t n_expert_ = 0;
+    uint32_t n_expert_used_ = 0;
     uint32_t n_slots_ = 0;
     uint64_t next_ticket_id_ = 1;
     mutable std::mutex mutex_;

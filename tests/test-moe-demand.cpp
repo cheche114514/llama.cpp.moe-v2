@@ -114,6 +114,73 @@ void test_full_capacity_uses_identity_slots() {
     require(plan.loads[1].logical_expert == 1 && plan.loads[1].slot == 1);
 }
 
+void test_wave_planner_preserves_routes() {
+    const std::vector<int32_t> ids = {3, 1, 3, 4, 2, 1, 5};
+    const auto plan = llama_moe_plan_waves(ids, 6, 2, 3);
+    require(plan.active_experts == std::vector<uint32_t>({3, 1, 4, 2, 5}));
+    require(plan.waves == std::vector<std::vector<uint32_t>>({{3, 1}, {4, 2}, {5}}));
+    require(plan.route_indices == std::vector<std::vector<uint32_t>>({{0, 1, 2, 5}, {3, 4}, {6}}));
+    require(plan.route_counts == std::vector<uint64_t>({4, 2, 1}));
+
+    uint64_t total_routes = 0;
+    for (uint64_t routes : plan.route_counts) {
+        total_routes += routes;
+    }
+    require(total_routes == ids.size());
+    require_throws([&] { llama_moe_plan_waves(ids, 6, 2, 2); });
+    require_throws([] { llama_moe_plan_waves({}, 6, 2, 3); });
+    require_throws([] { llama_moe_plan_waves({6}, 6, 2, 3); });
+}
+
+void test_wave_route_packing() {
+    constexpr uint32_t n_expert_used = 2;
+    constexpr uint32_t n_slots = 2;
+    const std::vector<int32_t> ids = {3, 1, 3, 4, 2, 1, 5, 4};
+    const auto plan = llama_moe_plan_waves(ids, 6, n_slots, 3);
+    std::vector<uint32_t> reconstructed(ids.size());
+
+    for (uint32_t wave = 0; wave < plan.max_waves; ++wave) {
+        std::vector<int32_t> page_table(6, -1);
+        if (wave < plan.waves.size()) {
+            for (size_t slot = 0; slot < plan.waves[wave].size(); ++slot) {
+                page_table[plan.waves[wave][slot]] = (int32_t) slot;
+            }
+        }
+        const auto packed = llama_moe_pack_wave_routes(
+            ids, plan, page_table, n_expert_used, n_slots, wave % 2, wave);
+        require(packed.route_indices.size() == ids.size());
+        require(packed.token_indices.size() == ids.size() / n_expert_used);
+        require(packed.physical_slots.size() == ids.size());
+        require(packed.presence.size() == ids.size());
+
+        for (size_t token = 0; token < packed.token_indices.size(); ++token) {
+            require(packed.token_indices[token] >= 0 &&
+                (size_t) packed.token_indices[token] < ids.size() / n_expert_used);
+            const int32_t bank_offset = (int32_t) ((wave % 2) * n_slots);
+            std::vector<uint8_t> used(n_slots);
+            for (size_t route = 0; route < n_expert_used; ++route) {
+                const size_t packed_index = token * n_expert_used + route;
+                const int32_t physical = packed.physical_slots[packed_index] - bank_offset;
+                require(physical >= 0 && (uint32_t) physical < n_slots && !used[(size_t) physical]);
+                used[(size_t) physical] = 1;
+                if (packed.presence[packed_index] == 1.0f) {
+                    const int32_t original = packed.route_indices[packed_index];
+                    require(original >= 0 && (size_t) original < ids.size());
+                    reconstructed[(size_t) original]++;
+                } else {
+                    require(packed.presence[packed_index] == 0.0f);
+                }
+            }
+        }
+    }
+    require(reconstructed == std::vector<uint32_t>(ids.size(), 1));
+
+    require_throws([&] {
+        llama_moe_pack_wave_routes(ids, plan, std::vector<int32_t>(6, -1),
+            n_expert_used, 1, 0, 0);
+    });
+}
+
 } // namespace
 
 int main() {
@@ -122,5 +189,7 @@ int main() {
     test_ticket_generation_and_refcount();
     test_failed_plan_is_not_published();
     test_full_capacity_uses_identity_slots();
+    test_wave_planner_preserves_routes();
+    test_wave_route_packing();
     return 0;
 }
