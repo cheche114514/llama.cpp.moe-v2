@@ -674,6 +674,11 @@ struct llama_model {
             ggml_tensor * physical_slots,
             int32_t wave_index,
             int32_t wave_count) const;
+    ggml_status moe_demand_finish(
+            ggml_backend_t compute_backend,
+            ggml_tensor * page_table,
+            int32_t wave_index,
+            bool compute_succeeded) const;
 
     bool has_tensor_overrides() const;
 

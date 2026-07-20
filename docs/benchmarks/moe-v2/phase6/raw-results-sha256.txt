@@ -1,0 +1,3 @@
+d23bae4c233072dd1607ffd6227c13a702377f4c1f48631068d40c66eb237aff  docs/benchmarks/moe-v2/phase6/patched-off-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin
+f481f20d99a3078f928cab12197ec9378fe0009291d89fd4a911aad61b78382b  docs/benchmarks/moe-v2/phase6/demand-overlap-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin
+138910f4adfcfd59774643e0e8305d6a54bc0189593a0639d144a798af4226de  docs/benchmarks/moe-v2/phase6/patched-off-bench.json

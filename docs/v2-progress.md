@@ -59,7 +59,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
 | 3 - static GPU slots and page table | COMPLETE | Build 694/694; CTest 49/49; sanitizers, target static-slot golden, and Patched-off gates passed |
 | 4 - event-ticket LRU demand load | COMPLETE | Build 699/699; CTest 51/51; sanitizers, bounded target golden with misses/evictions, capacity fault, and Patched-off gates passed |
 | 5 - prefill expert waves | COMPLETE | Build 310/310; CTest 51/51; deterministic token-packed waves, sanitizers, 48-slot target golden, and Patched-off gates passed |
-| 6 - asynchronous transfer overlap | NOT STARTED | Phase 5 must pass first |
+| 6 - asynchronous transfer overlap | COMPLETE | Build 699/699; CTest 51/51; event-order and sanitizer gates; target golden; Patched-off parity; Nsight device overlap passed |
 | 7 - credible LRU baseline | NOT STARTED | Phase 6 must pass first |
 | 8 - decode-only EAMC eviction | NOT STARTED | Phases 0-7 must all pass first |
 | 9 - decode-only EAMC prefetch | NOT STARTED | Phase 8 must pass first |
@@ -539,7 +539,7 @@ waves when one router working set exceeds the configured slots per bank. It
 does not add EAMC, predictive prefetch, SSD, or a claim of transfer/compute
 overlap.
 
-The implementation must preserve these invariants:
+The implementation preserves these invariants:
 
 - The exact upstream router top-k IDs and normalized weights remain
   authoritative. Wave planning must not reroute, renormalize, or deduplicate
@@ -620,6 +620,92 @@ Complete commands and raw output are under
 `docs/benchmarks/moe-v2/phase5/`. Phase 5 adds no EAMC, predictive prefetch,
 SSD tier, generic eval callback page faults, `n_ubatch` reduction, or
 backend/device-wide synchronization.
+
+## Phase 6 record
+
+### Scope and invariants
+
+Phase 6 starts from commit
+`1b58c6d5aa8ea1e498b5376309b82b3460d5187a`. It is limited to real
+host-to-device transfer and expert-compute overlap for the Phase 5 double
+buffer. It does not add EAMC, predictive prefetch, SSD, or a Phase 7
+performance claim.
+
+The implementation must preserve these invariants:
+
+- Expert and route-control H2D uses a model/device-owned transfer backend
+  distinct from the scheduler compute backend.
+- Each bank has an explicit transfer-ready event. The compute stream waits on
+  only the event for the bank it is about to consume.
+- Each submitted expert split records a compute-done event for its bank. The
+  transfer stream waits on that event before overwriting the bank on reuse.
+- HostRamStore remains ordinary DRAM. A bounded per-bank pinned staging area
+  owns every asynchronous H2D source until its transfer-ready event completes.
+- Event tickets carry bank generations; stale, duplicated, missing, or
+  out-of-order completion cannot publish or reuse a bank.
+- The router D2H dependency may block the host once per layer boundary, but
+  wave transitions add no backend/device-wide synchronization.
+- Prefill continues to use exact router top-k, grouping, waves, and
+  gather/compute/scatter only. It performs no EAMC query, eviction, corpus
+  update, predictive prefetch, or sidecar write.
+- Slot pressure never changes `n_ubatch`. Disabled mode creates no transfer
+  backend, pinned staging, events, callbacks, or graph splits and must retain
+  Stock behavior and performance.
+
+The gate requires deterministic event-order, stale-generation, transfer-fault,
+and bank-reuse tests; CPU/CUDA scheduler coverage; sanitizers; target-model
+golden logits; unchanged effective `n_ubatch`; Patched-off Stock parity; and a
+real GPU timeline showing next-wave H2D concurrent with current-wave expert
+compute. Enqueue timestamps alone are not accepted as overlap evidence.
+
+### Implemented path
+
+- A second backend instance owned by the model/device provides a CUDA transfer
+  stream. `offload=false` does not construct that backend or the demand runtime.
+- Each of the two 48-slot banks owns transfer-ready and compute-done events.
+  Compute waits only for its selected bank; transfer waits only before reusing
+  a bank whose previous compute was submitted.
+- Per-bank pinned staging keeps asynchronous expert H2D sources alive while
+  HostRamStore remains ordinary DRAM.
+- Transfer tickets enforce
+  `transfer_pending -> transfer_ready -> compute_queued` with bank generations.
+- Route controls are published on the transfer stream. The host waits for the
+  router D2H event only on wave zero rather than synchronizing every wave.
+- After exact router results are available, the current wave callback may
+  enqueue the exact next wave's expert H2D into the other bank. This is
+  deterministic intra-layer wave lookahead, not EAMC, a predicted expert set,
+  or a multi-layer predictive-prefetch queue.
+
+### Completed gates
+
+- Fresh CUDA Release build: `699/699` targets.
+- Dedicated MoE tests: `6/6`; complete main regression: `51/51` in
+  `1494.21 s`.
+- ASan/UBSan tests: `4/4`. Compute Sanitizer reported zero errors and zero
+  leaked bytes for the CUDA scheduler and static-slot tests.
+- Target: `Qwen3.6-35B-A3B-UD-Q4_K_M`, two 48-slot banks, effective
+  `n_ubatch=512`. There were 200 wave boundaries, 200 transfer waits, 200
+  compute tickets, and 198 safe bank reuses after compute-done waits. Capacity,
+  stale-ticket, transfer, and compute-abort failure counts were all zero.
+- Exact next-wave lookahead scheduled 43 waves and `1,785,782,272` expert H2D
+  bytes. Total expert H2D was `6,401,081,344` bytes; bounded pinned staging was
+  `189,136,896` bytes.
+- Target versus Patched-off output kept the exact prompt and token sequence,
+  the same top-1 token ID 271, and passed numeric thresholds with max absolute
+  error `0.383041263`, mean absolute error `0.0578490774`, and RMSE
+  `0.0732805576`.
+- Patched-off measured `5127.557852 tok/s` for pp512 and `157.505353 tok/s`
+  for tg128, respectively `-0.063635%` and `-0.142514%` versus Phase 0 Stock;
+  both pass the 2% gate.
+- The formal 482-token Nsight trace found 23,342 expert H2D intervals on the
+  transfer stream, `14,597,111,152` H2D bytes, `758,443,803 ns` of H2D device
+  time, and `21,566,867 ns` overlapping CUDA kernels. The device-timestamp
+  overlap ratio is `0.028435682` (2.8436%), above the 1% Phase 6 gate.
+
+The target correctness run reported `7.44 tok/s`; it is deliberately not used
+as a Phase 7 performance result. Complete commands, raw outputs, hashes, and
+the derived gate files are under `docs/benchmarks/moe-v2/phase6/`. Phase 7
+remains NOT STARTED.
 
 ## Design corrections applied to the source documents
 

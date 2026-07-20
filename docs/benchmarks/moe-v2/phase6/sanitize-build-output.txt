@@ -1,0 +1,15 @@
+[1/11] Building CXX object tests/CMakeFiles/test-moe-demand.dir/test-moe-demand.cpp.o
+[2/11] Building CXX object src/CMakeFiles/llama.dir/llama-moe-demand.cpp.o
+[3/11] Building CXX object src/CMakeFiles/llama.dir/llama-model.cpp.o
+[4/11] Linking CXX shared library bin/libllama.so.0.0.10000
+[5/11] Creating library symlink bin/libllama.so.0 bin/libllama.so
+[6/11] Linking CXX shared library bin/libllama-common.so.0.0.10000
+[7/11] Creating library symlink bin/libllama-common.so.0 bin/libllama-common.so
+[8/11] Linking CXX executable bin/test-moe-static
+[9/11] Linking CXX executable bin/test-moe-scheduler
+[10/11] Linking CXX executable bin/test-moe-demand
+[11/11] Linking CXX executable bin/test-moe-store
+
+real	1m3.217s
+user	1m22.132s
+sys	0m4.602s

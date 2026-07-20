@@ -1,0 +1,3 @@
+prompt: Explain in one paragraph why overlapping host-to-device transfers with GPU compute can reduce MoE inference latency.
+n_tokens: 21
+token ids: 814, 20139, 303, 799, 13901, 3069, 48142, 3357, 4534, 63393, 29612, 440, 21966, 12204, 628, 7698, 5861, 36, 42903, 37972, 13

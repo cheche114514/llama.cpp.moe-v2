@@ -181,6 +181,31 @@ void test_wave_route_packing() {
     });
 }
 
+void test_bank_pipeline_ordering_and_faults() {
+    llama_moe_bank_pipeline pipeline;
+    const auto first = pipeline.begin(3, 0, 0);
+    require(first.generation == 1 && pipeline.phase(0) == llama_moe_bank_phase::transfer_pending);
+    require_throws([&] { pipeline.begin(4, 0, 1); });
+    require(!pipeline.mark_compute_queued(first));
+    require(pipeline.mark_transfer_ready(first));
+    require_throws([&] { pipeline.begin(4, 0, 1); });
+    require(!pipeline.mark_transfer_ready(first));
+    require(pipeline.mark_compute_queued(first));
+    require(pipeline.has_compute_ticket(0));
+
+    const auto second = pipeline.begin(4, 0, 2);
+    require(second.generation == 2 && second.layer == 4 && second.wave == 2);
+    require(!pipeline.mark_transfer_ready(first));
+    require(pipeline.cancel(second));
+    require(pipeline.phase(0) == llama_moe_bank_phase::idle);
+
+    const auto failed = pipeline.begin(5, 1, 0);
+    require(!pipeline.cancel(first));
+    require(pipeline.cancel(failed));
+    require(pipeline.phase(1) == llama_moe_bank_phase::idle);
+    require_throws([&] { pipeline.begin(6, 2, 0); });
+}
+
 } // namespace
 
 int main() {
@@ -191,5 +216,6 @@ int main() {
     test_full_capacity_uses_identity_slots();
     test_wave_planner_preserves_routes();
     test_wave_route_packing();
+    test_bank_pipeline_ordering_and_faults();
     return 0;
 }

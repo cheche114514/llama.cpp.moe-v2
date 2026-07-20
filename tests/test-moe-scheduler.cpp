@@ -16,6 +16,9 @@ void require(bool condition) {
 
 struct callback_state {
     int calls = 0;
+    int finishes = 0;
+    int aborts = 0;
+    int pending_wave = -1;
     int fail_wave = -1;
     int expected_wave_count = 0;
     bool use_routes = false;
@@ -23,6 +26,7 @@ struct callback_state {
 };
 
 enum ggml_status boundary_callback(
+        enum ggml_backend_sched_moe_stage stage,
         ggml_backend_t ids_backend,
         ggml_backend_t compute_backend,
         ggml_tensor * physical_ids,
@@ -36,6 +40,17 @@ enum ggml_status boundary_callback(
         int32_t wave_count,
         void * user_data) {
     auto * state = static_cast<callback_state *>(user_data);
+    if (stage != GGML_BACKEND_SCHED_MOE_STAGE_PREPARE) {
+        require(state->pending_wave == wave_index);
+        state->pending_wave = -1;
+        if (stage == GGML_BACKEND_SCHED_MOE_STAGE_COMPUTE_QUEUED) {
+            state->finishes++;
+        } else {
+            require(stage == GGML_BACKEND_SCHED_MOE_STAGE_COMPUTE_ABORTED);
+            state->aborts++;
+        }
+        return GGML_STATUS_SUCCESS;
+    }
     require(ids_backend == compute_backend);
     require(physical_ids != nullptr);
     require((route_indices != nullptr) == state->use_routes);
@@ -72,6 +87,7 @@ enum ggml_status boundary_callback(
         ggml_backend_tensor_set_async(
             compute_backend, physical_slots, slots.data(), 0, slots.size() * sizeof(slots[0]));
     }
+    state->pending_wave = wave_index;
     state->calls++;
     return GGML_STATUS_SUCCESS;
 }
@@ -152,6 +168,9 @@ void run_case(
 
     callback_state state = {
         /*.calls =*/ 0,
+        /*.finishes =*/ 0,
+        /*.aborts =*/ 0,
+        /*.pending_wave =*/ -1,
         /*.fail_wave =*/ -1,
         /*.expected_wave_count =*/ (int) mappings.size(),
         /*.use_routes =*/ use_routes,
@@ -171,6 +190,8 @@ void run_case(
 
     require(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
     require(state.calls == (int) mappings.size());
+    require(state.finishes == (int) mappings.size());
+    require(state.aborts == 0 && state.pending_wave == -1);
 
     for (size_t wave = 0; wave < mapped.size(); ++wave) {
         std::vector<int32_t> result(2);
@@ -194,10 +215,15 @@ void run_case(
     }
 
     state.calls = 0;
+    state.finishes = 0;
+    state.aborts = 0;
+    state.pending_wave = -1;
     state.fail_wave = mappings.size() == 1 ? 0 : 1;
     ggml_backend_tensor_set(ids_input, ids.data(), 0, ids.size() * sizeof(ids[0]));
     require(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_FAILED);
     require(state.calls == state.fail_wave + 1);
+    require(state.finishes == state.fail_wave);
+    require(state.aborts == 0 && state.pending_wave == -1);
 }
 
 void run_backend_cases(ggml_backend_ptr backend, ggml_backend_ptr fallback = nullptr) {

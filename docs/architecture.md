@@ -316,11 +316,11 @@ packing and uses the Phase 4 page-table path.
 
 The two slot banks are model/device scoped. Expert storage uses global physical
 IDs across the two banks, while each bank has independent cache generations,
-refcounts, LRU state, and page table. Phase 5 serializes wave publication and
-compute and therefore makes no overlap claim. Graph-local route control
-tensors are output-retained leaves; marking them as application inputs creates
-scheduler copies and can publish the mask to a tensor the expert split does
-not read.
+refcounts, LRU state, and page table. Phase 6 moves expert and route-control
+H2D to a second backend instance for the same device. Graph-local route control
+tensors remain output-retained leaves; marking them as application inputs
+creates scheduler copies and can publish the mask to a tensor the expert split
+does not read.
 
 ### TransferScheduler
 
@@ -334,11 +334,23 @@ Stale speculative tasks can be canceled before starting or deprioritized after
 new router evidence. Demand waits only for its required tickets. A layer never
 uses a full backend or device synchronization as its dependency mechanism.
 
-Phase 4 implements only the synchronous-control, demand-priority subset: one
-router event, one transfer event, bounded pinned router/page-table staging, and
-generation/refcount tickets. It does not claim H2D/compute overlap and has no
-prefetch queue. Phase 6 must introduce separate transfer/compute dependency
-handling and prove overlap with event timelines.
+Phase 6 uses two event directions per physical bank. `transfer-ready` is
+recorded after expert, page-table, presence, and route-control H2D on the
+transfer stream; the compute stream waits on only that bank event. After the
+expert split is submitted, `compute-done` is recorded on the compute stream;
+the transfer stream waits on it before reusing the bank. A generation ticket
+requires `transfer-pending -> transfer-ready -> compute-queued`; stale,
+duplicated, missing, or canceled transitions cannot publish a reusable bank.
+
+HostRamStore stays ordinary DRAM. Expert payloads are copied into dynamically
+sized but slot-capacity-bounded pinned staging for the selected bank. The host
+waits only for that bank's old transfer-ready event before overwriting its
+staging source. This wait does not wait for expert compute: the transfer stream
+separately carries the compute-done dependency. Once the current layer's exact
+router result is known, submitting one wave may enqueue the exact next wave's
+expert H2D into the other bank. This deterministic intra-layer lookahead is
+part of the wave pipeline; it does not predict experts and is not EAMC or the
+future multi-layer prefetch queue introduced only in Phase 9.
 
 ### Metrics
 
@@ -374,8 +386,11 @@ router top-k
 
 The implementation preserves the user's effective `n_ubatch`. Slot pressure is
 resolved by waves, not by setting `n_ubatch` to 1. Phase 5 establishes correct
-wave execution and the double-buffer structure. Phase 6 must provide timeline
-evidence before true H2D/compute overlap is claimed.
+wave execution and the double-buffer structure. Phase 6 supplies the explicit
+cross-stream dependencies; its gate uses a device-side Nsight CUDA trace to
+measure H2D/kernel interval intersections rather than host enqueue timestamps.
+The measured 482-token target trace reached 2.8436% H2D/kernel overlap; Phase 7
+will determine whether that overlap produces a credible cold/warm speedup.
 
 The following operations are forbidden during prefill even when decode EAMC is
 enabled:

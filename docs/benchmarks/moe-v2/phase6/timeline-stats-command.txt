@@ -1,0 +1,1 @@
+/usr/local/cuda-12.4/bin/nsys stats --force-export=true --force-overwrite=true --report cuda_gpu_trace --format csv --output docs/benchmarks/moe-v2/phase6/timeline docs/benchmarks/moe-v2/phase6/timeline.nsys-rep 

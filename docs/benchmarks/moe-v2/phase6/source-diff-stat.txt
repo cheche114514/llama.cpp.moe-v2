@@ -1,0 +1,13 @@
+ docs/architecture.md         |  39 ++--
+ docs/integration-map.md      |  29 ++-
+ docs/v2-progress.md          |  90 ++++++++-
+ ggml/include/ggml-backend.h  |   9 +-
+ ggml/src/ggml-backend.cpp    |  78 +++++---
+ src/llama-context.cpp        |   6 +
+ src/llama-model.cpp          |  33 +++-
+ src/llama-model.h            |   5 +
+ src/llama-moe-demand.cpp     | 452 +++++++++++++++++++++++++++++++++++++------
+ src/llama-moe-demand.h       |  83 +++++++-
+ tests/test-moe-demand.cpp    |  26 +++
+ tests/test-moe-scheduler.cpp |  26 +++
+ 12 files changed, 762 insertions(+), 114 deletions(-)

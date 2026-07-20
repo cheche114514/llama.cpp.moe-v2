@@ -33,6 +33,7 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
 }
 
 static enum ggml_status llama_moe_demand_boundary(
+        enum ggml_backend_sched_moe_stage stage,
         ggml_backend_t ids_backend,
         ggml_backend_t compute_backend,
         ggml_tensor * physical_ids,
@@ -47,6 +48,11 @@ static enum ggml_status llama_moe_demand_boundary(
         void * user_data) {
     (void) physical_ids;
     const auto * model = static_cast<const llama_model *>(user_data);
+    if (stage != GGML_BACKEND_SCHED_MOE_STAGE_PREPARE) {
+        return model->moe_demand_finish(
+            compute_backend, page_table, wave_index,
+            stage == GGML_BACKEND_SCHED_MOE_STAGE_COMPUTE_QUEUED);
+    }
     return model->moe_demand_prepare(
         ids_backend, compute_backend, page_table, logical_ids,
         route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count);

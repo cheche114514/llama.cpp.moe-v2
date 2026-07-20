@@ -1,0 +1,7 @@
+trace=docs/benchmarks/moe-v2/phase6/timeline_cuda_gpu_trace.csv
+transfer_stream=15
+expert_h2d_intervals=23342
+expert_h2d_bytes=14597111152
+expert_h2d_device_time_ns=758443803
+copy_kernel_overlap_ns=21566867
+overlap_ratio=0.028435682

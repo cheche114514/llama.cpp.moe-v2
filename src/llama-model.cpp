@@ -1053,14 +1053,24 @@ llama_model::~llama_model() {
             " capacity_failures=%" PRIu64 " stale_tickets=%" PRIu64
             " wave_boundaries=%" PRIu64 " expert_waves=%" PRIu64 " empty_waves=%" PRIu64
             " wave_routes=%" PRIu64 " wave_active_experts=%" PRIu64
-            " mapping_h2d_bytes=%" PRIu64 " max_waves_per_layer=%u\n",
+            " mapping_h2d_bytes=%" PRIu64 " transfer_waits=%" PRIu64
+            " compute_done_waits=%" PRIu64 " compute_tickets=%" PRIu64
+            " bank_reuses=%" PRIu64 " staging_wait_us=%" PRIu64
+            " pinned_staging_bytes=%" PRIu64 " transfer_failures=%" PRIu64
+            " compute_aborts=%" PRIu64 " lookahead_waves=%" PRIu64
+            " lookahead_h2d_bytes=%" PRIu64 " max_waves_per_layer=%u\n",
             __func__, metrics.router_boundaries, metrics.logical_ids,
             metrics.cache_hits, metrics.cache_misses, metrics.evictions,
             metrics.h2d_bytes, metrics.router_event_wait_us, metrics.transfer_tickets,
             metrics.capacity_failures, metrics.stale_ticket_rejections,
             metrics.wave_boundaries, metrics.expert_waves, metrics.empty_waves,
             metrics.wave_routes, metrics.wave_active_experts,
-            metrics.mapping_h2d_bytes, metrics.max_waves_per_layer);
+            metrics.mapping_h2d_bytes, metrics.transfer_ready_waits,
+            metrics.compute_done_waits, metrics.compute_tickets,
+            metrics.bank_reuses, metrics.staging_wait_us,
+            metrics.pinned_staging_bytes, metrics.transfer_failures,
+            metrics.compute_aborts, metrics.lookahead_waves,
+            metrics.lookahead_h2d_bytes, metrics.max_waves_per_layer);
     }
     for (auto * lora : loras) {
         delete lora;
@@ -1816,7 +1826,7 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
             pimpl->moe_static->host_bytes() / 1024.0 / 1024.0,
             pimpl->moe_static->gpu_bytes() / 1024.0 / 1024.0);
     } else {
-        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_bank=%u banks=2 host=%.2f MiB gpu=%.2f MiB policy=lru-waves\n",
+        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_bank=%u banks=2 host=%.2f MiB gpu=%.2f MiB policy=lru-waves-async\n",
             __func__, pimpl->moe_demand->n_layer(), pimpl->moe_demand->n_expert(),
             pimpl->moe_demand->n_slots(),
             pimpl->moe_demand->host_bytes() / 1024.0 / 1024.0,
@@ -2209,6 +2219,23 @@ ggml_status llama_model::moe_demand_prepare(
     if (!pimpl->moe_demand->prepare(
             ids_backend, compute_backend, page_table, logical_ids,
             route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count, error)) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, error.c_str());
+        return GGML_STATUS_FAILED;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+ggml_status llama_model::moe_demand_finish(
+        ggml_backend_t compute_backend,
+        ggml_tensor * page_table,
+        int32_t wave_index,
+        bool compute_succeeded) const {
+    if (!pimpl->moe_demand) {
+        return GGML_STATUS_FAILED;
+    }
+    std::string error;
+    if (!pimpl->moe_demand->finish(
+            compute_backend, page_table, wave_index, compute_succeeded, error)) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, error.c_str());
         return GGML_STATUS_FAILED;
     }

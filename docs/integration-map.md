@@ -272,7 +272,28 @@ copy while the expert split reads another copy produces zero routed weights.
 The target gate verifies each layer-0 wave and a total normalized weight sum of
 21 for the 21-token prompt.
 
-Phase 5 serializes control publication, expert H2D, and wave compute. Phase 6
-must introduce an explicit transfer backend/stream plus event waits from each
-bank upload to its compute use, and must record a real event timeline before
-claiming overlap.
+## Phase 6 asynchronous transfer integration
+
+| Area | Phase 6 location | Implemented behavior |
+| --- | --- | --- |
+| Scheduler stages | `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend.cpp` | Invokes the MoE callback before submission and again after success/failure so the runtime can fence compute completion |
+| Transfer ownership | `src/llama-moe-demand.{h,cpp}` | Owns a second backend instance for the same model device; disabled mode constructs none |
+| Pinned staging | `src/llama-moe-demand.cpp` | Copies ordinary HostRamStore slices into per-bank pinned buffers bounded by one layer bank's slot capacity |
+| Transfer-ready dependency | `src/llama-moe-demand.cpp` | Records after expert and route-control H2D; the compute backend waits only on the selected bank event |
+| Compute-done dependency | `src/llama-moe-demand.cpp` | Records after expert split submission; the transfer backend waits before overwriting a reused bank |
+| Exact wave lookahead | `src/llama-moe-demand.cpp` | After exact current-layer router IDs are available, enqueues the next known wave into the other bank; this is deterministic double buffering, not predictive prefetch |
+| Generation state machine | `src/llama-moe-demand.{h,cpp}`, `tests/test-moe-demand.cpp` | Rejects stale, duplicated, canceled, missing, and out-of-order transfer/compute tickets |
+| Scheduler tests | `tests/test-moe-scheduler.cpp` | Verifies prepare/post-submit order on CPU and CUDA and prevents failed prepare from publishing completion |
+| Device timeline | `scripts/moe-v2/phase6-timeline*.sh` | Captures Nsight CUDA memcpy/kernel intervals and derives overlap from device timestamps |
+
+Graph-local controls remain output-retained leaves. Phase 6 publishes them
+asynchronously from the same transfer stream as expert payloads, then includes
+them in the bank's transfer-ready dependency. The router ID D2H event is waited
+only on wave zero. Bank staging reuse waits on a transfer event, never a whole
+backend or device synchronization.
+
+The exact next-wave upload is fully determined by the current layer's router
+output. It does not predict a future expert set and does not cross layer
+boundaries. Phase 6 adds no EAMC, predictive multi-layer prefetch, SSD tier,
+request corpus, or `n_ubatch` change. Credible cold/warm LRU performance
+measurement remains Phase 7.

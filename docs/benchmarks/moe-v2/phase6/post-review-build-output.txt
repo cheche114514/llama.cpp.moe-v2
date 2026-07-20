@@ -1,0 +1,113 @@
+[1/110] Provisioning UI assets
+-- UI: HF stamp 'b10000' matches version, skipping HF fetch
+-- UI: gzip compression applied (/workspace/build-phase6/tools/ui/dist/_gzip)
+[2/107] Building CXX object src/CMakeFiles/llama.dir/llama-moe-demand.cpp.o
+[3/107] Linking CXX shared library bin/libllama.so.0.0.10000
+[4/107] Creating library symlink bin/libllama.so.0 bin/libllama.so
+[5/107] Linking C executable bin/test-c
+[6/107] Linking CXX executable bin/llama-simple
+[7/107] Linking CXX executable bin/llama-moe-repack
+[8/107] Linking CXX executable bin/llama-simple-chat
+[9/107] Linking CXX shared library bin/libmtmd.so.0.0.10000
+[10/107] Creating library symlink bin/libmtmd.so.0 bin/libmtmd.so
+[11/107] Linking CXX shared library bin/libllama-common.so.0.0.10000
+[12/107] Creating library symlink bin/libllama-common.so.0 bin/libllama-common.so
+[13/107] Linking CXX executable bin/test-moe-static-slots
+[14/107] Linking CXX executable bin/test-moe-store
+[15/107] Linking CXX executable bin/test-sampling
+[16/107] Linking CXX executable bin/test-moe-scheduler
+[17/107] Linking CXX executable bin/test-grammar-parser
+[18/107] Linking CXX executable bin/test-llama-grammar
+[19/107] Linking CXX executable bin/test-moe-static
+[20/107] Linking CXX executable bin/test-moe-demand
+[21/107] Linking CXX executable bin/test-moe-telemetry
+[22/107] Linking CXX executable bin/test-chat
+[23/107] Linking CXX executable bin/test-gbnf-validator
+[24/107] Linking CXX executable bin/test-tokenizer-1-spm
+[25/107] Linking CXX executable bin/test-tokenizer-0
+[26/107] Linking CXX executable bin/test-grammar-integration
+[27/107] Linking CXX executable bin/test-reasoning-budget
+[28/107] Linking CXX executable bin/test-chat-auto-parser
+[29/107] Linking CXX executable bin/test-tokenizer-1-bpe
+[30/107] Linking CXX executable bin/test-json-schema-to-grammar
+[31/107] Linking CXX executable bin/test-llama-archs
+[32/107] Linking CXX executable bin/test-chat-template
+[33/107] Linking CXX executable bin/test-chat-peg-parser
+[34/107] Linking CXX executable bin/test-batch-alloc
+[35/107] Linking CXX executable bin/test-jinja
+[36/107] Linking CXX executable bin/test-quantize-stats
+[37/107] Linking CXX executable bin/test-barrier
+[38/107] Linking CXX executable bin/test-opt
+[39/107] Linking CXX executable bin/test-model-load-cancel
+[40/107] Linking CXX executable bin/test-quantize-perf
+[41/107] Linking CXX executable bin/test-autorelease
+[42/107] Linking CXX executable bin/test-log
+[43/107] Linking CXX executable bin/test-rope
+[44/107] Linking CXX executable bin/test-quantize-fns
+[45/107] Linking CXX executable bin/test-alloc
+[46/107] Linking CXX executable bin/test-backend-ops
+[47/107] Linking CXX executable bin/test-col2im-1d
+[48/107] Linking CXX executable bin/test-thread-safety
+[49/107] Linking CXX executable bin/test-arg-parser
+[50/107] Linking CXX executable bin/test-state-restore-fragmented
+[51/107] Linking CXX executable bin/test-gguf
+[52/107] Linking CXX executable bin/test-recurrent-state-rollback
+[53/107] Linking CXX executable bin/test-peg-parser
+[54/107] Linking CXX executable bin/test-backend-sampler
+[55/107] Linking CXX executable bin/test-mtmd-c-api
+[56/107] Linking CXX executable bin/test-quant-type-selection
+[57/107] Linking CXX executable bin/test-save-load-state
+[58/107] Linking CXX executable bin/llama-batched
+[59/107] Linking CXX executable bin/test-gguf-model-data
+[60/107] Linking CXX executable bin/test-export-graph-ops
+[61/107] Linking CXX executable bin/llama-eval-callback
+[62/107] Linking CXX executable bin/llama-debug
+[63/107] Linking CXX executable bin/llama-embedding
+[64/107] Linking CXX executable bin/llama-finetune
+[65/107] Linking CXX executable bin/llama-idle
+[66/107] Linking CXX executable bin/llama-vdot
+[67/107] Linking CXX executable bin/llama-lookahead
+[68/107] Linking CXX executable bin/llama-q8dot
+[69/107] Linking CXX executable bin/llama-lookup
+[70/107] Linking CXX shared library bin/libllama-batched-bench-impl.so
+[71/107] Linking CXX executable bin/llama-lookup-create
+[72/107] Linking CXX executable bin/llama-lookup-merge
+[73/107] Linking CXX executable bin/llama-lookup-stats
+[74/107] Linking CXX executable bin/llama-parallel
+[75/107] Linking CXX executable bin/llama-passkey
+[76/107] Linking CXX executable bin/llama-retrieval
+[77/107] Linking CXX executable bin/llama-convert-llama2c-to-ggml
+[78/107] Linking CXX executable bin/llama-gen-docs
+[79/107] Linking CXX executable bin/llama-speculative
+[80/107] Linking CXX executable bin/llama-speculative-simple
+[81/107] Linking CXX executable bin/llama-diffusion-cli
+[82/107] Linking CXX shared library bin/libllama-bench-impl.so
+[83/107] Linking CXX executable bin/llama-gguf-split
+[84/107] Linking CXX shared library bin/libllama-completion-impl.so
+[85/107] Linking CXX executable bin/llama-imatrix
+[86/107] Linking CXX shared library bin/libllama-quantize-impl.so
+[87/107] Linking CXX shared library bin/libllama-perplexity-impl.so
+[88/107] Linking CXX executable bin/llama-results
+[89/107] Linking CXX executable bin/llama-mtmd-debug
+[90/107] Linking CXX executable bin/llama-export-lora
+[91/107] Linking CXX shared library bin/libllama-fit-params-impl.so
+[92/107] Linking CXX executable bin/llama-tokenize
+[93/107] Linking CXX executable bin/llama-debug-template-parser
+[94/107] Linking CXX executable bin/llama-batched-bench
+[95/107] Linking CXX executable bin/llama-template-analysis
+[96/107] Linking CXX executable bin/llama-mtmd-cli
+[97/107] Linking CXX executable bin/llama-tts
+[98/107] Linking CXX shared library bin/libllama-server-impl.so
+[99/107] Linking CXX executable bin/llama-cvector-generator
+[100/107] Linking CXX executable bin/llama-completion
+[101/107] Linking CXX executable bin/llama-bench
+[102/107] Linking CXX executable bin/llama-quantize
+[103/107] Linking CXX executable bin/llama-perplexity
+[104/107] Linking CXX shared library bin/libllama-cli-impl.so
+[105/107] Linking CXX executable bin/llama-fit-params
+[106/107] Linking CXX executable bin/llama-server
+[107/107] Linking CXX executable bin/llama-cli
+
+real	0m3.843s
+user	0m15.293s
+sys	0m5.387s

@@ -1,0 +1,7 @@
+Generating SQLite file docs/benchmarks/moe-v2/phase6/timeline.sqlite from docs/benchmarks/moe-v2/phase6/timeline.nsys-rep
+Processing [docs/benchmarks/moe-v2/phase6/timeline.sqlite] with [/usr/local/cuda-12.4/nsight-systems-2023.4.4/host-linux-x64/reports/cuda_gpu_trace.py] to [docs/benchmarks/moe-v2/phase6/timeline_cuda_gpu_trace.csv]... PROCESSED
+
+
+real	0m2.622s
+user	0m2.331s
+sys	0m0.249s

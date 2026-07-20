@@ -1,0 +1,27 @@
+Generic eval callback additions:
+
+n_ubatch assignments:
+
+Added per-layer backend/device-wide synchronize:
+
+Event dependency sites:
+src/llama-moe-demand.h:156:    uint64_t router_event_wait_us = 0;
+src/llama-moe-demand.cpp:618:            ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
+src/llama-moe-demand.cpp:694:            ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
+src/llama-moe-demand.cpp:702:            ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
+src/llama-moe-demand.cpp:708:            ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[bank].get());
+src/llama-moe-demand.cpp:719:            ggml_backend_event_record(router_event_.get(), ids_backend);
+src/llama-moe-demand.cpp:720:            ggml_backend_event_synchronize(router_event_.get());
+src/llama-moe-demand.cpp:722:            metrics_.router_event_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+src/llama-moe-demand.cpp:900:        ggml_backend_event_record(transfer_ready_events_[bank].get(), transfer_backend_.get());
+src/llama-moe-demand.cpp:904:        ggml_backend_event_wait(compute_backend, transfer_ready_events_[bank].get());
+src/llama-moe-demand.cpp:934:                ggml_backend_event_synchronize(transfer_ready_events_[next_bank].get());
+src/llama-moe-demand.cpp:938:                ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[next_bank].get());
+src/llama-moe-demand.cpp:955:            ggml_backend_event_record(transfer_ready_events_[next_bank].get(), transfer_backend_.get());
+src/llama-moe-demand.cpp:972:            ggml_backend_event_record(transfer_ready_events_[it->bank].get(), transfer_backend_.get());
+src/llama-moe-demand.cpp:973:            ggml_backend_event_synchronize(transfer_ready_events_[it->bank].get());
+src/llama-moe-demand.cpp:1007:        ggml_backend_event_record(compute_done_events_[location.bank].get(), compute_backend);
+
+EAMC/predictive prefetch/SSD:
+
+Mutable process-global runtime:

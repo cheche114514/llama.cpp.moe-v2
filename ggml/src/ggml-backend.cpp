@@ -1679,8 +1679,35 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         // Invoke the dedicated MoE boundary after split inputs have reached the
-        // compute backend. This lets the callback publish page/route tensors
-        // without a later scheduler copy overwriting them.
+        // compute backend. The post-submit stage lets a bounded runtime fence
+        // bank reuse without synchronizing the compute backend on the host.
+        struct ggml_tensor * moe_boundary = nullptr;
+        struct ggml_tensor * moe_page_table = nullptr;
+        struct ggml_tensor * moe_logical_ids = nullptr;
+        struct ggml_tensor * moe_route_indices = nullptr;
+        struct ggml_tensor * moe_token_indices = nullptr;
+        struct ggml_tensor * moe_route_presence = nullptr;
+        struct ggml_tensor * moe_physical_slots = nullptr;
+        ggml_backend_t moe_ids_backend = nullptr;
+        auto invoke_moe = [&](enum ggml_backend_sched_moe_stage stage) {
+            if (moe_boundary == nullptr) {
+                return GGML_STATUS_SUCCESS;
+            }
+            return sched->callback_moe(
+                stage,
+                moe_ids_backend,
+                split_backend,
+                moe_boundary,
+                moe_page_table,
+                moe_logical_ids,
+                moe_route_indices,
+                moe_token_indices,
+                moe_route_presence,
+                moe_physical_slots,
+                ggml_get_moe_boundary_wave_index(moe_boundary),
+                ggml_get_moe_boundary_wave_count(moe_boundary),
+                sched->callback_moe_user_data);
+        };
         if (sched->callback_moe && split->graph.n_nodes > 0) {
             struct ggml_tensor * boundary = split->graph.nodes[0];
             if ((boundary->flags & GGML_TENSOR_FLAG_MOE_BOUNDARY) != 0) {
@@ -1702,30 +1729,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     physical_slots = physical_slots_copy ? physical_slots_copy : physical_slots;
                 }
                 ggml_backend_t ids_backend = ggml_backend_sched_get_tensor_backend(sched, logical_ids);
-                enum ggml_status ec = sched->callback_moe(
-                    ids_backend,
-                    split_backend,
-                    boundary,
-                    page_table,
-                    logical_ids,
-                    route_indices,
-                    token_indices,
-                    route_presence,
-                    physical_slots,
-                    ggml_get_moe_boundary_wave_index(boundary),
-                    ggml_get_moe_boundary_wave_count(boundary),
-                    sched->callback_moe_user_data);
+                moe_boundary = boundary;
+                moe_page_table = page_table;
+                moe_logical_ids = logical_ids;
+                moe_route_indices = route_indices;
+                moe_token_indices = token_indices;
+                moe_route_presence = route_presence;
+                moe_physical_slots = physical_slots;
+                moe_ids_backend = ids_backend;
+                enum ggml_status ec = invoke_moe(GGML_BACKEND_SCHED_MOE_STAGE_PREPARE);
                 if (ec != GGML_STATUS_SUCCESS) {
                     return ec;
                 }
             }
         }
 
+        enum ggml_status split_status = GGML_STATUS_SUCCESS;
         if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
-            if (ec != GGML_STATUS_SUCCESS) {
-                return ec;
-            }
+            split_status = ggml_backend_graph_compute_async(split_backend, &split->graph);
         } else {
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
@@ -1744,9 +1765,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
 
-                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
-                if (ec != GGML_STATUS_SUCCESS) {
-                    return ec;
+                split_status = ggml_backend_graph_compute_async(split_backend, &gv);
+                if (split_status != GGML_STATUS_SUCCESS) {
+                    break;
                 }
 
                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
@@ -1758,6 +1779,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 j0 = j1;
             }
+        }
+
+        if (moe_boundary != nullptr) {
+            const auto stage = split_status == GGML_STATUS_SUCCESS ?
+                GGML_BACKEND_SCHED_MOE_STAGE_COMPUTE_QUEUED :
+                GGML_BACKEND_SCHED_MOE_STAGE_COMPUTE_ABORTED;
+            const enum ggml_status callback_status = invoke_moe(stage);
+            if (split_status == GGML_STATUS_SUCCESS && callback_status != GGML_STATUS_SUCCESS) {
+                return callback_status;
+            }
+        }
+        if (split_status != GGML_STATUS_SUCCESS) {
+            return split_status;
         }
 
         // record the event of this copy

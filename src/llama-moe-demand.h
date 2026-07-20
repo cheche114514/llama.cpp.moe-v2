@@ -71,6 +71,42 @@ struct llama_moe_packed_routes {
     std::vector<float> presence;
 };
 
+enum class llama_moe_bank_phase : uint8_t {
+    idle,
+    transfer_pending,
+    transfer_ready,
+    compute_queued,
+};
+
+struct llama_moe_bank_ticket {
+    uint64_t generation = 0;
+    uint32_t layer = 0;
+    uint32_t bank = 0;
+    int32_t wave = 0;
+};
+
+class llama_moe_bank_pipeline {
+public:
+    llama_moe_bank_ticket begin(uint32_t layer, uint32_t bank, int32_t wave);
+    bool mark_transfer_ready(const llama_moe_bank_ticket & ticket);
+    bool mark_compute_queued(const llama_moe_bank_ticket & ticket);
+    bool cancel(const llama_moe_bank_ticket & ticket);
+
+    bool has_compute_ticket(uint32_t bank) const;
+    llama_moe_bank_ticket current(uint32_t bank) const;
+    llama_moe_bank_phase phase(uint32_t bank) const;
+
+private:
+    struct bank_state {
+        llama_moe_bank_ticket ticket;
+        llama_moe_bank_phase phase = llama_moe_bank_phase::idle;
+    };
+
+    bool matches(const llama_moe_bank_ticket & ticket, llama_moe_bank_phase expected) const;
+
+    std::array<bank_state, 2> banks_;
+};
+
 llama_moe_wave_plan llama_moe_plan_waves(
         const std::vector<int32_t> & logical_ids,
         uint32_t n_expert,
@@ -127,6 +163,16 @@ struct llama_moe_demand_metrics {
     uint64_t wave_routes = 0;
     uint64_t wave_active_experts = 0;
     uint64_t mapping_h2d_bytes = 0;
+    uint64_t transfer_ready_waits = 0;
+    uint64_t compute_done_waits = 0;
+    uint64_t compute_tickets = 0;
+    uint64_t bank_reuses = 0;
+    uint64_t staging_wait_us = 0;
+    uint64_t pinned_staging_bytes = 0;
+    uint64_t transfer_failures = 0;
+    uint64_t compute_aborts = 0;
+    uint64_t lookahead_waves = 0;
+    uint64_t lookahead_h2d_bytes = 0;
     uint32_t max_waves_per_layer = 0;
 };
 
@@ -161,6 +207,13 @@ public:
             int32_t wave_count,
             std::string & error);
 
+    bool finish(
+            ggml_backend_t compute_backend,
+            ggml_tensor * page_table,
+            int32_t wave_index,
+            bool compute_succeeded,
+            std::string & error);
+
     llama_moe_demand_metrics metrics() const;
 
     uint32_t n_layer() const;
@@ -171,8 +224,14 @@ public:
 
 private:
     struct layer_state {
+        struct staged_wave {
+            int32_t wave = -1;
+            llama_moe_slot_plan plan;
+        };
+
         std::array<llama_moe_lru_slot_cache, 2> caches;
         std::array<std::optional<llama_moe_slot_ticket>, 2> pending_tickets;
+        std::array<std::optional<staged_wave>, 2> staged_waves;
         std::optional<llama_moe_wave_plan> wave_plan;
         std::vector<int32_t> logical_ids;
 
@@ -201,32 +260,42 @@ private:
             uint32_t expert,
             uint32_t slot,
             uint32_t bank,
-            llama_moe_expert_kind kind);
+            llama_moe_expert_kind kind,
+            uint8_t * staging,
+            size_t staging_size,
+            size_t & staging_offset);
 
     layer_bank find_layer_bank(const ggml_tensor * page_table) const;
     void ensure_router_staging(size_t size);
-    void ensure_route_staging(size_t route_capacity);
+    void ensure_route_staging(uint32_t bank, size_t route_capacity);
+    void ensure_transfer_staging(uint32_t bank, size_t size);
     void release_pending(layer_state & state, uint32_t bank);
 
     llama_moe_host_ram_store store_;
     ggml_context_ptr ctx_ = nullptr;
     ggml_backend_buffer_ptr buffer_ = nullptr;
+    ggml_backend_ptr transfer_backend_ = nullptr;
     ggml_backend_buffer_ptr router_staging_ = nullptr;
-    ggml_backend_buffer_ptr page_table_staging_ = nullptr;
-    ggml_backend_buffer_ptr presence_staging_ = nullptr;
-    ggml_backend_buffer_ptr route_staging_ = nullptr;
+    std::array<ggml_backend_buffer_ptr, 2> page_table_staging_;
+    std::array<ggml_backend_buffer_ptr, 2> presence_staging_;
+    std::array<ggml_backend_buffer_ptr, 2> route_staging_;
+    std::array<ggml_backend_buffer_ptr, 2> transfer_staging_;
     ggml_backend_event_ptr router_event_ = nullptr;
-    ggml_backend_event_ptr transfer_event_ = nullptr;
+    std::array<ggml_backend_event_ptr, 2> transfer_ready_events_;
+    std::array<ggml_backend_event_ptr, 2> compute_done_events_;
     std::vector<llama_moe_static_slot_layer> layers_;
     std::vector<layer_state> states_;
     ggml_backend_dev_t device_ = nullptr;
     ggml_backend_buffer_type_t host_buft_ = nullptr;
     size_t router_staging_size_ = 0;
-    size_t route_staging_capacity_ = 0;
+    std::array<size_t, 2> route_staging_capacity_ = {};
+    std::array<size_t, 2> transfer_staging_size_ = {};
+    size_t max_transfer_staging_size_ = 0;
     uint32_t n_expert_ = 0;
     uint32_t n_expert_used_ = 0;
     uint32_t n_slots_ = 0;
     uint64_t next_ticket_id_ = 1;
+    llama_moe_bank_pipeline bank_pipeline_;
     mutable std::mutex mutex_;
     llama_moe_demand_metrics metrics_;
 };

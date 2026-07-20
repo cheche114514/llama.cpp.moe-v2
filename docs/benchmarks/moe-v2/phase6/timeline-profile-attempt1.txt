@@ -1,0 +1,8 @@
+option is ambiguous and matches 'capture-range-end', 'command-file', 'cpu-core-events', 'cpuctxsw', 'cuda-flush-interval', 'cuda-graph-trace', 'cuda-memory-usage', 'cuda-um-cpu-page-faults', 'cuda-um-gpu-page-faults', 'cudabacktrace', 'cupti-activities', 'disable-cupti-callback-handlers', 'duration-frames', 'event-sample', 'event-sampling-frequency', 'event-sampling-interval', 'export', 'flush-on-cudaprofilerstop', 'force-start-capture-range', 'ftrace', 'ftrace-keep-user-config', 'gpu-metrics-device', 'gpu-metrics-frequency', 'gpu-metrics-set', 'gpu-video-device', 'gpuctxsw', 'hotkey-capture', 'ib-switch-congestion-device', 'ib-switch-congestion-nic-device', 'ib-switch-congestion-percent', 'ib-switch-congestion-threshold-high', 'ib-switch-metrics-device', 'kill', 'mpi-impl', 'nic-metrics', 'nvtx-domain-exclude', 'nvtx-domain-include', 'opengl-annotations', 'opengl-gpu-workload', 'os-events', 'osrt-backtrace-stack-size', 'osrt-backtrace-threshold', 'osrt-threshold', 'python-backtrace', 'python-nvtx-annotations', 'python-sampling', 'python-sampling-frequency', 'resolve-symbols', 'run-as', 'samples-per-backtrace', 'sampling-period', 'session-new', 'skip-postprocess', 'start-frame-index', 'stats', 'trace-fork-before-exec', 'use-agent-api', 'utilities-application-parameters', 'vulkan-annotations', 'vulkan-gpu-workload', and 'wait'
+
+usage: nsys profile [<args>] [application] [<application args>]
+Try 'nsys profile --help' for more information.
+
+real	0m0.128s
+user	0m0.033s
+sys	0m0.050s

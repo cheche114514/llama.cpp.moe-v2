@@ -51,6 +51,77 @@ bool records_match(
 
 } // namespace
 
+llama_moe_bank_ticket llama_moe_bank_pipeline::begin(uint32_t layer, uint32_t bank, int32_t wave) {
+    if (bank >= banks_.size() || wave < 0) {
+        throw std::invalid_argument("invalid MoE bank transfer ticket");
+    }
+    auto & state = banks_[bank];
+    if (state.phase != llama_moe_bank_phase::idle && state.phase != llama_moe_bank_phase::compute_queued) {
+        throw std::runtime_error("MoE bank reused before its compute ticket was queued");
+    }
+    state.ticket = {state.ticket.generation + 1, layer, bank, wave};
+    state.phase = llama_moe_bank_phase::transfer_pending;
+    return state.ticket;
+}
+
+bool llama_moe_bank_pipeline::mark_transfer_ready(const llama_moe_bank_ticket & ticket) {
+    if (!matches(ticket, llama_moe_bank_phase::transfer_pending)) {
+        return false;
+    }
+    banks_[ticket.bank].phase = llama_moe_bank_phase::transfer_ready;
+    return true;
+}
+
+bool llama_moe_bank_pipeline::mark_compute_queued(const llama_moe_bank_ticket & ticket) {
+    if (!matches(ticket, llama_moe_bank_phase::transfer_ready)) {
+        return false;
+    }
+    banks_[ticket.bank].phase = llama_moe_bank_phase::compute_queued;
+    return true;
+}
+
+bool llama_moe_bank_pipeline::cancel(const llama_moe_bank_ticket & ticket) {
+    if (ticket.bank >= banks_.size()) {
+        return false;
+    }
+    auto & state = banks_[ticket.bank];
+    if (state.ticket.generation != ticket.generation || state.ticket.layer != ticket.layer ||
+            state.ticket.wave != ticket.wave || state.phase == llama_moe_bank_phase::compute_queued) {
+        return false;
+    }
+    state.phase = llama_moe_bank_phase::idle;
+    return true;
+}
+
+bool llama_moe_bank_pipeline::has_compute_ticket(uint32_t bank) const {
+    return bank < banks_.size() && banks_[bank].phase == llama_moe_bank_phase::compute_queued;
+}
+
+llama_moe_bank_ticket llama_moe_bank_pipeline::current(uint32_t bank) const {
+    if (bank >= banks_.size()) {
+        throw std::out_of_range("MoE bank is out of range");
+    }
+    return banks_[bank].ticket;
+}
+
+llama_moe_bank_phase llama_moe_bank_pipeline::phase(uint32_t bank) const {
+    if (bank >= banks_.size()) {
+        throw std::out_of_range("MoE bank is out of range");
+    }
+    return banks_[bank].phase;
+}
+
+bool llama_moe_bank_pipeline::matches(
+        const llama_moe_bank_ticket & ticket,
+        llama_moe_bank_phase expected) const {
+    if (ticket.bank >= banks_.size()) {
+        return false;
+    }
+    const auto & state = banks_[ticket.bank];
+    return state.phase == expected && state.ticket.generation == ticket.generation &&
+        state.ticket.layer == ticket.layer && state.ticket.bank == ticket.bank && state.ticket.wave == ticket.wave;
+}
+
 llama_moe_wave_plan llama_moe_plan_waves(
         const std::vector<int32_t> & logical_ids,
         uint32_t n_expert,
@@ -431,10 +502,18 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
     if (host_buft_ == nullptr) {
         throw std::runtime_error("Phase 4 demand MoE slots require pinned host staging support");
     }
+    transfer_backend_.reset(ggml_backend_dev_init(device, nullptr));
+    if (!transfer_backend_ || ggml_backend_get_device(transfer_backend_.get()) != device) {
+        throw std::runtime_error("Phase 6 demand MoE slots require a separate transfer backend");
+    }
     router_event_.reset(ggml_backend_event_new(device));
-    transfer_event_.reset(ggml_backend_event_new(device));
-    if (!router_event_ || !transfer_event_) {
-        throw std::runtime_error("Phase 4 demand MoE slots require backend event support");
+    for (uint32_t bank = 0; bank < 2; ++bank) {
+        transfer_ready_events_[bank].reset(ggml_backend_event_new(device));
+        compute_done_events_[bank].reset(ggml_backend_event_new(device));
+    }
+    if (!router_event_ || !transfer_ready_events_[0] || !transfer_ready_events_[1] ||
+            !compute_done_events_[0] || !compute_done_events_[1]) {
+        throw std::runtime_error("Phase 6 demand MoE slots require per-bank backend events");
     }
 
     const size_t n_tensors = sources.size() * 8 + 1;
@@ -457,6 +536,30 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
             throw std::runtime_error("invalid demand MoE expert group");
         }
         validate_tensor_group(source, il);
+
+        size_t layer_staging_size = 0;
+        for (uint32_t expert = 0; expert < n_expert; ++expert) {
+            size_t expert_size = 0;
+            auto add_expert_size = [&](llama_moe_expert_kind kind) {
+                const uint64_t length = find_entry(il, expert, kind).length;
+                if (length > std::numeric_limits<size_t>::max() - expert_size) {
+                    throw std::runtime_error("demand MoE expert staging size overflow");
+                }
+                expert_size += (size_t) length;
+            };
+            add_expert_size(llama_moe_expert_kind::down);
+            if (source.gate_up != nullptr) {
+                add_expert_size(llama_moe_expert_kind::gate_up);
+            } else {
+                add_expert_size(llama_moe_expert_kind::gate);
+                add_expert_size(llama_moe_expert_kind::up);
+            }
+            layer_staging_size = std::max(layer_staging_size, expert_size);
+        }
+        if (layer_staging_size > std::numeric_limits<size_t>::max() / n_slots) {
+            throw std::runtime_error("demand MoE pinned staging size overflow");
+        }
+        max_transfer_staging_size_ = std::max(max_transfer_staging_size_, layer_staging_size * n_slots);
 
         llama_moe_static_slot_layer slots;
         slots.layer = il;
@@ -490,10 +593,14 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
     ggml_backend_buffer_set_usage(buffer_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_buffer_clear(buffer_.get(), 0);
 
-    page_table_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, n_expert * sizeof(int32_t)));
-    presence_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, n_expert * sizeof(float)));
-    if (!page_table_staging_ || !presence_staging_) {
-        throw std::runtime_error("failed to allocate demand MoE mapping staging");
+    for (uint32_t bank = 0; bank < 2; ++bank) {
+        page_table_staging_[bank].reset(
+            ggml_backend_buft_alloc_buffer(host_buft_, n_expert * sizeof(int32_t)));
+        presence_staging_[bank].reset(
+            ggml_backend_buft_alloc_buffer(host_buft_, n_expert * sizeof(float)));
+        if (!page_table_staging_[bank] || !presence_staging_[bank]) {
+            throw std::runtime_error("failed to allocate per-bank demand MoE mapping staging");
+        }
     }
     std::vector<int32_t> safe_page(n_expert, 0);
     std::vector<float> absent(n_expert, 0.0f);
@@ -505,7 +612,13 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
     }
 }
 
-llama_moe_demand_runtime::~llama_moe_demand_runtime() = default;
+llama_moe_demand_runtime::~llama_moe_demand_runtime() {
+    for (uint32_t bank = 0; bank < 2; ++bank) {
+        if (bank_pipeline_.phase(bank) != llama_moe_bank_phase::idle && transfer_ready_events_[bank]) {
+            ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
+        }
+    }
+}
 
 const llama_moe_static_slot_layer & llama_moe_demand_runtime::layer(uint32_t layer) const {
     if (layer >= layers_.size()) {
@@ -527,10 +640,12 @@ bool llama_moe_demand_runtime::prepare(
         int32_t wave_count,
         std::string & error) {
     std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<llama_moe_bank_ticket> active_pipeline_tickets;
     try {
         if (ids_backend == nullptr || compute_backend == nullptr || ids_backend != compute_backend ||
                 ggml_backend_get_device(ids_backend) != device_ ||
-                ggml_backend_get_device(compute_backend) != device_) {
+                ggml_backend_get_device(compute_backend) != device_ ||
+                compute_backend == transfer_backend_.get()) {
             throw std::runtime_error("demand MoE router and compute must use the same runtime backend");
         }
         if (logical_ids == nullptr || logical_ids->type != GGML_TYPE_I32 || logical_ids->nb[0] != sizeof(int32_t) ||
@@ -568,20 +683,46 @@ bool llama_moe_demand_runtime::prepare(
             throw std::runtime_error("invalid demand MoE router byte count");
         }
 
-        const auto wait_start = std::chrono::steady_clock::now();
+        auto & state = states_[il];
+        const bool staged_current = state.staged_waves[bank] &&
+            state.staged_waves[bank]->wave == wave_index;
+        if (state.staged_waves[bank] && !staged_current) {
+            throw std::runtime_error("stale demand MoE staged wave");
+        }
+        if (staged_current) {
+            const auto wait_start = std::chrono::steady_clock::now();
+            ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
+            const auto wait_end = std::chrono::steady_clock::now();
+            metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                wait_end - wait_start).count();
+        } else if (bank_pipeline_.has_compute_ticket(bank)) {
+            const auto reuse_start = std::chrono::steady_clock::now();
+            // The old ready event protects pinned source staging from being
+            // overwritten while the transfer stream is still reading it.
+            ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
+            const auto reuse_end = std::chrono::steady_clock::now();
+            metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                reuse_end - reuse_start).count();
+            // The transfer stream must not overwrite this bank until the
+            // previous expert split has finished on the compute stream.
+            ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[bank].get());
+            metrics_.compute_done_waits++;
+            metrics_.bank_reuses++;
+        }
+
         void * router_data = nullptr;
         if (wave_index == 0) {
+            const auto wait_start = std::chrono::steady_clock::now();
             ensure_router_staging(bytes);
             router_data = ggml_backend_buffer_get_base(router_staging_.get());
             ggml_backend_tensor_get_async(ids_backend, logical_ids, router_data, 0, bytes);
+            ggml_backend_event_record(router_event_.get(), ids_backend);
+            ggml_backend_event_synchronize(router_event_.get());
+            const auto wait_end = std::chrono::steady_clock::now();
+            metrics_.router_event_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                wait_end - wait_start).count();
         }
-        ggml_backend_event_record(router_event_.get(), ids_backend);
-        ggml_backend_event_synchronize(router_event_.get());
-        const auto wait_end = std::chrono::steady_clock::now();
-        metrics_.router_event_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
-            wait_end - wait_start).count();
 
-        auto & state = states_[il];
         if (wave_index == 0) {
             release_pending(state, 0);
             release_pending(state, 1);
@@ -599,7 +740,7 @@ bool llama_moe_demand_runtime::prepare(
             metrics_.logical_ids += ids.size();
             metrics_.max_waves_per_layer = std::max(
                 metrics_.max_waves_per_layer, (uint32_t) state.wave_plan->waves.size());
-        } else {
+        } else if (!staged_current) {
             release_pending(state, bank);
         }
 
@@ -614,29 +755,22 @@ bool llama_moe_demand_runtime::prepare(
         const size_t route_capacity = packed_routes ? (size_t) ggml_nelements(route_indices) : 0;
         const size_t token_capacity = packed_routes ? (size_t) ggml_nelements(token_indices) : 0;
         if (packed_routes) {
-            ensure_route_staging(route_capacity);
+            ensure_route_staging(bank, route_capacity);
         }
         if (nonempty) {
-            std::vector<int32_t> wave_ids;
-            wave_ids.reserve(state.wave_plan->waves[(size_t) wave_index].size());
-            for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
-                wave_ids.push_back((int32_t) logical);
-            }
-            cache_plan = state.caches[bank].plan(wave_ids);
-
-            for (const auto & load : cache_plan.loads) {
-                h2d_bytes += upload_slice(compute_backend, slots.down, il, load.logical_expert, load.slot,
-                    bank, llama_moe_expert_kind::down);
-                if (slots.gate_up != nullptr) {
-                    h2d_bytes += upload_slice(compute_backend, slots.gate_up, il, load.logical_expert, load.slot,
-                        bank, llama_moe_expert_kind::gate_up);
-                } else {
-                    h2d_bytes += upload_slice(compute_backend, slots.gate, il, load.logical_expert, load.slot,
-                        bank, llama_moe_expert_kind::gate);
-                    h2d_bytes += upload_slice(compute_backend, slots.up, il, load.logical_expert, load.slot,
-                        bank, llama_moe_expert_kind::up);
+            if (staged_current) {
+                cache_plan = std::move(state.staged_waves[bank]->plan);
+                state.staged_waves[bank].reset();
+            } else {
+                std::vector<int32_t> wave_ids;
+                wave_ids.reserve(state.wave_plan->waves[(size_t) wave_index].size());
+                for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
+                    wave_ids.push_back((int32_t) logical);
                 }
+                cache_plan = state.caches[bank].plan(wave_ids);
             }
+        } else if (staged_current) {
+            throw std::runtime_error("empty demand MoE wave has staged expert data");
         }
 
         std::vector<int32_t> safe_page(n_expert_, 0);
@@ -666,17 +800,83 @@ bool llama_moe_demand_runtime::prepare(
                 n_expert_used_, n_slots_, bank, (uint32_t) wave_index);
         }
 
-        void * table_data = ggml_backend_buffer_get_base(page_table_staging_.get());
-        void * presence_data = ggml_backend_buffer_get_base(presence_staging_.get());
+        auto stage_experts = [&](const llama_moe_slot_plan & plan, uint32_t stage_bank) {
+            size_t transfer_size = 0;
+            auto add_transfer_size = [&](uint64_t length) {
+                if (length > max_transfer_staging_size_ ||
+                        transfer_size > max_transfer_staging_size_ - (size_t) length) {
+                    throw std::runtime_error("demand MoE transfer staging size overflow");
+                }
+                transfer_size += (size_t) length;
+            };
+            for (const auto & load : plan.loads) {
+                add_transfer_size(find_entry(il, load.logical_expert, llama_moe_expert_kind::down).length);
+                if (slots.gate_up != nullptr) {
+                    add_transfer_size(find_entry(
+                        il, load.logical_expert, llama_moe_expert_kind::gate_up).length);
+                } else {
+                    add_transfer_size(find_entry(
+                        il, load.logical_expert, llama_moe_expert_kind::gate).length);
+                    add_transfer_size(find_entry(
+                        il, load.logical_expert, llama_moe_expert_kind::up).length);
+                }
+            }
+            if (transfer_size > 0) {
+                ensure_transfer_staging(stage_bank, transfer_size);
+            }
+            size_t staging_offset = 0;
+            uint8_t * transfer_data = transfer_size > 0 ? static_cast<uint8_t *>(
+                ggml_backend_buffer_get_base(transfer_staging_[stage_bank].get())) : nullptr;
+            size_t result = 0;
+            for (const auto & load : plan.loads) {
+                result += upload_slice(
+                    transfer_backend_.get(), slots.down, il, load.logical_expert, load.slot,
+                    stage_bank, llama_moe_expert_kind::down, transfer_data, transfer_size, staging_offset);
+                if (slots.gate_up != nullptr) {
+                    result += upload_slice(
+                        transfer_backend_.get(), slots.gate_up, il, load.logical_expert, load.slot,
+                        stage_bank, llama_moe_expert_kind::gate_up, transfer_data, transfer_size, staging_offset);
+                } else {
+                    result += upload_slice(
+                        transfer_backend_.get(), slots.gate, il, load.logical_expert, load.slot,
+                        stage_bank, llama_moe_expert_kind::gate, transfer_data, transfer_size, staging_offset);
+                    result += upload_slice(
+                        transfer_backend_.get(), slots.up, il, load.logical_expert, load.slot,
+                        stage_bank, llama_moe_expert_kind::up, transfer_data, transfer_size, staging_offset);
+                }
+            }
+            if (staging_offset != transfer_size || result != transfer_size) {
+                throw std::runtime_error("demand MoE pinned staging byte count mismatch");
+            }
+            return result;
+        };
+
+        llama_moe_bank_ticket current_pipeline_ticket;
+        if (staged_current) {
+            current_pipeline_ticket = bank_pipeline_.current(bank);
+            if (bank_pipeline_.phase(bank) != llama_moe_bank_phase::transfer_ready ||
+                    current_pipeline_ticket.layer != il || current_pipeline_ticket.wave != wave_index) {
+                throw std::runtime_error("stale demand MoE lookahead ticket");
+            }
+        } else {
+            current_pipeline_ticket = bank_pipeline_.begin(il, bank, wave_index);
+        }
+        active_pipeline_tickets.push_back(current_pipeline_ticket);
+        if (!staged_current) {
+            h2d_bytes += stage_experts(cache_plan, bank);
+        }
+
+        void * table_data = ggml_backend_buffer_get_base(page_table_staging_[bank].get());
+        void * presence_data = ggml_backend_buffer_get_base(presence_staging_[bank].get());
         std::memcpy(table_data, safe_page.data(), n_expert_ * sizeof(int32_t));
         std::memcpy(presence_data, presence.data(), n_expert_ * sizeof(float));
         ggml_backend_tensor_set_async(
-            compute_backend, page_table, table_data, 0, n_expert_ * sizeof(int32_t));
+            transfer_backend_.get(), page_table, table_data, 0, n_expert_ * sizeof(int32_t));
         ggml_tensor * presence_table = bank == 0 ? slots.presence_table : slots.presence_table_alt;
         ggml_backend_tensor_set_async(
-            compute_backend, presence_table, presence_data, 0, n_expert_ * sizeof(float));
+            transfer_backend_.get(), presence_table, presence_data, 0, n_expert_ * sizeof(float));
         if (packed_routes) {
-            auto * route_data = static_cast<uint8_t *>(ggml_backend_buffer_get_base(route_staging_.get()));
+            auto * route_data = static_cast<uint8_t *>(ggml_backend_buffer_get_base(route_staging_[bank].get()));
             auto * route_map_data = reinterpret_cast<int32_t *>(route_data);
             auto * token_map_data = reinterpret_cast<int32_t *>(
                 route_data + route_capacity * sizeof(int32_t));
@@ -688,22 +888,29 @@ bool llama_moe_demand_runtime::prepare(
             std::memcpy(token_map_data, packed.token_indices.data(), token_capacity * sizeof(int32_t));
             std::memcpy(physical_map_data, packed.physical_slots.data(), route_capacity * sizeof(int32_t));
             std::memcpy(route_mask_data, packed.presence.data(), route_capacity * sizeof(float));
-            ggml_backend_tensor_set(
-                route_indices, route_map_data, 0, route_capacity * sizeof(route_map_data[0]));
-            ggml_backend_tensor_set(
-                token_indices, token_map_data, 0, token_capacity * sizeof(token_map_data[0]));
-            ggml_backend_tensor_set(
-                route_presence, route_mask_data, 0, route_capacity * sizeof(route_mask_data[0]));
-            ggml_backend_tensor_set(
-                physical_slots, physical_map_data, 0, route_capacity * sizeof(physical_map_data[0]));
+            ggml_backend_tensor_set_async(
+                transfer_backend_.get(), route_indices, route_map_data, 0, route_capacity * sizeof(route_map_data[0]));
+            ggml_backend_tensor_set_async(
+                transfer_backend_.get(), token_indices, token_map_data, 0, token_capacity * sizeof(token_map_data[0]));
+            ggml_backend_tensor_set_async(
+                transfer_backend_.get(), route_presence, route_mask_data, 0, route_capacity * sizeof(route_mask_data[0]));
+            ggml_backend_tensor_set_async(
+                transfer_backend_.get(), physical_slots, physical_map_data, 0, route_capacity * sizeof(physical_map_data[0]));
         }
-        ggml_backend_event_record(transfer_event_.get(), compute_backend);
+        ggml_backend_event_record(transfer_ready_events_[bank].get(), transfer_backend_.get());
+        if (!staged_current && !bank_pipeline_.mark_transfer_ready(current_pipeline_ticket)) {
+            throw std::runtime_error("stale demand MoE transfer-ready ticket");
+        }
+        ggml_backend_event_wait(compute_backend, transfer_ready_events_[bank].get());
+        metrics_.transfer_ready_waits++;
 
         if (nonempty) {
-            state.pending_tickets[bank] = state.caches[bank].commit(cache_plan, next_ticket_id_++);
-            metrics_.cache_hits += cache_plan.hits;
-            metrics_.cache_misses += cache_plan.misses;
-            metrics_.evictions += cache_plan.evictions;
+            if (!staged_current) {
+                state.pending_tickets[bank] = state.caches[bank].commit(cache_plan, next_ticket_id_++);
+                metrics_.cache_hits += cache_plan.hits;
+                metrics_.cache_misses += cache_plan.misses;
+                metrics_.evictions += cache_plan.evictions;
+            }
             metrics_.expert_waves++;
             metrics_.wave_routes += state.wave_plan->route_counts[(size_t) wave_index];
             metrics_.wave_active_experts += state.wave_plan->waves[(size_t) wave_index].size();
@@ -715,6 +922,97 @@ bool llama_moe_demand_runtime::prepare(
         metrics_.h2d_bytes += h2d_bytes;
         metrics_.mapping_h2d_bytes += n_expert_ * (sizeof(int32_t) + sizeof(float)) +
             route_capacity * (2 * sizeof(int32_t) + sizeof(float)) + token_capacity * sizeof(int32_t);
+
+        const int32_t next_wave = wave_index + 1;
+        if ((size_t) next_wave < state.wave_plan->waves.size()) {
+            const uint32_t next_bank = (uint32_t) next_wave % 2;
+            if (state.staged_waves[next_bank]) {
+                throw std::runtime_error("duplicate demand MoE staged wave");
+            }
+            if (bank_pipeline_.has_compute_ticket(next_bank)) {
+                const auto reuse_start = std::chrono::steady_clock::now();
+                ggml_backend_event_synchronize(transfer_ready_events_[next_bank].get());
+                const auto reuse_end = std::chrono::steady_clock::now();
+                metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                    reuse_end - reuse_start).count();
+                ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[next_bank].get());
+                metrics_.compute_done_waits++;
+                metrics_.bank_reuses++;
+                release_pending(state, next_bank);
+            } else if (bank_pipeline_.phase(next_bank) != llama_moe_bank_phase::idle) {
+                throw std::runtime_error("next demand MoE bank has no compute completion ticket");
+            }
+
+            std::vector<int32_t> next_ids;
+            next_ids.reserve(state.wave_plan->waves[(size_t) next_wave].size());
+            for (uint32_t logical : state.wave_plan->waves[(size_t) next_wave]) {
+                next_ids.push_back((int32_t) logical);
+            }
+            auto next_plan = state.caches[next_bank].plan(next_ids);
+            const auto next_pipeline_ticket = bank_pipeline_.begin(il, next_bank, next_wave);
+            active_pipeline_tickets.push_back(next_pipeline_ticket);
+            const size_t lookahead_bytes = stage_experts(next_plan, next_bank);
+            ggml_backend_event_record(transfer_ready_events_[next_bank].get(), transfer_backend_.get());
+            if (!bank_pipeline_.mark_transfer_ready(next_pipeline_ticket)) {
+                throw std::runtime_error("stale demand MoE lookahead transfer ticket");
+            }
+            state.pending_tickets[next_bank] = state.caches[next_bank].commit(next_plan, next_ticket_id_++);
+            metrics_.cache_hits += next_plan.hits;
+            metrics_.cache_misses += next_plan.misses;
+            metrics_.evictions += next_plan.evictions;
+            metrics_.h2d_bytes += lookahead_bytes;
+            metrics_.lookahead_h2d_bytes += lookahead_bytes;
+            metrics_.lookahead_waves++;
+            state.staged_waves[next_bank] = layer_state::staged_wave{
+                next_wave, std::move(next_plan)};
+        }
+        return true;
+    } catch (const std::exception & e) {
+        for (auto it = active_pipeline_tickets.rbegin(); it != active_pipeline_tickets.rend(); ++it) {
+            ggml_backend_event_record(transfer_ready_events_[it->bank].get(), transfer_backend_.get());
+            ggml_backend_event_synchronize(transfer_ready_events_[it->bank].get());
+            if (!bank_pipeline_.cancel(*it)) {
+                metrics_.stale_ticket_rejections++;
+            }
+        }
+        metrics_.transfer_failures += !active_pipeline_tickets.empty();
+        error = e.what();
+        return false;
+    }
+}
+
+bool llama_moe_demand_runtime::finish(
+        ggml_backend_t compute_backend,
+        ggml_tensor * page_table,
+        int32_t wave_index,
+        bool compute_succeeded,
+        std::string & error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    try {
+        if (compute_backend == nullptr || compute_backend == transfer_backend_.get() ||
+                ggml_backend_get_device(compute_backend) != device_) {
+            throw std::runtime_error("invalid demand MoE compute completion backend");
+        }
+        const layer_bank location = find_layer_bank(page_table);
+        if (wave_index < 0 || location.bank != (uint32_t) wave_index % 2) {
+            throw std::runtime_error("invalid demand MoE compute completion wave");
+        }
+        const auto ticket = bank_pipeline_.current(location.bank);
+        if (bank_pipeline_.phase(location.bank) != llama_moe_bank_phase::transfer_ready ||
+                ticket.layer != location.layer || ticket.wave != wave_index) {
+            metrics_.stale_ticket_rejections++;
+            throw std::runtime_error("stale or out-of-order demand MoE compute ticket");
+        }
+
+        ggml_backend_event_record(compute_done_events_[location.bank].get(), compute_backend);
+        if (!bank_pipeline_.mark_compute_queued(ticket)) {
+            metrics_.stale_ticket_rejections++;
+            throw std::runtime_error("failed to publish demand MoE compute ticket");
+        }
+        metrics_.compute_tickets++;
+        if (!compute_succeeded) {
+            metrics_.compute_aborts++;
+        }
         return true;
     } catch (const std::exception & e) {
         error = e.what();
@@ -773,8 +1071,11 @@ size_t llama_moe_demand_runtime::upload_slice(
         uint32_t expert,
         uint32_t slot,
         uint32_t bank,
-        llama_moe_expert_kind kind) {
-    if (dst == nullptr || slot >= n_slots_ || bank >= 2) {
+        llama_moe_expert_kind kind,
+        uint8_t * staging,
+        size_t staging_size,
+        size_t & staging_offset) {
+    if (backend != transfer_backend_.get() || dst == nullptr || slot >= n_slots_ || bank >= 2) {
         throw std::runtime_error("invalid demand MoE upload destination");
     }
     const auto & entry = find_entry(layer, expert, kind);
@@ -782,8 +1083,14 @@ size_t llama_moe_demand_runtime::upload_slice(
     if (slice.second != entry.length || slice.second != dst->nb[2]) {
         throw std::runtime_error("demand MoE slot size does not match manifest");
     }
+    if (staging == nullptr || staging_offset > staging_size || slice.second > staging_size - staging_offset) {
+        throw std::runtime_error("demand MoE pinned staging capacity exceeded");
+    }
+    std::memcpy(staging + staging_offset, slice.first, slice.second);
     const size_t physical_slot = (size_t) bank * n_slots_ + slot;
-    ggml_backend_tensor_set_async(backend, dst, slice.first, physical_slot * dst->nb[2], slice.second);
+    ggml_backend_tensor_set_async(
+        backend, dst, staging + staging_offset, physical_slot * dst->nb[2], slice.second);
+    staging_offset += slice.second;
     return slice.second;
 }
 
@@ -826,17 +1133,36 @@ void llama_moe_demand_runtime::ensure_router_staging(size_t size) {
     router_staging_size_ = size;
 }
 
-void llama_moe_demand_runtime::ensure_route_staging(size_t route_capacity) {
-    if (route_capacity == 0) {
+void llama_moe_demand_runtime::ensure_route_staging(uint32_t bank, size_t route_capacity) {
+    if (bank >= 2 || route_capacity == 0) {
         throw std::runtime_error("demand MoE route staging capacity is zero");
     }
-    if (route_staging_ && route_staging_capacity_ >= route_capacity) {
+    if (route_staging_[bank] && route_staging_capacity_[bank] >= route_capacity) {
         return;
     }
+    if (route_capacity > std::numeric_limits<size_t>::max() / (3 * sizeof(int32_t) + sizeof(float))) {
+        throw std::runtime_error("demand MoE route staging size overflow");
+    }
     const size_t bytes = route_capacity * (3 * sizeof(int32_t) + sizeof(float));
-    route_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, bytes));
-    if (!route_staging_) {
+    route_staging_[bank].reset(ggml_backend_buft_alloc_buffer(host_buft_, bytes));
+    if (!route_staging_[bank]) {
         throw std::runtime_error("failed to allocate demand MoE route staging");
     }
-    route_staging_capacity_ = route_capacity;
+    route_staging_capacity_[bank] = route_capacity;
+}
+
+void llama_moe_demand_runtime::ensure_transfer_staging(uint32_t bank, size_t size) {
+    if (bank >= 2 || size == 0 || size > max_transfer_staging_size_) {
+        throw std::runtime_error("invalid demand MoE transfer staging size");
+    }
+    if (transfer_staging_[bank] && transfer_staging_size_[bank] >= size) {
+        return;
+    }
+    const size_t previous = transfer_staging_size_[bank];
+    transfer_staging_[bank].reset(ggml_backend_buft_alloc_buffer(host_buft_, size));
+    if (!transfer_staging_[bank]) {
+        throw std::runtime_error("failed to allocate bounded demand MoE transfer staging");
+    }
+    transfer_staging_size_[bank] = size;
+    metrics_.pinned_staging_bytes += size - previous;
 }

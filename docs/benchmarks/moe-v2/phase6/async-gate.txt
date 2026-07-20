@@ -1,0 +1,1 @@
+wave_boundaries=200 transfer_waits=200 compute_tickets=200 compute_done_waits=198 bank_reuses=198 pinned_staging_bytes=189136896 lookahead_waves=43 lookahead_h2d_bytes=1785782272 device_overlap_ratio=0.028435682 n_ubatch=512 failures=0 aborts=0 stale=0
