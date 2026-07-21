@@ -422,6 +422,70 @@ llama_moe_slot_plan llama_moe_lru_slot_cache::plan(
     return result;
 }
 
+llama_moe_slot_plan llama_moe_lru_slot_cache::plan_prefetch(uint32_t logical_expert) const {
+    if (logical_expert >= n_expert_) {
+        throw std::out_of_range("prefetch MoE logical expert is out of range");
+    }
+    llama_moe_slot_plan result;
+    result.base_version = version_;
+    result.clock_after = clock_;
+    result.slots_after = slots_;
+    result.page_table_after = page_table_;
+    result.required.push_back(logical_expert);
+
+    const int32_t existing = result.page_table_after[logical_expert];
+    if (existing >= 0) {
+        if ((size_t) existing >= result.slots_after.size() ||
+                result.slots_after[(size_t) existing].logical_expert != (int32_t) logical_expert ||
+                result.slots_after[(size_t) existing].state == llama_moe_slot_state::empty) {
+            throw std::runtime_error("prefetch MoE page table and slot state disagree");
+        }
+        result.hits = 1;
+        return result;
+    }
+
+    size_t victim = result.slots_after.size();
+    if (result.slots_after.size() == n_expert_ &&
+            result.slots_after[logical_expert].state == llama_moe_slot_state::empty) {
+        victim = logical_expert;
+    }
+    if (victim == result.slots_after.size()) {
+        victim = std::find_if(result.slots_after.begin(), result.slots_after.end(), [](const auto & record) {
+            return record.state == llama_moe_slot_state::empty;
+        }) - result.slots_after.begin();
+    }
+    if (victim == result.slots_after.size()) {
+        uint64_t oldest = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i < result.slots_after.size(); ++i) {
+            const auto & candidate = result.slots_after[i];
+            if (candidate.references == 0 && candidate.state == llama_moe_slot_state::resident &&
+                    candidate.last_used < oldest) {
+                oldest = candidate.last_used;
+                victim = i;
+            }
+        }
+    }
+    if (victim == result.slots_after.size()) {
+        throw std::runtime_error("no evictable prefetch MoE slot is available");
+    }
+
+    auto & record = result.slots_after[victim];
+    const int32_t evicted = record.logical_expert;
+    if (evicted >= 0) {
+        result.page_table_after[(uint32_t) evicted] = -1;
+        result.evictions = 1;
+    }
+    record.logical_expert = (int32_t) logical_expert;
+    record.generation++;
+    record.last_used = ++result.clock_after;
+    record.references = 0;
+    record.state = llama_moe_slot_state::h2d_pending;
+    result.page_table_after[logical_expert] = (int32_t) victim;
+    result.loads.push_back({logical_expert, (uint32_t) victim, record.generation, evicted});
+    result.misses = 1;
+    return result;
+}
+
 llama_moe_slot_ticket llama_moe_lru_slot_cache::commit(
         const llama_moe_slot_plan & plan,
         uint64_t ticket_id) {
@@ -446,6 +510,25 @@ llama_moe_slot_ticket llama_moe_lru_slot_cache::commit(
         ticket.refs.push_back({(uint32_t) slot, slots_[(size_t) slot].generation});
     }
     return ticket;
+}
+
+llama_moe_prefetch_slot_ticket llama_moe_lru_slot_cache::commit_prefetch(
+        const llama_moe_slot_plan & plan) {
+    if (plan.base_version != version_ || plan.required.size() != 1 || plan.loads.size() != 1 ||
+            plan.slots_after.size() != slots_.size() || plan.page_table_after.size() != page_table_.size()) {
+        throw std::runtime_error("stale or invalid prefetch MoE slot plan");
+    }
+    const auto & load = plan.loads.front();
+    if (load.logical_expert != plan.required.front() || load.slot >= slots_.size() ||
+            plan.slots_after[load.slot].references != 0 ||
+            plan.slots_after[load.slot].state != llama_moe_slot_state::h2d_pending) {
+        throw std::runtime_error("invalid prefetch MoE slot admission");
+    }
+    slots_ = plan.slots_after;
+    page_table_ = plan.page_table_after;
+    clock_ = plan.clock_after;
+    version_++;
+    return {load.logical_expert, load.slot, load.generation};
 }
 
 bool llama_moe_lru_slot_cache::complete(const llama_moe_slot_ticket & ticket) {
@@ -481,6 +564,37 @@ bool llama_moe_lru_slot_cache::release(const llama_moe_slot_ticket & ticket) {
     return true;
 }
 
+bool llama_moe_lru_slot_cache::complete_prefetch(const llama_moe_prefetch_slot_ticket & ticket) {
+    if (ticket.slot >= slots_.size()) {
+        return false;
+    }
+    auto & record = slots_[ticket.slot];
+    if (record.logical_expert != (int32_t) ticket.logical_expert ||
+            record.generation != ticket.generation || record.references != 0 ||
+            record.state != llama_moe_slot_state::h2d_pending) {
+        return false;
+    }
+    record.state = llama_moe_slot_state::resident;
+    return true;
+}
+
+bool llama_moe_lru_slot_cache::cancel_prefetch(const llama_moe_prefetch_slot_ticket & ticket) {
+    if (ticket.slot >= slots_.size()) {
+        return false;
+    }
+    auto & record = slots_[ticket.slot];
+    if (record.logical_expert != (int32_t) ticket.logical_expert ||
+            record.generation != ticket.generation || record.references != 0 ||
+            record.state != llama_moe_slot_state::h2d_pending) {
+        return false;
+    }
+    page_table_[ticket.logical_expert] = -1;
+    record.logical_expert = -1;
+    record.state = llama_moe_slot_state::empty;
+    version_++;
+    return true;
+}
+
 uint32_t llama_moe_lru_slot_cache::n_expert() const {
     return n_expert_;
 }
@@ -509,6 +623,8 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
         uint32_t n_expert,
         uint32_t n_expert_used,
         uint32_t n_slots,
+        bool prefetch_enabled,
+        uint32_t prefetch_queue_capacity,
         ggml_backend_dev_t device,
         ggml_backend_buffer_type_t buft,
         const std::vector<llama_moe_static_source_layer> & sources) :
@@ -516,7 +632,9 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
     device_(device),
     n_expert_(n_expert),
     n_expert_used_(n_expert_used),
-    n_slots_(n_slots) {
+    n_slots_(n_slots),
+    prefetch_enabled_(prefetch_enabled),
+    predicted_experts_(prefetch_enabled ? (size_t) n_layer * n_expert : 0) {
     const auto & manifest = store_.manifest();
     if (architecture != manifest.architecture || n_layer != manifest.n_layer ||
             n_expert != manifest.n_expert || sources.size() != n_layer) {
@@ -524,6 +642,12 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
     }
     if (n_slots < n_expert_used || n_slots > n_expert) {
         throw std::runtime_error("Phase 4 slots per layer must cover decode top-k and not exceed expert count");
+    }
+    if (prefetch_enabled && prefetch_queue_capacity == 0) {
+        throw std::runtime_error("Phase 9 prefetch requires a bounded non-zero queue");
+    }
+    if (prefetch_enabled) {
+        prefetch_queue_ = std::make_unique<llama_moe_prefetch_queue>(prefetch_queue_capacity);
     }
     if (device == nullptr || buft == nullptr || ggml_backend_buft_get_device(buft) != device ||
             ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -539,12 +663,16 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
         throw std::runtime_error("Phase 6 demand MoE slots require a separate transfer backend");
     }
     router_event_.reset(ggml_backend_event_new(device));
+    if (prefetch_enabled_) {
+        prefetch_ready_event_.reset(ggml_backend_event_new(device));
+    }
     for (uint32_t bank = 0; bank < 2; ++bank) {
         transfer_ready_events_[bank].reset(ggml_backend_event_new(device));
         compute_done_events_[bank].reset(ggml_backend_event_new(device));
     }
     if (!router_event_ || !transfer_ready_events_[0] || !transfer_ready_events_[1] ||
-            !compute_done_events_[0] || !compute_done_events_[1]) {
+            !compute_done_events_[0] || !compute_done_events_[1] ||
+            (prefetch_enabled_ && !prefetch_ready_event_)) {
         throw std::runtime_error("Phase 6 demand MoE slots require per-bank backend events");
     }
 
@@ -645,6 +773,12 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
 }
 
 llama_moe_demand_runtime::~llama_moe_demand_runtime() {
+    if (prefetch_in_flight_ && prefetch_ready_event_) {
+        ggml_backend_event_synchronize(prefetch_ready_event_.get());
+        states_[prefetch_in_flight_->task.target_layer].caches[0].complete_prefetch(
+            prefetch_in_flight_->slot_ticket);
+        prefetch_in_flight_.reset();
+    }
     for (uint32_t bank = 0; bank < 2; ++bank) {
         if (bank_pipeline_.phase(bank) != llama_moe_bank_phase::idle && transfer_ready_events_[bank]) {
             ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
@@ -767,13 +901,14 @@ bool llama_moe_demand_runtime::prepare(
 
             std::vector<int32_t> ids(bytes / sizeof(int32_t));
             std::memcpy(ids.data(), router_data, bytes);
-            std::vector<float> victim_priorities;
+            llama_moe_eamc_decision eamc_decision;
             if (eamc_request != nullptr) {
                 if (ids.size() % n_expert_used_ != 0) {
                     throw std::runtime_error("decode EAMC router shape is not divisible by top-k");
                 }
-                victim_priorities = eamc_request->observe_and_score(
+                eamc_decision = eamc_request->observe_and_predict(
                     eamc_phase, il, ids, n_expert_used_, (uint32_t) (ids.size() / n_expert_used_));
+                reconcile_prefetch(il, ids, *eamc_request);
             }
             try {
                 state.wave_plan = llama_moe_plan_waves(ids, n_expert_, n_slots_, (uint32_t) wave_count);
@@ -786,7 +921,11 @@ bool llama_moe_demand_runtime::prepare(
             metrics_.logical_ids += ids.size();
             metrics_.max_waves_per_layer = std::max(
                 metrics_.max_waves_per_layer, (uint32_t) state.wave_plan->waves.size());
-            state.eamc_victim_priorities = std::move(victim_priorities);
+            state.eamc_victim_priorities = std::move(eamc_decision.victim_priorities);
+            if (eamc_request != nullptr) {
+                enqueue_prefetch(
+                    eamc_decision, *eamc_request, il);
+            }
         } else if (!staged_current) {
             release_pending(state, bank);
         }
@@ -1027,6 +1166,9 @@ bool llama_moe_demand_runtime::prepare(
             state.staged_waves[next_bank] = layer_state::staged_wave{
                 next_wave, std::move(next_plan)};
         }
+        if (eamc_request != nullptr && wave_index + 1 == wave_count) {
+            submit_prefetch(*eamc_request, il);
+        }
         return true;
     } catch (const std::exception & e) {
         for (auto it = active_pipeline_tickets.rbegin(); it != active_pipeline_tickets.rend(); ++it) {
@@ -1104,6 +1246,220 @@ size_t llama_moe_demand_runtime::host_bytes() const {
 
 size_t llama_moe_demand_runtime::gpu_bytes() const {
     return buffer_ ? ggml_backend_buffer_get_size(buffer_.get()) : 0;
+}
+
+void llama_moe_demand_runtime::cancel_prefetch(llama_moe_eamc_request & request) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!prefetch_enabled_ || !prefetch_queue_ || request.epoch() == 0) {
+        return;
+    }
+    llama_moe_prefetch_runtime_delta delta;
+    delta.canceled = prefetch_queue_->cancel_epoch(request.epoch());
+    if (prefetch_in_flight_ && prefetch_in_flight_->task.request_epoch == request.epoch()) {
+        ggml_backend_event_synchronize(prefetch_ready_event_.get());
+        auto & cache = states_[prefetch_in_flight_->task.target_layer].caches[0];
+        if (!cache.complete_prefetch(prefetch_in_flight_->slot_ticket)) {
+            metrics_.stale_ticket_rejections++;
+        }
+        delta.completed++;
+        delta.wasted_bytes += prefetch_in_flight_->bytes;
+        prefetch_in_flight_.reset();
+    }
+    if (prediction_epoch_ == request.epoch()) {
+        std::fill(predicted_experts_.begin(), predicted_experts_.end(), 0);
+        prediction_epoch_ = 0;
+    }
+    request.record_prefetch_runtime(delta);
+}
+
+size_t llama_moe_demand_runtime::expert_bytes(uint32_t layer, uint32_t expert) const {
+    size_t result = (size_t) find_entry(layer, expert, llama_moe_expert_kind::down).length;
+    if (layers_[layer].gate_up != nullptr) {
+        const uint64_t length = find_entry(layer, expert, llama_moe_expert_kind::gate_up).length;
+        if (length > std::numeric_limits<size_t>::max() - result) {
+            throw std::runtime_error("prefetch MoE expert size overflow");
+        }
+        result += (size_t) length;
+    } else {
+        for (const auto kind : {llama_moe_expert_kind::gate, llama_moe_expert_kind::up}) {
+            const uint64_t length = find_entry(layer, expert, kind).length;
+            if (length > std::numeric_limits<size_t>::max() - result) {
+                throw std::runtime_error("prefetch MoE expert size overflow");
+            }
+            result += (size_t) length;
+        }
+    }
+    return result;
+}
+
+void llama_moe_demand_runtime::reconcile_prefetch(
+        uint32_t current_layer,
+        const std::vector<int32_t> & logical_ids,
+        llama_moe_eamc_request & request) {
+    if (!prefetch_enabled_) {
+        return;
+    }
+    llama_moe_prefetch_runtime_delta delta;
+    if (prediction_epoch_ == request.epoch()) {
+        const size_t row = (size_t) current_layer * n_expert_;
+        std::vector<uint8_t> actual(n_expert_);
+        for (int32_t logical : logical_ids) {
+            if (logical >= 0 && (uint32_t) logical < n_expert_) {
+                actual[(uint32_t) logical] = 1;
+            }
+        }
+        for (uint32_t expert = 0; expert < n_expert_; ++expert) {
+            if (predicted_experts_[row + expert]) {
+                delta.prediction_candidates++;
+                delta.prediction_true_positives += actual[expert];
+                predicted_experts_[row + expert] = 0;
+            }
+            delta.demand_experts += actual[expert];
+        }
+        if (delta.prediction_candidates == 0) {
+            delta.demand_experts = 0;
+        }
+    }
+    if (!prefetch_in_flight_ || (prefetch_in_flight_->task.request_epoch == request.epoch() &&
+            prefetch_in_flight_->task.target_layer > current_layer)) {
+        request.record_prefetch_runtime(delta);
+        return;
+    }
+
+    auto & in_flight = *prefetch_in_flight_;
+    ggml_backend_event_synchronize(prefetch_ready_event_.get());
+    auto & cache = states_[in_flight.task.target_layer].caches[0];
+    delta.completed = 1;
+    const bool valid = cache.complete_prefetch(in_flight.slot_ticket);
+    const bool useful = valid && in_flight.task.request_epoch == request.epoch() &&
+        in_flight.task.target_layer == current_layer &&
+        std::find(logical_ids.begin(), logical_ids.end(), (int32_t) in_flight.task.logical_expert) != logical_ids.end();
+    if (!valid) {
+        metrics_.stale_ticket_rejections++;
+    }
+    if (useful) {
+        delta.hits = 1;
+        delta.useful_bytes = in_flight.bytes;
+    } else {
+        delta.wasted_bytes = in_flight.bytes;
+    }
+    prefetch_in_flight_.reset();
+    request.record_prefetch_runtime(delta);
+}
+
+void llama_moe_demand_runtime::enqueue_prefetch(
+        const llama_moe_eamc_decision & decision,
+        llama_moe_eamc_request & request,
+        uint32_t current_layer) {
+    if (!prefetch_enabled_ || !prefetch_queue_) {
+        return;
+    }
+    llama_moe_prefetch_runtime_delta delta;
+    const uint64_t canceled = prefetch_queue_->cancel_stale(request.epoch(), current_layer);
+    delta.canceled = canceled;
+    delta.late = canceled;
+    if (prediction_epoch_ != request.epoch()) {
+        std::fill(predicted_experts_.begin(), predicted_experts_.end(), 0);
+        prediction_epoch_ = request.epoch();
+    }
+    for (uint32_t target = current_layer + 1; target < layers_.size(); ++target) {
+        std::vector<uint32_t> retained;
+        uint64_t generation = 0;
+        for (const auto & task : decision.prefetch_tasks) {
+            if (task.target_layer == target) {
+                retained.push_back(task.logical_expert);
+                generation = task.prediction_generation;
+            }
+        }
+        if (generation == 0) {
+            continue;
+        }
+        delta.canceled += prefetch_queue_->cancel_superseded(
+            request.epoch(), target, generation, retained);
+        const size_t row = (size_t) target * n_expert_;
+        std::fill(
+            predicted_experts_.begin() + row,
+            predicted_experts_.begin() + row + n_expert_, 0);
+    }
+    for (const auto & task : decision.prefetch_tasks) {
+        predicted_experts_[(size_t) task.target_layer * n_expert_ + task.logical_expert] = 1;
+        const auto submitted = prefetch_queue_->submit(task);
+        if (submitted == llama_moe_prefetch_submit_result::inserted) {
+            delta.enqueued++;
+        } else if (submitted == llama_moe_prefetch_submit_result::replaced) {
+            delta.enqueued++;
+            delta.canceled++;
+        } else if (submitted == llama_moe_prefetch_submit_result::coalesced) {
+            delta.coalesced++;
+        } else {
+            delta.canceled++;
+        }
+    }
+    delta.queue_peak = (uint32_t) prefetch_queue_->size();
+    request.record_prefetch_runtime(delta);
+}
+
+void llama_moe_demand_runtime::submit_prefetch(
+        llama_moe_eamc_request & request,
+        uint32_t current_layer) {
+    if (!prefetch_enabled_ || !prefetch_queue_ || prefetch_in_flight_) {
+        return;
+    }
+
+    llama_moe_prefetch_runtime_delta delta;
+    while (const auto next = prefetch_queue_->pop(request.epoch(), current_layer)) {
+        const auto task = *next;
+        auto & cache = states_[task.target_layer].caches[0];
+        llama_moe_slot_plan plan;
+        try {
+            plan = cache.plan_prefetch(task.logical_expert);
+        } catch (const std::runtime_error &) {
+            delta.canceled++;
+            continue;
+        }
+        if (plan.loads.empty()) {
+            continue;
+        }
+        const auto slot_ticket = cache.commit_prefetch(plan);
+        try {
+            const size_t bytes = expert_bytes(task.target_layer, task.logical_expert);
+            ensure_prefetch_staging(bytes);
+            auto * data = static_cast<uint8_t *>(ggml_backend_buffer_get_base(prefetch_staging_.get()));
+            size_t offset = 0;
+            const auto & slots = layers_[task.target_layer];
+            const auto & load = plan.loads.front();
+            upload_slice(transfer_backend_.get(), slots.down, task.target_layer, task.logical_expert,
+                load.slot, 0, llama_moe_expert_kind::down, data, bytes, offset);
+            if (slots.gate_up != nullptr) {
+                upload_slice(transfer_backend_.get(), slots.gate_up, task.target_layer, task.logical_expert,
+                    load.slot, 0, llama_moe_expert_kind::gate_up, data, bytes, offset);
+            } else {
+                upload_slice(transfer_backend_.get(), slots.gate, task.target_layer, task.logical_expert,
+                    load.slot, 0, llama_moe_expert_kind::gate, data, bytes, offset);
+                upload_slice(transfer_backend_.get(), slots.up, task.target_layer, task.logical_expert,
+                    load.slot, 0, llama_moe_expert_kind::up, data, bytes, offset);
+            }
+            if (offset != bytes) {
+                throw std::runtime_error("prefetch MoE staging byte count mismatch");
+            }
+            ggml_backend_event_record(prefetch_ready_event_.get(), transfer_backend_.get());
+            prefetch_in_flight_.emplace(prefetch_in_flight{task, slot_ticket, bytes});
+            delta.submitted = 1;
+            delta.h2d_bytes = bytes;
+            delta.in_flight_peak = 1;
+            break;
+        } catch (...) {
+            ggml_backend_event_record(prefetch_ready_event_.get(), transfer_backend_.get());
+            ggml_backend_event_synchronize(prefetch_ready_event_.get());
+            if (!cache.cancel_prefetch(slot_ticket)) {
+                metrics_.stale_ticket_rejections++;
+            }
+            metrics_.transfer_failures++;
+            delta.canceled++;
+            break;
+        }
+    }
+    request.record_prefetch_runtime(delta);
 }
 
 const llama_moe_store_entry & llama_moe_demand_runtime::find_entry(
@@ -1225,5 +1581,21 @@ void llama_moe_demand_runtime::ensure_transfer_staging(uint32_t bank, size_t siz
         throw std::runtime_error("failed to allocate bounded demand MoE transfer staging");
     }
     transfer_staging_size_[bank] = size;
+    metrics_.pinned_staging_bytes += size - previous;
+}
+
+void llama_moe_demand_runtime::ensure_prefetch_staging(size_t size) {
+    if (!prefetch_enabled_ || size == 0 || size > max_transfer_staging_size_) {
+        throw std::runtime_error("invalid prefetch MoE staging size");
+    }
+    if (prefetch_staging_ && prefetch_staging_size_ >= size) {
+        return;
+    }
+    const size_t previous = prefetch_staging_size_;
+    prefetch_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, size));
+    if (!prefetch_staging_) {
+        throw std::runtime_error("failed to allocate bounded prefetch MoE staging");
+    }
+    prefetch_staging_size_ = size;
     metrics_.pinned_staging_bytes += size - previous;
 }

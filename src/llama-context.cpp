@@ -505,6 +505,14 @@ llama_context::~llama_context() {
     if (moe_activation_telemetry && moe_activation_telemetry->has_pending()) {
         synchronize();
     }
+    if (moe_eamc_request && moe_eamc_request->active()) {
+        try {
+            synchronize();
+            model.moe_eamc_prefetch_cancel(*moe_eamc_request);
+            moe_eamc_request->cancel();
+        } catch (...) {
+        }
+    }
 
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -830,6 +838,7 @@ int llama_context::moe_eamc_request_end() {
     }
     try {
         synchronize();
+        model.moe_eamc_prefetch_cancel(*moe_eamc_request);
         moe_eamc_request->end();
         return 0;
     } catch (const std::exception & e) {
@@ -844,6 +853,7 @@ int llama_context::moe_eamc_request_cancel() {
     }
     try {
         synchronize();
+        model.moe_eamc_prefetch_cancel(*moe_eamc_request);
         moe_eamc_request->cancel();
         return 0;
     } catch (const std::exception & e) {

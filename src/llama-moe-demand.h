@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "llama-moe-eamc.h"
 #include "llama-moe-static.h"
 #include "llama.h"
 
@@ -12,8 +13,6 @@
 #include <optional>
 #include <string>
 #include <vector>
-
-class llama_moe_eamc_request;
 
 enum class llama_moe_slot_state : uint8_t {
     empty,
@@ -57,6 +56,12 @@ struct llama_moe_slot_ticket_ref {
 struct llama_moe_slot_ticket {
     uint64_t id = 0;
     std::vector<llama_moe_slot_ticket_ref> refs;
+};
+
+struct llama_moe_prefetch_slot_ticket {
+    uint32_t logical_expert = 0;
+    uint32_t slot = 0;
+    uint64_t generation = 0;
 };
 
 struct llama_moe_wave_plan {
@@ -132,10 +137,14 @@ public:
     llama_moe_slot_plan plan(
             const std::vector<int32_t> & logical_ids,
             const std::vector<float> * victim_priorities = nullptr) const;
+    llama_moe_slot_plan plan_prefetch(uint32_t logical_expert) const;
     llama_moe_slot_ticket commit(const llama_moe_slot_plan & plan, uint64_t ticket_id);
+    llama_moe_prefetch_slot_ticket commit_prefetch(const llama_moe_slot_plan & plan);
 
     bool complete(const llama_moe_slot_ticket & ticket);
     bool release(const llama_moe_slot_ticket & ticket);
+    bool complete_prefetch(const llama_moe_prefetch_slot_ticket & ticket);
+    bool cancel_prefetch(const llama_moe_prefetch_slot_ticket & ticket);
 
     uint32_t n_expert() const;
     uint32_t n_slots() const;
@@ -196,6 +205,8 @@ public:
             uint32_t n_expert,
             uint32_t n_expert_used,
             uint32_t n_slots,
+            bool prefetch_enabled,
+            uint32_t prefetch_queue_capacity,
             ggml_backend_dev_t device,
             ggml_backend_buffer_type_t buft,
             const std::vector<llama_moe_static_source_layer> & sources);
@@ -227,6 +238,7 @@ public:
             std::string & error);
 
     llama_moe_demand_metrics metrics() const;
+    void cancel_prefetch(llama_moe_eamc_request & request);
 
     uint32_t n_layer() const;
     uint32_t n_expert() const;
@@ -257,6 +269,12 @@ private:
         uint32_t bank = 0;
     };
 
+    struct prefetch_in_flight {
+        llama_moe_prefetch_task task;
+        llama_moe_prefetch_slot_ticket slot_ticket;
+        size_t bytes = 0;
+    };
+
     const llama_moe_store_entry & find_entry(
             uint32_t layer,
             uint32_t expert,
@@ -282,7 +300,18 @@ private:
     void ensure_router_staging(size_t size);
     void ensure_route_staging(uint32_t bank, size_t route_capacity);
     void ensure_transfer_staging(uint32_t bank, size_t size);
+    void ensure_prefetch_staging(size_t size);
     void release_pending(layer_state & state, uint32_t bank);
+    void reconcile_prefetch(
+            uint32_t current_layer,
+            const std::vector<int32_t> & logical_ids,
+            llama_moe_eamc_request & request);
+    void enqueue_prefetch(
+            const llama_moe_eamc_decision & decision,
+            llama_moe_eamc_request & request,
+            uint32_t current_layer);
+    void submit_prefetch(llama_moe_eamc_request & request, uint32_t current_layer);
+    size_t expert_bytes(uint32_t layer, uint32_t expert) const;
 
     llama_moe_host_ram_store store_;
     ggml_context_ptr ctx_ = nullptr;
@@ -293,9 +322,11 @@ private:
     std::array<ggml_backend_buffer_ptr, 2> presence_staging_;
     std::array<ggml_backend_buffer_ptr, 2> route_staging_;
     std::array<ggml_backend_buffer_ptr, 2> transfer_staging_;
+    ggml_backend_buffer_ptr prefetch_staging_ = nullptr;
     ggml_backend_event_ptr router_event_ = nullptr;
     std::array<ggml_backend_event_ptr, 2> transfer_ready_events_;
     std::array<ggml_backend_event_ptr, 2> compute_done_events_;
+    ggml_backend_event_ptr prefetch_ready_event_ = nullptr;
     std::vector<llama_moe_static_slot_layer> layers_;
     std::vector<layer_state> states_;
     ggml_backend_dev_t device_ = nullptr;
@@ -304,10 +335,16 @@ private:
     std::array<size_t, 2> route_staging_capacity_ = {};
     std::array<size_t, 2> transfer_staging_size_ = {};
     size_t max_transfer_staging_size_ = 0;
+    size_t prefetch_staging_size_ = 0;
     uint32_t n_expert_ = 0;
     uint32_t n_expert_used_ = 0;
     uint32_t n_slots_ = 0;
+    bool prefetch_enabled_ = false;
     uint64_t next_ticket_id_ = 1;
+    std::unique_ptr<llama_moe_prefetch_queue> prefetch_queue_;
+    std::optional<prefetch_in_flight> prefetch_in_flight_;
+    uint64_t prediction_epoch_ = 0;
+    std::vector<uint8_t> predicted_experts_;
     llama_moe_bank_pipeline bank_pipeline_;
     mutable std::mutex mutex_;
     llama_moe_demand_metrics metrics_;

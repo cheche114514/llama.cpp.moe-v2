@@ -1,0 +1,9 @@
+Generic eval callback additions:
+
+n_ubatch assignments:
+
+Added backend/device-wide synchronize:
+
+SSD or synchronous file read:
+
+Mutable process-global runtime:

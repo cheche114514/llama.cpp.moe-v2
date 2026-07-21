@@ -109,16 +109,15 @@ void test_neighbor_aggregation_normalization_and_proximity() {
         }
         require_near(row_sum, 1.0);
     }
-    const auto near = corpus.apply_layer_proximity(prediction, 0, 0);
-    const auto far = corpus.apply_layer_proximity(prediction, 0, 1);
-    require_near(near[0], prediction.probabilities[0]);
-    require_near(far[0], prediction.probabilities[4] * 0.5);
+    const auto priorities = corpus.apply_layer_proximity(prediction, 0);
+    require_near(priorities[0], prediction.probabilities[0]);
+    require_near(priorities[4], prediction.probabilities[4] * 0.5);
 
     const auto metrics = corpus.metrics();
     require(metrics.corpus_queries == 1);
     require(metrics.neighbor_aggregations == 1);
     require(metrics.row_normalizations == 2);
-    require(metrics.layer_proximity_applications == 2);
+    require(metrics.layer_proximity_applications == 1);
     require(metrics.prefetch_tasks == 0);
     require(metrics.sidecar_writes == 0);
 }
@@ -178,6 +177,90 @@ void test_request_prediction_drives_only_lru_victim() {
     request.cancel();
 }
 
+llama_moe_prefetch_task task(
+        uint64_t epoch,
+        uint32_t source,
+        uint32_t target,
+        uint32_t expert,
+        float priority,
+        llama_moe_prefetch_class task_class = llama_moe_prefetch_class::speculative) {
+    return {task_class, epoch, 1, 0, source, target, expert, priority, priority};
+}
+
+void test_prefetch_queue_priority_coalescing_and_cancellation() {
+    require_throws([] { llama_moe_prefetch_queue(0); });
+    llama_moe_prefetch_queue queue(3);
+    require(queue.submit(task(1, 0, 3, 2, 0.25f)) == llama_moe_prefetch_submit_result::inserted);
+    require(queue.submit(task(1, 0, 1, 1, 0.5f)) == llama_moe_prefetch_submit_result::inserted);
+    require(queue.submit(task(1, 0, 2, 3, 0.01f, llama_moe_prefetch_class::demand)) ==
+        llama_moe_prefetch_submit_result::inserted);
+    require(queue.submit(task(1, 0, 1, 1, 0.75f)) == llama_moe_prefetch_submit_result::coalesced);
+    require(queue.size() == 3 && queue.contains(1, 1, 1));
+
+    const auto demand = queue.pop(1, 0);
+    require(demand && demand->task_class == llama_moe_prefetch_class::demand && demand->logical_expert == 3);
+    const auto near = queue.pop(1, 0);
+    require(near && near->target_layer == 1 && near->logical_expert == 1);
+
+    require(queue.submit(task(2, 0, 2, 0, 0.9f)) == llama_moe_prefetch_submit_result::inserted);
+    require(queue.cancel_stale(1, 3) == 2);
+    require(queue.size() == 0);
+    const auto metrics = queue.metrics();
+    require(metrics.inserted == 4 && metrics.coalesced == 1 && metrics.popped == 2);
+    require(metrics.canceled == 2 && metrics.peak_size == 3);
+    require_throws([&] { queue.submit(task(0, 0, 1, 0, 1.0f)); });
+    require_throws([&] { queue.submit(task(1, 1, 1, 0, 1.0f)); });
+
+    llama_moe_prefetch_queue bounded(2);
+    require(bounded.submit(task(3, 0, 3, 0, 0.1f)) == llama_moe_prefetch_submit_result::inserted);
+    require(bounded.submit(task(3, 0, 2, 1, 0.2f)) == llama_moe_prefetch_submit_result::inserted);
+    require(bounded.submit(task(3, 0, 1, 2, 0.9f)) == llama_moe_prefetch_submit_result::replaced);
+    require(!bounded.contains(3, 3, 0) && bounded.contains(3, 1, 2));
+    require(bounded.submit(task(3, 0, 4, 3, 0.01f)) == llama_moe_prefetch_submit_result::rejected);
+    require(bounded.cancel_epoch(3) == 2 && bounded.size() == 0);
+
+    llama_moe_prefetch_queue generations(4);
+    require(generations.submit(task(4, 0, 3, 0, 0.4f)) == llama_moe_prefetch_submit_result::inserted);
+    require(generations.submit(task(4, 0, 3, 1, 0.3f)) == llama_moe_prefetch_submit_result::inserted);
+    require(generations.cancel_superseded(4, 3, 2, {1}) == 1);
+    require(!generations.contains(4, 3, 0) && generations.contains(4, 3, 1));
+    require_throws([&] { generations.cancel_superseded(0, 3, 2, {}); });
+}
+
+void test_prediction_creates_future_multilayer_tasks_once() {
+    llama_moe_eamc_corpus corpus(3, 4, 4, 2, 2, 2);
+    corpus.insert({4, 0, 0, 0, 0, 3, 1, 0, 0, 0, 1, 3});
+    corpus.insert({3, 1, 0, 0, 0, 2, 2, 0, 0, 1, 0, 3});
+
+    llama_moe_eamc_request request(corpus);
+    request.begin();
+    const auto decision = request.observe_and_predict(
+        LLAMA_MOE_ACTIVATION_PHASE_DECODE, 0, {0, 1}, 2, 1);
+    require(decision.has_neighbors);
+    require(decision.victim_priorities.size() == 4);
+    require(decision.prefetch_tasks.size() == 4);
+    require(decision.prefetch_tasks[0].target_layer == 1);
+    require(decision.prefetch_tasks[2].target_layer == 2);
+    require(decision.prefetch_tasks[0].priority > decision.prefetch_tasks[2].priority);
+    for (const auto & predicted : decision.prefetch_tasks) {
+        require(predicted.request_epoch == request.epoch());
+        require(predicted.target_layer > predicted.source_layer);
+    }
+
+    const auto before_prefill = corpus.metrics();
+    const auto prefill = request.observe_and_predict(
+        LLAMA_MOE_ACTIVATION_PHASE_PREFILL, 0, {0, 1, 2, 3}, 2, 2);
+    require(!prefill.has_neighbors && prefill.prefetch_tasks.empty());
+    const auto metrics = corpus.metrics();
+    require(metrics.corpus_queries == 1);
+    require(metrics.neighbor_aggregations == 1);
+    require(metrics.row_normalizations == 3);
+    require(metrics.layer_proximity_applications == 1);
+    require(metrics.prefetch_tasks == 4);
+    require(metrics.prefetch_tasks == before_prefill.prefetch_tasks);
+    request.cancel();
+}
+
 } // namespace
 
 int main() {
@@ -188,5 +271,7 @@ int main() {
     test_zero_similarity_is_not_a_neighbor();
     test_most_similar_replacement();
     test_request_prediction_drives_only_lru_victim();
+    test_prefetch_queue_priority_coalescing_and_cancellation();
+    test_prediction_creates_future_multilayer_tasks_once();
     return 0;
 }

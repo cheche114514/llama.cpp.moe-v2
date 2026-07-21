@@ -524,6 +524,9 @@ struct common_params {
     bool        moe_eamc_eviction = false; // Phase 8 batch-1 decode EAMC victim selection                  // NOLINT
     uint32_t    moe_eamc_capacity = 64; // maximum complete decode request EAMs                            // NOLINT
     uint32_t    moe_eamc_neighbors = 4; // neighbors aggregated for one decode EAMC query                   // NOLINT
+    bool        moe_eamc_prefetch = false; // Phase 9 batch-1 decode predictive prefetch                    // NOLINT
+    uint32_t    moe_eamc_prefetch_layers = 4; // future layers covered by each pEAM                          // NOLINT
+    uint32_t    moe_eamc_prefetch_queue_capacity = 64; // bounded speculative task queue                    // NOLINT
     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
 
     std::vector<std::string> in_files;   // all input files

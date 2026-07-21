@@ -1573,6 +1573,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_eamc_eviction = params.moe_eamc_eviction;
     mparams.moe_eamc_capacity = params.moe_eamc_capacity;
     mparams.moe_eamc_neighbors = params.moe_eamc_neighbors;
+    mparams.moe_eamc_prefetch = params.moe_eamc_prefetch;
+    mparams.moe_eamc_prefetch_layers = params.moe_eamc_prefetch_layers;
+    mparams.moe_eamc_prefetch_queue_capacity = params.moe_eamc_prefetch_queue_capacity;
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -1699,12 +1702,29 @@ bool common_moe_eamc_metrics_log(llama_context * ctx) {
         " proximity_applications=%" PRIu64 " appends=%" PRIu64
         " similar_replacements=%" PRIu64 " victim_selections=%" PRIu64
         " batch_rejections=%" PRIu64 " prefetch_tasks=%" PRIu64
+        " prefetch_enqueued=%" PRIu64 " prefetch_coalesced=%" PRIu64
+        " prefetch_canceled=%" PRIu64 " prefetch_submitted=%" PRIu64
+        " prefetch_completed=%" PRIu64 " prefetch_hits=%" PRIu64
+        " prefetch_late=%" PRIu64 " prefetch_prediction_candidates=%" PRIu64
+        " prefetch_prediction_true_positives=%" PRIu64
+        " prefetch_demand_experts=%" PRIu64
+        " prefetch_h2d_bytes=%" PRIu64 " prefetch_useful_bytes=%" PRIu64
+        " prefetch_wasted_bytes=%" PRIu64 " prefetch_queue_peak=%u"
+        " prefetch_in_flight_peak=%u"
         " sidecar_writes=%" PRIu64 " corpus_size=%u corpus_capacity=%u\n",
         metrics.decode_observations, metrics.corpus_queries,
         metrics.neighbor_aggregations, metrics.row_normalizations,
         metrics.layer_proximity_applications, metrics.corpus_appends,
         metrics.similar_replacements, metrics.victim_selections,
         metrics.batch_rejections, metrics.prefetch_tasks,
+        metrics.prefetch_enqueued, metrics.prefetch_coalesced,
+        metrics.prefetch_canceled, metrics.prefetch_submitted,
+        metrics.prefetch_completed, metrics.prefetch_hits,
+        metrics.prefetch_late, metrics.prefetch_prediction_candidates,
+        metrics.prefetch_prediction_true_positives, metrics.prefetch_demand_experts,
+        metrics.prefetch_h2d_bytes, metrics.prefetch_useful_bytes,
+        metrics.prefetch_wasted_bytes, metrics.prefetch_queue_peak,
+        metrics.prefetch_in_flight_peak,
         metrics.sidecar_writes, metrics.corpus_size, metrics.corpus_capacity);
     return true;
 }

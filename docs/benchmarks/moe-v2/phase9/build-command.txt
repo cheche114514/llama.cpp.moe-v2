@@ -1,0 +1,1 @@
+cmake --build build-phase9-gate --parallel 32 

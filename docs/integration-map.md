@@ -335,3 +335,29 @@ Phase 8 creates no prefetch work. Its `prefetch_tasks` metric remains zero by
 construction, and target logs confirm zero prefill query/append/victim activity.
 Future multi-layer queue ownership, task cancellation, precision/recall, and
 EAMC+prefetch performance remain exclusively Phase 9 work.
+
+## Phase 9 decode-only EAMC prefetch integration
+
+| Area | Phase 9 location | Implemented behavior |
+| --- | --- | --- |
+| Typed opt-in | `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}` | `--moe-eamc-prefetch` enables decode-only future-layer work and implies EAMC eviction; queue and lookahead bounds are explicit |
+| One-pass prediction | `src/llama-moe-eamc.{h,cpp}` | One neighbor query aggregates and row-normalizes one pEAM, then applies layer proximity once across the matrix |
+| Multi-layer queue | `src/llama-moe-eamc.{h,cpp}` | Bounded priority queue coalesces `(epoch, layer, expert)`, orders demand above speculative work, replaces only a lower-priority queued task, and cancels stale epochs/layers |
+| Speculative cache admission | `src/llama-moe-demand.{h,cpp}` | Generation-safe admission creates no compute reference or pin; completed predictions become ordinary residents visible to exact demand |
+| Actual H2D | `src/llama-moe-demand.cpp` | Copies a complete future expert from HostRamStore through one dedicated reusable pinned buffer on the existing transfer backend and records a task event |
+| Demand ordering | `src/llama-moe-demand.cpp` | Current demand and exact wave work are submitted first; at most one non-cancelable speculative transfer is in flight |
+| Request cancellation | `src/llama-context.cpp`, `src/llama-model.cpp` | End, cancel, and destruction drain queued work by request epoch at a synchronized request safe point |
+| Metrics | `include/llama.h`, `src/llama-moe-{eamc,demand}.cpp` | Separates prediction candidates/true positives/actual experts from submitted/completed/hit/late tasks and useful/wasted H2D bytes |
+| Unit/fault tests | `tests/test-moe-{eamc,demand}.cpp` | Covers ordering, bounded replacement, duplicate coalescing, stale cancellation, invalid tasks, non-pinning admission, cache-hit transition, and stale generation rejection |
+| Target workflow | `tests/test-moe-prefetch-runtime.cpp` | Runs two semantic requests in one model/context, retains the model-owned corpus, clears request memory, saves second-request logits, and emits raw timing/prefetch metrics |
+
+The first Phase 9 implementation uses one speculative in-flight ticket. This is
+deliberately smaller than the multi-layer metadata queue: CUDA work already
+submitted to a stream cannot be canceled, so the bound prevents a backlog from
+delaying later demand. The next target boundary synchronizes only its relevant
+prefetch event. No backend-wide/device-wide synchronization, generic eval
+callback, SSD read, `n_ubatch` override, or process-global runtime is added.
+
+Prefill reaches the scheduler with a null EAMC request pointer. The target
+negative gate checks that neighbor queries, corpus updates, prediction tasks,
+queue submissions, speculative H2D bytes, and sidecar writes all remain zero.

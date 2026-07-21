@@ -1,0 +1,18 @@
+ common/arg.cpp            |  22 +++
+ common/common.cpp         |  20 +++
+ common/common.h           |   3 +
+ docs/architecture.md      |  51 ++++++-
+ docs/integration-map.md   |  26 ++++
+ docs/v2-progress.md       | 102 ++++++++++++-
+ include/llama.h           |  18 +++
+ src/llama-context.cpp     |  10 ++
+ src/llama-model.cpp       |  40 ++++-
+ src/llama-model.h         |   1 +
+ src/llama-moe-demand.cpp  | 382 +++++++++++++++++++++++++++++++++++++++++++++-
+ src/llama-moe-demand.h    |  41 ++++-
+ src/llama-moe-eamc.cpp    | 285 +++++++++++++++++++++++++++++++---
+ src/llama-moe-eamc.h      | 113 +++++++++++++-
+ tests/CMakeLists.txt      |   1 +
+ tests/test-moe-demand.cpp |  27 ++++
+ tests/test-moe-eamc.cpp   |  95 +++++++++++-
+ 17 files changed, 1193 insertions(+), 44 deletions(-)

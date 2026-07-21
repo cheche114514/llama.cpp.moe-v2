@@ -135,6 +135,32 @@ void test_eamc_priority_changes_only_victim_choice() {
     require_throws([&] { cache.plan({2}, &invalid); });
 }
 
+void test_speculative_admission_is_unpinned_and_generation_safe() {
+    llama_moe_lru_slot_cache cache(4, 1);
+    const auto plan = cache.plan_prefetch(2);
+    require(plan.required == std::vector<uint32_t>({2}));
+    require(plan.misses == 1 && plan.loads.size() == 1);
+    const auto first = cache.commit_prefetch(plan);
+    require(cache.slots()[0].logical_expert == 2);
+    require(cache.slots()[0].references == 0);
+    require(cache.slots()[0].state == llama_moe_slot_state::h2d_pending);
+    require(cache.complete_prefetch(first));
+    require(cache.slots()[0].state == llama_moe_slot_state::resident);
+
+    const auto demand = cache.plan({2});
+    require(demand.hits == 1 && demand.misses == 0);
+    const auto demand_ticket = cache.commit(demand, 1);
+    require(cache.complete(demand_ticket));
+    require(cache.release(demand_ticket));
+
+    const auto second = cache.commit_prefetch(cache.plan_prefetch(1));
+    require(cache.cancel_prefetch(second));
+    const auto third = cache.commit_prefetch(cache.plan_prefetch(3));
+    require(!cache.complete_prefetch(second));
+    require(cache.complete_prefetch(third));
+    require(cache.page_table()[1] == -1 && cache.page_table()[3] == 0);
+}
+
 void test_wave_planner_preserves_routes() {
     const std::vector<int32_t> ids = {3, 1, 3, 4, 2, 1, 5};
     const auto plan = llama_moe_plan_waves(ids, 6, 2, 3);
@@ -269,6 +295,7 @@ int main() {
     test_failed_plan_is_not_published();
     test_full_capacity_uses_identity_slots();
     test_eamc_priority_changes_only_victim_choice();
+    test_speculative_admission_is_unpinned_and_generation_safe();
     test_wave_planner_preserves_routes();
     test_wave_route_packing();
     test_bank_pipeline_ordering_and_faults();

@@ -1,0 +1,14 @@
+acb19ddd01c7d0dae55605d5f4f711c2bae6de99d17ef059e531e581db9684d4  docs/benchmarks/moe-v2/phase9/ctest-list.json
+cba870cdd454a1641554aa914b9f72112df40afe8e7851636309e4b09dda6200  docs/benchmarks/moe-v2/phase9/eamc-only-demand-metrics.json
+41e0993fd81106c9cfcb7c5fcc2b4f68774c4eb88b90566184b19703573bf908  docs/benchmarks/moe-v2/phase9/eamc-only-metrics.json
+67b8c6b85f35d71f9b25d935ecf976b897ce15f39ed1821bf633001f4eeecfdd  docs/benchmarks/moe-v2/phase9/eamc-only-tpot.json
+92a26d516dd88c443644590fe56306adcd2f48c487497f3853b6455b314496bc  docs/benchmarks/moe-v2/phase9/patched-off-bench.json
+5b6fb28f62965f3200da5101b35363f42aeecdf3cbe2efbbb2b175ad72f4b52b  docs/benchmarks/moe-v2/phase9/patched-off-results.json
+9c382d9f380f24a9ef2b014f3af5ebe113c52d8cdefdc234272136da0e3bdfe5  docs/benchmarks/moe-v2/phase9/performance-comparison.json
+352f16128cf1febc1c0473c99f2d68dd3cbea4e27ca7f4ec94f6945ff4badbee  docs/benchmarks/moe-v2/phase9/phase9-performance.json
+aab4e1d3dcbe43f9315fb05a6cf8c49945219f78937f4923bd58b0a7d5304134  docs/benchmarks/moe-v2/phase9/phase9-prefetch-results.json
+492707014f35d0f92fb6c2de059741ce8f745ffc99eb4221430e7a465d79ab9b  docs/benchmarks/moe-v2/phase9/prefetch-demand-metrics.json
+3dbf566e515e516d0bb7eda43bad068c11519cf4acfc0be2f6cdba9304419eb5  docs/benchmarks/moe-v2/phase9/prefetch-metrics.json
+7f59690d1683a4abf0c3c77b965acc063e1924bc1b9379b4d18db79453897ea3  docs/benchmarks/moe-v2/phase9/prefetch-tpot.json
+e44ea848a60a85cb1312216868901e661cbb0db995636f4cf000f87e74a3b92a  docs/benchmarks/moe-v2/phase9/eamc-only-logits.bin
+e44ea848a60a85cb1312216868901e661cbb0db995636f4cf000f87e74a3b92a  docs/benchmarks/moe-v2/phase9/prefetch-logits.bin

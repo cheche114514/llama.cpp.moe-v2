@@ -4142,6 +4142,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
     add_opt(common_arg(
+        {"--moe-eamc-prefetch"},
+        "enable Phase 9 batch-1 decode future-layer EAMC prefetch",
+        [](common_params & params) {
+            params.moe_eamc_prefetch = true;
+            params.moe_eamc_eviction = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+    add_opt(common_arg(
+        {"--moe-eamc-prefetch-layers"}, "N",
+        "future decode layers covered by each EAMC prediction",
+        [](common_params & params, const std::string & value) {
+            params.moe_eamc_prefetch_layers = std::stoul(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+    add_opt(common_arg(
+        {"--moe-eamc-prefetch-queue"}, "N",
+        "maximum queued decode EAMC prefetch tasks",
+        [](common_params & params, const std::string & value) {
+            params.moe_eamc_prefetch_queue_capacity = std::stoul(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+    add_opt(common_arg(
         {"--tensor-filter"}, "REGEX",
         "filter tensor names for debug output (regex pattern, can be specified multiple times)",
         [](common_params & params, const std::string & value) {

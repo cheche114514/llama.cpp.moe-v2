@@ -666,6 +666,7 @@ struct llama_model {
     bool moe_static_slots_enabled() const;
     bool moe_demand_slots_enabled() const;
     llama_moe_eamc_corpus * moe_eamc_corpus() const;
+    void moe_eamc_prefetch_cancel(llama_moe_eamc_request & request) const;
     ggml_status moe_demand_prepare(
             ggml_backend_t ids_backend,
             ggml_backend_t compute_backend,

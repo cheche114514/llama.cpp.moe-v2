@@ -1,0 +1,23 @@
+Internal ctest changing into directory: /workspace/build-phase9-sanitize-final
+Test project /workspace/build-phase9-sanitize-final
+    Start 29: test-moe-store
+1/5 Test #29: test-moe-store ...................   Passed    0.44 sec
+    Start 30: test-moe-static
+2/5 Test #30: test-moe-static ..................   Passed    0.40 sec
+    Start 32: test-moe-demand
+3/5 Test #32: test-moe-demand ..................   Passed    0.38 sec
+    Start 33: test-moe-eamc
+4/5 Test #33: test-moe-eamc ....................   Passed    0.37 sec
+    Start 34: test-moe-scheduler
+5/5 Test #34: test-moe-scheduler ...............   Passed    0.54 sec
+
+100% tests passed, 0 tests failed out of 5
+
+Label Time Summary:
+main    =   2.13 sec*proc (5 tests)
+
+Total Test time (real) =   2.14 sec
+
+real	0m2.162s
+user	0m1.029s
+sys	0m1.095s

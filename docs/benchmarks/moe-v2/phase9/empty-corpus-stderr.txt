@@ -1,0 +1,28 @@
+0.00.083.555 I llama_completion: llama backend init
+0.00.083.565 I llama_completion: load the model and apply lora adapter, if any
+4.23.035.470 I llama_completion: llama threadpool init, n_threads = 16
+4.23.036.528 I 
+4.23.036.637 I system_info: n_threads = 16 (n_threads_batch = 16) / 128 | CUDA : ARCHS = 890 | USE_GRAPHS = 1 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+4.23.036.639 I 
+4.23.054.304 I sampler seed: 42
+4.23.054.333 I sampler params: 
+	repeat_last_n = 64, repeat_penalty = 1.000, frequency_penalty = 0.000, presence_penalty = 0.000
+	dry_multiplier = 0.000, dry_base = 1.750, dry_allowed_length = 2, dry_penalty_last_n = -1
+	top_k = 20, top_p = 0.950, min_p = 0.050, xtc_probability = 0.000, xtc_threshold = 0.100, typical_p = 1.000, top_n_sigma = -1.000, temp = 0.000
+	mirostat = 0, mirostat_lr = 0.100, mirostat_ent = 5.000, adaptive_target = -1.000, adaptive_decay = 0.900
+4.23.054.356 I sampler chain: logits -> ?penalties -> ?dry -> ?top-n-sigma -> top-k -> ?typical -> top-p -> min-p -> ?xtc -> temp-ext -> dist 
+4.23.054.361 I generate: n_ctx = 512, n_batch = 512, n_predict = 2, n_keep = 0
+4.23.054.362 I 
+4.24.454.677 I decode EAMC metrics: observations=40 queries=40 aggregations=0 row_normalizations=0 proximity_applications=0 appends=1 similar_replacements=0 victim_selections=0 batch_rejections=0 prefetch_tasks=0 prefetch_enqueued=0 prefetch_coalesced=0 prefetch_canceled=0 prefetch_submitted=0 prefetch_completed=0 prefetch_hits=0 prefetch_late=0 prefetch_prediction_candidates=0 prefetch_prediction_true_positives=0 prefetch_demand_experts=0 prefetch_h2d_bytes=0 prefetch_useful_bytes=0 prefetch_wasted_bytes=0 prefetch_queue_peak=0 prefetch_in_flight_peak=0 sidecar_writes=0 corpus_size=1 corpus_capacity=64
+4.24.454.688 I common_perf_print:    sampling time =       2.59 ms
+4.24.454.692 I common_perf_print:    samplers time =       0.39 ms /     8 tokens
+4.24.454.698 I common_perf_print:        load time =  262663.13 ms
+4.24.454.701 I common_perf_print: prompt eval time =    1323.25 ms /     6 tokens (  220.54 ms per token,     4.53 tokens per second)
+4.24.454.702 I common_perf_print:        eval time =      73.39 ms /     1 runs   (   73.39 ms per token,    13.62 tokens per second)
+4.24.454.703 I common_perf_print:       total time =    1419.25 ms /     7 tokens
+4.24.454.704 I common_perf_print: unaccounted time =      20.02 ms /   1.4 %      (total - sampling - prompt eval - eval) / (total)
+4.24.454.704 I common_perf_print:    graphs reused =          0
+
+real	4m27.478s
+user	3m58.419s
+sys	0m28.404s

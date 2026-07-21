@@ -1,0 +1,1 @@
+CUDA_VISIBLE_DEVICES=0 build-phase9-gate/bin/test-moe-prefetch-runtime /models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf build-phase2-data/Qwen3.6-35B-A3B-UD-Q4_K_M.moev2 eamc-only docs/benchmarks/moe-v2/phase9/eamc-only-logits.bin 

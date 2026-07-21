@@ -1,0 +1,1 @@
+cmake --build build-phase9-sanitize-final --target test-moe-store test-moe-static test-moe-demand test-moe-eamc test-moe-scheduler --parallel 24 

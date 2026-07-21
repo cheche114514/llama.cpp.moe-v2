@@ -62,7 +62,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
 | 6 - asynchronous transfer overlap | COMPLETE | Build 699/699; CTest 51/51; event-order and sanitizer gates; target golden; Patched-off parity; Nsight device overlap passed |
 | 7 - credible LRU baseline | COMPLETE | Build 699/699; CTest 51/51; sanitizers and golden gates; conserved metrics; same-harness cold/warm Stock, Patched-off, Full-resident-v2, and LRU-demand results |
 | 8 - decode-only EAMC eviction | COMPLETE | Build 702/702; CTest 52/52; sanitizers; request lifecycle/math/replacement/victim tests; target prefill isolation and decode accumulation; Patched-off parity |
-| 9 - decode-only EAMC prefetch | NOT STARTED | Phase 8 must pass first |
+| 9 - decode-only EAMC prefetch | COMPLETE (DEFAULT OFF) | Build 704/704; CTest 52/52; sanitizers; byte-exact populated-corpus logits; real future H2D/hit/waste accounting; no stable TPOT gain, so promotion gate keeps it disabled |
 | 10 - optional SSD cold tier | NOT STARTED | Host DRAM path and Phase 9 gates must pass first |
 
 ## Phase 0 record
@@ -873,6 +873,106 @@ derived gates are in `docs/benchmarks/moe-v2/phase8/`. The initial corpus is
 memory-only and the completion integration intentionally rejects interactive
 multi-turn mode because request boundaries there are not yet explicit. Phase 9
 may begin; no Phase 9 code is included in this commit.
+
+## Phase 9 record
+
+### Scope and invariants
+
+Phase 9 starts from commit
+`81282b3f08d51a7ed5679ab43491adb96c8893ca`. It extends the decode-only EAMC
+path with bounded future-layer predictive prefetch after all Phase 0-8 gates
+passed.
+
+- Prefill remains telemetry-only and creates, submits, or consumes no EAMC
+  prediction or prefetch task.
+- Only an explicit batch-1 decode request may query the EAMC corpus and create
+  future-layer tasks.
+- One neighbor search produces one pEAM. Neighbor aggregation and row
+  normalization occur once per prediction, and layer proximity is applied
+  exactly once when task priority is produced.
+- A prefetch task names a future layer and logical expert and must cause a real
+  host-DRAM-to-GPU transfer before that layer's demand boundary. Current-layer
+  victim scoring alone is not prefetch.
+- Demand has strict priority over speculative work. Queued stale tasks are
+  canceled before submission; already submitted stale work is never used
+  without a generation check and is counted as wasted.
+- Duplicate tasks are coalesced by request epoch, layer, and expert. Queue and
+  staging memory are bounded.
+- Speculative cache admission does not pin slots or create compute references.
+  Demand may turn a completed prefetched resident into a normal cache hit.
+- Transfers use event tickets and never require a layer-wide backend or device
+  synchronization. Host DRAM remains the only backing store.
+- The runtime remains model/device scoped, request epochs are context scoped,
+  and no sidecar write occurs on the token hot path.
+- Disabled EAMC and disabled offload paths must preserve the Phase 8 and Stock
+  behavior and performance gates.
+
+The gate requires pure scheduler tests for ordering, coalescing, cancellation,
+generation rejection, accounting, and prefill isolation; cache-admission and
+fault-injection tests; fresh CUDA build and regression; sanitizer checks;
+target golden logits; a populated-corpus decode workflow proving real future
+H2D and prefetch hits; EAMC-only versus EAMC+prefetch measurements; and a
+forbidden-path audit.
+
+### Implementation
+
+- `llama_moe_prefetch_queue` is bounded and model owned. Demand ranks above
+  speculative work; future tasks then rank by the pEAM probability with layer
+  proximity applied once. Duplicate `(epoch, layer, expert)` tasks coalesce,
+  lower-priority work is replaced at capacity, and stale/superseded generations
+  are canceled before submission.
+- One EAMC query returns current victim priorities and future-layer candidates.
+  It performs one neighbor aggregation, one normalization pass per row, and
+  one matrix-wide layer-proximity conversion. It does not repeat corpus search
+  for queue construction.
+- The demand runtime submits exact current work first, then at most one future
+  expert group from HostRamStore through a dedicated reusable pinned buffer on
+  the transfer backend. A task event and cache generation ticket protect the
+  copy. Already submitted work is completed and accounted, never described as
+  cancelable.
+- Speculative admission creates no compute reference or pin. Demand can consume
+  a completed prediction as an ordinary resident hit. Incorrect predictions
+  remain legal evictable residents and their task bytes are counted as wasted.
+- Request end/cancel and context destruction cancel queued work by request
+  epoch at a safe point. Prefill passes a null EAMC request and cannot touch
+  the queue or prediction registry.
+- Metrics separate prediction candidates/true positives/actual experts from
+  queue work, transfer submissions, hits, lateness, and useful/wasted bytes.
+
+### Gate result
+
+- Fresh CUDA Release build: 704/704 with no compiler warnings.
+- Dedicated MoE tests: 7/7; complete main regression: 52/52 in 1685.49 seconds.
+- ASan/UBSan: 5/5. Compute Sanitizer: zero errors and zero leaked bytes.
+- Unit/fault tests cover priority ordering, bounded replacement, demand rank,
+  duplicate coalescing, stale epoch/layer and superseded-generation
+  cancellation, invalid tasks, non-pinning admission, prefetch-hit transition,
+  cancel, and stale generation rejection.
+- Target prefill reports zero EAMC observations, queries, appends, task/queue
+  work, predictive H2D, and sidecar writes. Its logits are byte exact with LRU.
+- A target empty-corpus decode performs 40 observations and one request append
+  but zero predictive work.
+- The populated-corpus harness executes two 16-token requests across 40 MoE
+  layers. EAMC-only and EAMC+prefetch token streams and final logits are byte
+  exact. Two complete request EAMs are appended, never one per decode call.
+- Phase 9 produces 19200 future-layer tasks, submits five real H2D transfers,
+  and completes all five. One is useful: 1900544 useful plus 7602176 wasted
+  bytes equals 9502720 predictive H2D bytes.
+- Prediction-set precision/recall are both 48.117%; submitted-transfer
+  precision is 20.000%; queue and in-flight peaks are 32 and 1.
+- Patched-off is 5120.657 pp512 and 157.926 tg128, -0.010% and -0.698% versus
+  the same-commit Stock reference. The disabled-path 2% gate passes.
+- EAMC+prefetch lowers the measured host-visible demand stall by 5.257%, but
+  regresses TTFT by 21.920% and TPOT P50/P95 by 5.128%/14.786% versus EAMC-only.
+  The performance-promotion gate therefore keeps prefetch disabled by default.
+- The final forbidden-path audit finds no generic eval callback, `n_ubatch=1`,
+  backend/device-wide synchronization, SSD/fread path, or mutable process-global
+  runtime.
+
+All commands, raw logs/JSON, logits, hashes, sanitizer output, source diff, and
+derived gates are in `docs/benchmarks/moe-v2/phase9/`. Phase 9 implementation
+and measurement are complete, but it is not promoted as the default policy.
+Phase 10 remains not started.
 
 ## Design corrections applied to the source documents
 

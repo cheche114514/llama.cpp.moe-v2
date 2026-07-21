@@ -212,7 +212,22 @@ extern "C" {
         uint64_t victim_selections;
         uint64_t batch_rejections;
         uint64_t prefetch_tasks;
+        uint64_t prefetch_enqueued;
+        uint64_t prefetch_coalesced;
+        uint64_t prefetch_canceled;
+        uint64_t prefetch_submitted;
+        uint64_t prefetch_completed;
+        uint64_t prefetch_hits;
+        uint64_t prefetch_late;
+        uint64_t prefetch_prediction_candidates;
+        uint64_t prefetch_prediction_true_positives;
+        uint64_t prefetch_demand_experts;
+        uint64_t prefetch_h2d_bytes;
+        uint64_t prefetch_useful_bytes;
+        uint64_t prefetch_wasted_bytes;
         uint64_t sidecar_writes;
+        uint32_t prefetch_queue_peak;
+        uint32_t prefetch_in_flight_peak;
         uint32_t corpus_size;
         uint32_t corpus_capacity;
     };
@@ -361,6 +376,8 @@ extern "C" {
         // Decode-only Phase 8 EAMC corpus bounds. Used only when moe_eamc_eviction is true.
         uint32_t moe_eamc_capacity;
         uint32_t moe_eamc_neighbors;
+        uint32_t moe_eamc_prefetch_layers;
+        uint32_t moe_eamc_prefetch_queue_capacity;
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
@@ -372,6 +389,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool moe_eamc_eviction; // enable batch-1 decode EAMC victim selection [EXPERIMENTAL]
+        bool moe_eamc_prefetch; // enable Phase 9 decode-only future-layer prefetch [EXPERIMENTAL]
     };
 
     struct llama_sampler_seq_config {

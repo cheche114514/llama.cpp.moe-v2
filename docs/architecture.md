@@ -455,13 +455,14 @@ Prediction uses multiple valid neighbors:
 5. Apply layer proximity exactly once in that priority conversion.
 6. Submit bounded future-layer prefetch tasks.
 
-Phase 8 implements steps 1-5 only for decode eviction. Step 6 is the Phase 9
-gate. Similarity is evaluated only over rows already observed in the current
-partial request. Zero-similarity entries are not neighbors. Positive neighbors
-are similarity weighted, every output row is normalized in one pass, and
-layer proximity is applied once when the probability row becomes an eviction
-priority. The current layer has proximity one; Phase 9 will use nontrivial
-distances for future-layer task priority.
+Phase 8 implements steps 1-5 only for decode eviction. Phase 9 implements step
+6 behind a separate opt-in. Similarity is evaluated only over rows already
+observed in the current partial request. Zero-similarity entries are not
+neighbors. Positive neighbors are similarity weighted, every output row is
+normalized in one pass, and layer proximity is applied once when the
+probability row becomes an eviction priority. The current layer has proximity
+one; Phase 9 uses the same one-pass matrix conversion to assign nontrivial
+distances to future-layer tasks.
 
 The LRU planner chooses the lowest predicted-use priority among slots that are
 already legal victims, with ordinary recency as its deterministic tie-breaker.
@@ -471,6 +472,42 @@ slots, and it does not change the exact router-required expert set.
 EAMC-only means EAMC influences decode eviction but creates no prefetch tasks.
 EAMC+prefetch is valid only when future-layer tasks enter the transfer queue and
 their precision, recall, coverage, lateness, and wasted bytes are measured.
+
+### Phase 9 predictive prefetch
+
+One decode router observation performs one corpus query. The result contains
+the current-layer victim priorities and up to the configured number of future
+rows. Each future row contributes its highest-probability experts to a bounded
+model-owned queue. A task is keyed by request epoch, target layer, and logical
+expert, so newer evidence coalesces duplicates rather than growing the queue.
+
+The queue orders direct demand before speculative work, then uses the pEAM
+probability multiplied by layer proximity exactly once. The production demand
+path does not wait in this queue: it submits required misses first. Only after
+the current transfer-ready dependency is recorded may the runtime submit one
+speculative expert. The first version intentionally allows at most one
+speculative H2D in flight. This bounds pinned memory and the amount of already
+submitted CUDA work that cannot be canceled.
+
+Speculative admission has no compute reference and never pins a cache slot. It
+publishes `h2d_pending` metadata with a generation ticket, copies one complete
+expert group from HostRamStore through a dedicated reusable pinned buffer, and
+records a dedicated transfer event. At the target layer, the host waits only
+for that task event. A matching expert becomes an ordinary resident cache hit;
+an incorrect or stale transfer becomes an evictable resident and its bytes are
+reported as wasted. A generation mismatch is rejected.
+
+Queued tasks whose epoch is obsolete or whose target boundary has arrived are
+canceled before submission. Explicit request end/cancel and context destruction
+also drain the request epoch at a safe point. Already submitted work is not
+claimed to be cancelable; it is completed, generation checked, and accounted.
+
+Prediction precision and recall use the exact set relationship at each target
+layer: predicted candidates, actual unique router experts, and their
+intersection are recorded separately from transfer submissions and cache hits.
+H2D bytes are partitioned into useful, wasted, and still-in-flight bytes; the
+Phase 9 request safe-point gate requires no remainder. Prefill never creates a
+prediction registry, queue task, speculative admission, or transfer.
 
 Phase 8 has no sidecar implementation. Any later checkpoint must occur in a
 background worker or explicit safe point; no token or router boundary may

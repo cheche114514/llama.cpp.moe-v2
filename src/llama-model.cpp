@@ -1054,12 +1054,29 @@ llama_model::~llama_model() {
             " proximity_applications=%" PRIu64 " appends=%" PRIu64
             " similar_replacements=%" PRIu64 " victim_selections=%" PRIu64
             " batch_rejections=%" PRIu64 " prefetch_tasks=%" PRIu64
+            " prefetch_enqueued=%" PRIu64 " prefetch_coalesced=%" PRIu64
+            " prefetch_canceled=%" PRIu64 " prefetch_submitted=%" PRIu64
+            " prefetch_completed=%" PRIu64 " prefetch_hits=%" PRIu64
+            " prefetch_late=%" PRIu64 " prefetch_prediction_candidates=%" PRIu64
+            " prefetch_prediction_true_positives=%" PRIu64
+            " prefetch_demand_experts=%" PRIu64
+            " prefetch_h2d_bytes=%" PRIu64 " prefetch_useful_bytes=%" PRIu64
+            " prefetch_wasted_bytes=%" PRIu64 " prefetch_queue_peak=%u"
+            " prefetch_in_flight_peak=%u"
             " sidecar_writes=%" PRIu64 "\n",
             __func__, metrics.decode_observations, metrics.corpus_queries,
             metrics.neighbor_aggregations, metrics.row_normalizations,
             metrics.layer_proximity_applications, metrics.corpus_appends,
             metrics.similar_replacements, metrics.victim_selections,
-            metrics.batch_rejections, metrics.prefetch_tasks, metrics.sidecar_writes);
+            metrics.batch_rejections, metrics.prefetch_tasks,
+            metrics.prefetch_enqueued, metrics.prefetch_coalesced,
+            metrics.prefetch_canceled, metrics.prefetch_submitted,
+            metrics.prefetch_completed, metrics.prefetch_hits,
+            metrics.prefetch_late, metrics.prefetch_prediction_candidates,
+            metrics.prefetch_prediction_true_positives, metrics.prefetch_demand_experts,
+            metrics.prefetch_h2d_bytes, metrics.prefetch_useful_bytes,
+            metrics.prefetch_wasted_bytes, metrics.prefetch_queue_peak,
+            metrics.prefetch_in_flight_peak, metrics.sidecar_writes);
     }
     if (pimpl->moe_demand) {
         const auto metrics = pimpl->moe_demand->metrics();
@@ -1750,6 +1767,12 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
             params.moe_eamc_neighbors < 2 || params.moe_eamc_neighbors > params.moe_eamc_capacity)) {
         throw std::runtime_error("invalid decode EAMC capacity or neighbor count");
     }
+    if (params.moe_eamc_prefetch && (!params.moe_eamc_eviction ||
+            params.moe_eamc_prefetch_layers == 0 ||
+            params.moe_eamc_prefetch_layers >= hparams.n_layer() ||
+            params.moe_eamc_prefetch_queue_capacity == 0)) {
+        throw std::runtime_error("invalid decode EAMC prefetch configuration");
+    }
     if (arch != LLM_ARCH_QWEN35MOE) {
         throw std::runtime_error("MoE slots currently support qwen35moe only");
     }
@@ -1810,13 +1833,17 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
             hparams.n_expert,
             hparams.n_expert_used,
             params.moe_slots_per_layer,
+            params.moe_eamc_prefetch,
+            params.moe_eamc_prefetch_queue_capacity,
             device,
             buft,
             sources);
         if (params.moe_eamc_eviction) {
             pimpl->moe_eamc = std::make_unique<llama_moe_eamc_corpus>(
                 hparams.n_layer(), hparams.n_expert,
-                params.moe_eamc_capacity, params.moe_eamc_neighbors);
+                params.moe_eamc_capacity, params.moe_eamc_neighbors,
+                params.moe_eamc_prefetch ? params.moe_eamc_prefetch_layers : 0,
+                params.moe_eamc_prefetch ? hparams.n_expert_used : 0);
         }
     }
 
@@ -2236,6 +2263,12 @@ llama_moe_eamc_corpus * llama_model::moe_eamc_corpus() const {
     return pimpl->moe_eamc.get();
 }
 
+void llama_model::moe_eamc_prefetch_cancel(llama_moe_eamc_request & request) const {
+    if (pimpl->moe_demand) {
+        pimpl->moe_demand->cancel_prefetch(request);
+    }
+}
+
 ggml_status llama_model::moe_demand_prepare(
         ggml_backend_t ids_backend,
         ggml_backend_t compute_backend,
@@ -2608,6 +2641,8 @@ llama_model_params llama_model_default_params() {
         /*.moe_slots_per_layer         =*/ 0,
         /*.moe_eamc_capacity           =*/ 64,
         /*.moe_eamc_neighbors          =*/ 4,
+        /*.moe_eamc_prefetch_layers    =*/ 4,
+        /*.moe_eamc_prefetch_queue_capacity =*/ 64,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_direct_io               =*/ false,
@@ -2617,6 +2652,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.moe_eamc_eviction           =*/ false,
+        /*.moe_eamc_prefetch           =*/ false,
     };
 
     return result;

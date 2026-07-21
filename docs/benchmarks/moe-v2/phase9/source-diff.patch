@@ -1,0 +1,1850 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 6329ad216..169c14fd3 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4141,6 +4141,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_eamc_neighbors = std::stoul(value);
+         }
+     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-eamc-prefetch"},
++        "enable Phase 9 batch-1 decode future-layer EAMC prefetch",
++        [](common_params & params) {
++            params.moe_eamc_prefetch = true;
++            params.moe_eamc_eviction = true;
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-eamc-prefetch-layers"}, "N",
++        "future decode layers covered by each EAMC prediction",
++        [](common_params & params, const std::string & value) {
++            params.moe_eamc_prefetch_layers = std::stoul(value);
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-eamc-prefetch-queue"}, "N",
++        "maximum queued decode EAMC prefetch tasks",
++        [](common_params & params, const std::string & value) {
++            params.moe_eamc_prefetch_queue_capacity = std::stoul(value);
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+     add_opt(common_arg(
+         {"--tensor-filter"}, "REGEX",
+         "filter tensor names for debug output (regex pattern, can be specified multiple times)",
+diff --git a/common/common.cpp b/common/common.cpp
+index ccdcbedc4..ea4f7844f 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1573,6 +1573,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.moe_eamc_eviction = params.moe_eamc_eviction;
+     mparams.moe_eamc_capacity = params.moe_eamc_capacity;
+     mparams.moe_eamc_neighbors = params.moe_eamc_neighbors;
++    mparams.moe_eamc_prefetch = params.moe_eamc_prefetch;
++    mparams.moe_eamc_prefetch_layers = params.moe_eamc_prefetch_layers;
++    mparams.moe_eamc_prefetch_queue_capacity = params.moe_eamc_prefetch_queue_capacity;
+ 
+     if (params.kv_overrides.empty()) {
+         mparams.kv_overrides = NULL;
+@@ -1699,12 +1702,29 @@ bool common_moe_eamc_metrics_log(llama_context * ctx) {
+         " proximity_applications=%" PRIu64 " appends=%" PRIu64
+         " similar_replacements=%" PRIu64 " victim_selections=%" PRIu64
+         " batch_rejections=%" PRIu64 " prefetch_tasks=%" PRIu64
++        " prefetch_enqueued=%" PRIu64 " prefetch_coalesced=%" PRIu64
++        " prefetch_canceled=%" PRIu64 " prefetch_submitted=%" PRIu64
++        " prefetch_completed=%" PRIu64 " prefetch_hits=%" PRIu64
++        " prefetch_late=%" PRIu64 " prefetch_prediction_candidates=%" PRIu64
++        " prefetch_prediction_true_positives=%" PRIu64
++        " prefetch_demand_experts=%" PRIu64
++        " prefetch_h2d_bytes=%" PRIu64 " prefetch_useful_bytes=%" PRIu64
++        " prefetch_wasted_bytes=%" PRIu64 " prefetch_queue_peak=%u"
++        " prefetch_in_flight_peak=%u"
+         " sidecar_writes=%" PRIu64 " corpus_size=%u corpus_capacity=%u\n",
+         metrics.decode_observations, metrics.corpus_queries,
+         metrics.neighbor_aggregations, metrics.row_normalizations,
+         metrics.layer_proximity_applications, metrics.corpus_appends,
+         metrics.similar_replacements, metrics.victim_selections,
+         metrics.batch_rejections, metrics.prefetch_tasks,
++        metrics.prefetch_enqueued, metrics.prefetch_coalesced,
++        metrics.prefetch_canceled, metrics.prefetch_submitted,
++        metrics.prefetch_completed, metrics.prefetch_hits,
++        metrics.prefetch_late, metrics.prefetch_prediction_candidates,
++        metrics.prefetch_prediction_true_positives, metrics.prefetch_demand_experts,
++        metrics.prefetch_h2d_bytes, metrics.prefetch_useful_bytes,
++        metrics.prefetch_wasted_bytes, metrics.prefetch_queue_peak,
++        metrics.prefetch_in_flight_peak,
+         metrics.sidecar_writes, metrics.corpus_size, metrics.corpus_capacity);
+     return true;
+ }
+diff --git a/common/common.h b/common/common.h
+index 16bc6bd87..5c0816da1 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -524,6 +524,9 @@ struct common_params {
+     bool        moe_eamc_eviction = false; // Phase 8 batch-1 decode EAMC victim selection                  // NOLINT
+     uint32_t    moe_eamc_capacity = 64; // maximum complete decode request EAMs                            // NOLINT
+     uint32_t    moe_eamc_neighbors = 4; // neighbors aggregated for one decode EAMC query                   // NOLINT
++    bool        moe_eamc_prefetch = false; // Phase 9 batch-1 decode predictive prefetch                    // NOLINT
++    uint32_t    moe_eamc_prefetch_layers = 4; // future layers covered by each pEAM                          // NOLINT
++    uint32_t    moe_eamc_prefetch_queue_capacity = 64; // bounded speculative task queue                    // NOLINT
+     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
+ 
+     std::vector<std::string> in_files;   // all input files
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 2067071de..b98a9e71e 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -455,13 +455,14 @@ Prediction uses multiple valid neighbors:
+ 5. Apply layer proximity exactly once in that priority conversion.
+ 6. Submit bounded future-layer prefetch tasks.
+ 
+-Phase 8 implements steps 1-5 only for decode eviction. Step 6 is the Phase 9
+-gate. Similarity is evaluated only over rows already observed in the current
+-partial request. Zero-similarity entries are not neighbors. Positive neighbors
+-are similarity weighted, every output row is normalized in one pass, and
+-layer proximity is applied once when the probability row becomes an eviction
+-priority. The current layer has proximity one; Phase 9 will use nontrivial
+-distances for future-layer task priority.
++Phase 8 implements steps 1-5 only for decode eviction. Phase 9 implements step
++6 behind a separate opt-in. Similarity is evaluated only over rows already
++observed in the current partial request. Zero-similarity entries are not
++neighbors. Positive neighbors are similarity weighted, every output row is
++normalized in one pass, and layer proximity is applied once when the
++probability row becomes an eviction priority. The current layer has proximity
++one; Phase 9 uses the same one-pass matrix conversion to assign nontrivial
++distances to future-layer tasks.
+ 
+ The LRU planner chooses the lowest predicted-use priority among slots that are
+ already legal victims, with ordinary recency as its deterministic tie-breaker.
+@@ -472,6 +473,42 @@ EAMC-only means EAMC influences decode eviction but creates no prefetch tasks.
+ EAMC+prefetch is valid only when future-layer tasks enter the transfer queue and
+ their precision, recall, coverage, lateness, and wasted bytes are measured.
+ 
++### Phase 9 predictive prefetch
++
++One decode router observation performs one corpus query. The result contains
++the current-layer victim priorities and up to the configured number of future
++rows. Each future row contributes its highest-probability experts to a bounded
++model-owned queue. A task is keyed by request epoch, target layer, and logical
++expert, so newer evidence coalesces duplicates rather than growing the queue.
++
++The queue orders direct demand before speculative work, then uses the pEAM
++probability multiplied by layer proximity exactly once. The production demand
++path does not wait in this queue: it submits required misses first. Only after
++the current transfer-ready dependency is recorded may the runtime submit one
++speculative expert. The first version intentionally allows at most one
++speculative H2D in flight. This bounds pinned memory and the amount of already
++submitted CUDA work that cannot be canceled.
++
++Speculative admission has no compute reference and never pins a cache slot. It
++publishes `h2d_pending` metadata with a generation ticket, copies one complete
++expert group from HostRamStore through a dedicated reusable pinned buffer, and
++records a dedicated transfer event. At the target layer, the host waits only
++for that task event. A matching expert becomes an ordinary resident cache hit;
++an incorrect or stale transfer becomes an evictable resident and its bytes are
++reported as wasted. A generation mismatch is rejected.
++
++Queued tasks whose epoch is obsolete or whose target boundary has arrived are
++canceled before submission. Explicit request end/cancel and context destruction
++also drain the request epoch at a safe point. Already submitted work is not
++claimed to be cancelable; it is completed, generation checked, and accounted.
++
++Prediction precision and recall use the exact set relationship at each target
++layer: predicted candidates, actual unique router experts, and their
++intersection are recorded separately from transfer submissions and cache hits.
++H2D bytes are partitioned into useful, wasted, and still-in-flight bytes; the
++Phase 9 request safe-point gate requires no remainder. Prefill never creates a
++prediction registry, queue task, speculative admission, or transfer.
++
+ Phase 8 has no sidecar implementation. Any later checkpoint must occur in a
+ background worker or explicit safe point; no token or router boundary may
+ perform synchronous sidecar persistence.
+diff --git a/docs/integration-map.md b/docs/integration-map.md
+index 27a7360ac..724931706 100644
+--- a/docs/integration-map.md
++++ b/docs/integration-map.md
+@@ -335,3 +335,29 @@ Phase 8 creates no prefetch work. Its `prefetch_tasks` metric remains zero by
+ construction, and target logs confirm zero prefill query/append/victim activity.
+ Future multi-layer queue ownership, task cancellation, precision/recall, and
+ EAMC+prefetch performance remain exclusively Phase 9 work.
++
++## Phase 9 decode-only EAMC prefetch integration
++
++| Area | Phase 9 location | Implemented behavior |
++| --- | --- | --- |
++| Typed opt-in | `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}` | `--moe-eamc-prefetch` enables decode-only future-layer work and implies EAMC eviction; queue and lookahead bounds are explicit |
++| One-pass prediction | `src/llama-moe-eamc.{h,cpp}` | One neighbor query aggregates and row-normalizes one pEAM, then applies layer proximity once across the matrix |
++| Multi-layer queue | `src/llama-moe-eamc.{h,cpp}` | Bounded priority queue coalesces `(epoch, layer, expert)`, orders demand above speculative work, replaces only a lower-priority queued task, and cancels stale epochs/layers |
++| Speculative cache admission | `src/llama-moe-demand.{h,cpp}` | Generation-safe admission creates no compute reference or pin; completed predictions become ordinary residents visible to exact demand |
++| Actual H2D | `src/llama-moe-demand.cpp` | Copies a complete future expert from HostRamStore through one dedicated reusable pinned buffer on the existing transfer backend and records a task event |
++| Demand ordering | `src/llama-moe-demand.cpp` | Current demand and exact wave work are submitted first; at most one non-cancelable speculative transfer is in flight |
++| Request cancellation | `src/llama-context.cpp`, `src/llama-model.cpp` | End, cancel, and destruction drain queued work by request epoch at a synchronized request safe point |
++| Metrics | `include/llama.h`, `src/llama-moe-{eamc,demand}.cpp` | Separates prediction candidates/true positives/actual experts from submitted/completed/hit/late tasks and useful/wasted H2D bytes |
++| Unit/fault tests | `tests/test-moe-{eamc,demand}.cpp` | Covers ordering, bounded replacement, duplicate coalescing, stale cancellation, invalid tasks, non-pinning admission, cache-hit transition, and stale generation rejection |
++| Target workflow | `tests/test-moe-prefetch-runtime.cpp` | Runs two semantic requests in one model/context, retains the model-owned corpus, clears request memory, saves second-request logits, and emits raw timing/prefetch metrics |
++
++The first Phase 9 implementation uses one speculative in-flight ticket. This is
++deliberately smaller than the multi-layer metadata queue: CUDA work already
++submitted to a stream cannot be canceled, so the bound prevents a backlog from
++delaying later demand. The next target boundary synchronizes only its relevant
++prefetch event. No backend-wide/device-wide synchronization, generic eval
++callback, SSD read, `n_ubatch` override, or process-global runtime is added.
++
++Prefill reaches the scheduler with a null EAMC request pointer. The target
++negative gate checks that neighbor queries, corpus updates, prediction tasks,
++queue submissions, speculative H2D bytes, and sidecar writes all remain zero.
+diff --git a/docs/v2-progress.md b/docs/v2-progress.md
+index 30575a352..63c9ac38f 100644
+--- a/docs/v2-progress.md
++++ b/docs/v2-progress.md
+@@ -62,7 +62,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
+ | 6 - asynchronous transfer overlap | COMPLETE | Build 699/699; CTest 51/51; event-order and sanitizer gates; target golden; Patched-off parity; Nsight device overlap passed |
+ | 7 - credible LRU baseline | COMPLETE | Build 699/699; CTest 51/51; sanitizers and golden gates; conserved metrics; same-harness cold/warm Stock, Patched-off, Full-resident-v2, and LRU-demand results |
+ | 8 - decode-only EAMC eviction | COMPLETE | Build 702/702; CTest 52/52; sanitizers; request lifecycle/math/replacement/victim tests; target prefill isolation and decode accumulation; Patched-off parity |
+-| 9 - decode-only EAMC prefetch | NOT STARTED | Phase 8 must pass first |
++| 9 - decode-only EAMC prefetch | COMPLETE (DEFAULT OFF) | Build 704/704; CTest 52/52; sanitizers; byte-exact populated-corpus logits; real future H2D/hit/waste accounting; no stable TPOT gain, so promotion gate keeps it disabled |
+ | 10 - optional SSD cold tier | NOT STARTED | Host DRAM path and Phase 9 gates must pass first |
+ 
+ ## Phase 0 record
+@@ -874,6 +874,106 @@ memory-only and the completion integration intentionally rejects interactive
+ multi-turn mode because request boundaries there are not yet explicit. Phase 9
+ may begin; no Phase 9 code is included in this commit.
+ 
++## Phase 9 record
++
++### Scope and invariants
++
++Phase 9 starts from commit
++`81282b3f08d51a7ed5679ab43491adb96c8893ca`. It extends the decode-only EAMC
++path with bounded future-layer predictive prefetch after all Phase 0-8 gates
++passed.
++
++- Prefill remains telemetry-only and creates, submits, or consumes no EAMC
++  prediction or prefetch task.
++- Only an explicit batch-1 decode request may query the EAMC corpus and create
++  future-layer tasks.
++- One neighbor search produces one pEAM. Neighbor aggregation and row
++  normalization occur once per prediction, and layer proximity is applied
++  exactly once when task priority is produced.
++- A prefetch task names a future layer and logical expert and must cause a real
++  host-DRAM-to-GPU transfer before that layer's demand boundary. Current-layer
++  victim scoring alone is not prefetch.
++- Demand has strict priority over speculative work. Queued stale tasks are
++  canceled before submission; already submitted stale work is never used
++  without a generation check and is counted as wasted.
++- Duplicate tasks are coalesced by request epoch, layer, and expert. Queue and
++  staging memory are bounded.
++- Speculative cache admission does not pin slots or create compute references.
++  Demand may turn a completed prefetched resident into a normal cache hit.
++- Transfers use event tickets and never require a layer-wide backend or device
++  synchronization. Host DRAM remains the only backing store.
++- The runtime remains model/device scoped, request epochs are context scoped,
++  and no sidecar write occurs on the token hot path.
++- Disabled EAMC and disabled offload paths must preserve the Phase 8 and Stock
++  behavior and performance gates.
++
++The gate requires pure scheduler tests for ordering, coalescing, cancellation,
++generation rejection, accounting, and prefill isolation; cache-admission and
++fault-injection tests; fresh CUDA build and regression; sanitizer checks;
++target golden logits; a populated-corpus decode workflow proving real future
++H2D and prefetch hits; EAMC-only versus EAMC+prefetch measurements; and a
++forbidden-path audit.
++
++### Implementation
++
++- `llama_moe_prefetch_queue` is bounded and model owned. Demand ranks above
++  speculative work; future tasks then rank by the pEAM probability with layer
++  proximity applied once. Duplicate `(epoch, layer, expert)` tasks coalesce,
++  lower-priority work is replaced at capacity, and stale/superseded generations
++  are canceled before submission.
++- One EAMC query returns current victim priorities and future-layer candidates.
++  It performs one neighbor aggregation, one normalization pass per row, and
++  one matrix-wide layer-proximity conversion. It does not repeat corpus search
++  for queue construction.
++- The demand runtime submits exact current work first, then at most one future
++  expert group from HostRamStore through a dedicated reusable pinned buffer on
++  the transfer backend. A task event and cache generation ticket protect the
++  copy. Already submitted work is completed and accounted, never described as
++  cancelable.
++- Speculative admission creates no compute reference or pin. Demand can consume
++  a completed prediction as an ordinary resident hit. Incorrect predictions
++  remain legal evictable residents and their task bytes are counted as wasted.
++- Request end/cancel and context destruction cancel queued work by request
++  epoch at a safe point. Prefill passes a null EAMC request and cannot touch
++  the queue or prediction registry.
++- Metrics separate prediction candidates/true positives/actual experts from
++  queue work, transfer submissions, hits, lateness, and useful/wasted bytes.
++
++### Gate result
++
++- Fresh CUDA Release build: 704/704 with no compiler warnings.
++- Dedicated MoE tests: 7/7; complete main regression: 52/52 in 1685.49 seconds.
++- ASan/UBSan: 5/5. Compute Sanitizer: zero errors and zero leaked bytes.
++- Unit/fault tests cover priority ordering, bounded replacement, demand rank,
++  duplicate coalescing, stale epoch/layer and superseded-generation
++  cancellation, invalid tasks, non-pinning admission, prefetch-hit transition,
++  cancel, and stale generation rejection.
++- Target prefill reports zero EAMC observations, queries, appends, task/queue
++  work, predictive H2D, and sidecar writes. Its logits are byte exact with LRU.
++- A target empty-corpus decode performs 40 observations and one request append
++  but zero predictive work.
++- The populated-corpus harness executes two 16-token requests across 40 MoE
++  layers. EAMC-only and EAMC+prefetch token streams and final logits are byte
++  exact. Two complete request EAMs are appended, never one per decode call.
++- Phase 9 produces 19200 future-layer tasks, submits five real H2D transfers,
++  and completes all five. One is useful: 1900544 useful plus 7602176 wasted
++  bytes equals 9502720 predictive H2D bytes.
++- Prediction-set precision/recall are both 48.117%; submitted-transfer
++  precision is 20.000%; queue and in-flight peaks are 32 and 1.
++- Patched-off is 5120.657 pp512 and 157.926 tg128, -0.010% and -0.698% versus
++  the same-commit Stock reference. The disabled-path 2% gate passes.
++- EAMC+prefetch lowers the measured host-visible demand stall by 5.257%, but
++  regresses TTFT by 21.920% and TPOT P50/P95 by 5.128%/14.786% versus EAMC-only.
++  The performance-promotion gate therefore keeps prefetch disabled by default.
++- The final forbidden-path audit finds no generic eval callback, `n_ubatch=1`,
++  backend/device-wide synchronization, SSD/fread path, or mutable process-global
++  runtime.
++
++All commands, raw logs/JSON, logits, hashes, sanitizer output, source diff, and
++derived gates are in `docs/benchmarks/moe-v2/phase9/`. Phase 9 implementation
++and measurement are complete, but it is not promoted as the default policy.
++Phase 10 remains not started.
++
+ ## Design corrections applied to the source documents
+ 
+ The source execution recommendation allowed a separate prefill EAMC. The user
+diff --git a/include/llama.h b/include/llama.h
+index d17b66374..dfb9d530a 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -212,7 +212,22 @@ extern "C" {
+         uint64_t victim_selections;
+         uint64_t batch_rejections;
+         uint64_t prefetch_tasks;
++        uint64_t prefetch_enqueued;
++        uint64_t prefetch_coalesced;
++        uint64_t prefetch_canceled;
++        uint64_t prefetch_submitted;
++        uint64_t prefetch_completed;
++        uint64_t prefetch_hits;
++        uint64_t prefetch_late;
++        uint64_t prefetch_prediction_candidates;
++        uint64_t prefetch_prediction_true_positives;
++        uint64_t prefetch_demand_experts;
++        uint64_t prefetch_h2d_bytes;
++        uint64_t prefetch_useful_bytes;
++        uint64_t prefetch_wasted_bytes;
+         uint64_t sidecar_writes;
++        uint32_t prefetch_queue_peak;
++        uint32_t prefetch_in_flight_peak;
+         uint32_t corpus_size;
+         uint32_t corpus_capacity;
+     };
+@@ -361,6 +376,8 @@ extern "C" {
+         // Decode-only Phase 8 EAMC corpus bounds. Used only when moe_eamc_eviction is true.
+         uint32_t moe_eamc_capacity;
+         uint32_t moe_eamc_neighbors;
++        uint32_t moe_eamc_prefetch_layers;
++        uint32_t moe_eamc_prefetch_queue_capacity;
+ 
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+@@ -372,6 +389,7 @@ extern "C" {
+         bool no_host;         // bypass host buffer allowing extra buffers to be used
+         bool no_alloc;        // only load metadata and simulate memory allocations
+         bool moe_eamc_eviction; // enable batch-1 decode EAMC victim selection [EXPERIMENTAL]
++        bool moe_eamc_prefetch; // enable Phase 9 decode-only future-layer prefetch [EXPERIMENTAL]
+     };
+ 
+     struct llama_sampler_seq_config {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 78f9cc01c..26f5575e9 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -505,6 +505,14 @@ llama_context::~llama_context() {
+     if (moe_activation_telemetry && moe_activation_telemetry->has_pending()) {
+         synchronize();
+     }
++    if (moe_eamc_request && moe_eamc_request->active()) {
++        try {
++            synchronize();
++            model.moe_eamc_prefetch_cancel(*moe_eamc_request);
++            moe_eamc_request->cancel();
++        } catch (...) {
++        }
++    }
+ 
+     if (!model.hparams.no_alloc) {
+         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+@@ -830,6 +838,7 @@ int llama_context::moe_eamc_request_end() {
+     }
+     try {
+         synchronize();
++        model.moe_eamc_prefetch_cancel(*moe_eamc_request);
+         moe_eamc_request->end();
+         return 0;
+     } catch (const std::exception & e) {
+@@ -844,6 +853,7 @@ int llama_context::moe_eamc_request_cancel() {
+     }
+     try {
+         synchronize();
++        model.moe_eamc_prefetch_cancel(*moe_eamc_request);
+         moe_eamc_request->cancel();
+         return 0;
+     } catch (const std::exception & e) {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index a43f10381..43a01b73d 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1054,12 +1054,29 @@ llama_model::~llama_model() {
+             " proximity_applications=%" PRIu64 " appends=%" PRIu64
+             " similar_replacements=%" PRIu64 " victim_selections=%" PRIu64
+             " batch_rejections=%" PRIu64 " prefetch_tasks=%" PRIu64
++            " prefetch_enqueued=%" PRIu64 " prefetch_coalesced=%" PRIu64
++            " prefetch_canceled=%" PRIu64 " prefetch_submitted=%" PRIu64
++            " prefetch_completed=%" PRIu64 " prefetch_hits=%" PRIu64
++            " prefetch_late=%" PRIu64 " prefetch_prediction_candidates=%" PRIu64
++            " prefetch_prediction_true_positives=%" PRIu64
++            " prefetch_demand_experts=%" PRIu64
++            " prefetch_h2d_bytes=%" PRIu64 " prefetch_useful_bytes=%" PRIu64
++            " prefetch_wasted_bytes=%" PRIu64 " prefetch_queue_peak=%u"
++            " prefetch_in_flight_peak=%u"
+             " sidecar_writes=%" PRIu64 "\n",
+             __func__, metrics.decode_observations, metrics.corpus_queries,
+             metrics.neighbor_aggregations, metrics.row_normalizations,
+             metrics.layer_proximity_applications, metrics.corpus_appends,
+             metrics.similar_replacements, metrics.victim_selections,
+-            metrics.batch_rejections, metrics.prefetch_tasks, metrics.sidecar_writes);
++            metrics.batch_rejections, metrics.prefetch_tasks,
++            metrics.prefetch_enqueued, metrics.prefetch_coalesced,
++            metrics.prefetch_canceled, metrics.prefetch_submitted,
++            metrics.prefetch_completed, metrics.prefetch_hits,
++            metrics.prefetch_late, metrics.prefetch_prediction_candidates,
++            metrics.prefetch_prediction_true_positives, metrics.prefetch_demand_experts,
++            metrics.prefetch_h2d_bytes, metrics.prefetch_useful_bytes,
++            metrics.prefetch_wasted_bytes, metrics.prefetch_queue_peak,
++            metrics.prefetch_in_flight_peak, metrics.sidecar_writes);
+     }
+     if (pimpl->moe_demand) {
+         const auto metrics = pimpl->moe_demand->metrics();
+@@ -1750,6 +1767,12 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
+             params.moe_eamc_neighbors < 2 || params.moe_eamc_neighbors > params.moe_eamc_capacity)) {
+         throw std::runtime_error("invalid decode EAMC capacity or neighbor count");
+     }
++    if (params.moe_eamc_prefetch && (!params.moe_eamc_eviction ||
++            params.moe_eamc_prefetch_layers == 0 ||
++            params.moe_eamc_prefetch_layers >= hparams.n_layer() ||
++            params.moe_eamc_prefetch_queue_capacity == 0)) {
++        throw std::runtime_error("invalid decode EAMC prefetch configuration");
++    }
+     if (arch != LLM_ARCH_QWEN35MOE) {
+         throw std::runtime_error("MoE slots currently support qwen35moe only");
+     }
+@@ -1810,13 +1833,17 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
+             hparams.n_expert,
+             hparams.n_expert_used,
+             params.moe_slots_per_layer,
++            params.moe_eamc_prefetch,
++            params.moe_eamc_prefetch_queue_capacity,
+             device,
+             buft,
+             sources);
+         if (params.moe_eamc_eviction) {
+             pimpl->moe_eamc = std::make_unique<llama_moe_eamc_corpus>(
+                 hparams.n_layer(), hparams.n_expert,
+-                params.moe_eamc_capacity, params.moe_eamc_neighbors);
++                params.moe_eamc_capacity, params.moe_eamc_neighbors,
++                params.moe_eamc_prefetch ? params.moe_eamc_prefetch_layers : 0,
++                params.moe_eamc_prefetch ? hparams.n_expert_used : 0);
+         }
+     }
+ 
+@@ -2236,6 +2263,12 @@ llama_moe_eamc_corpus * llama_model::moe_eamc_corpus() const {
+     return pimpl->moe_eamc.get();
+ }
+ 
++void llama_model::moe_eamc_prefetch_cancel(llama_moe_eamc_request & request) const {
++    if (pimpl->moe_demand) {
++        pimpl->moe_demand->cancel_prefetch(request);
++    }
++}
++
+ ggml_status llama_model::moe_demand_prepare(
+         ggml_backend_t ids_backend,
+         ggml_backend_t compute_backend,
+@@ -2608,6 +2641,8 @@ llama_model_params llama_model_default_params() {
+         /*.moe_slots_per_layer         =*/ 0,
+         /*.moe_eamc_capacity           =*/ 64,
+         /*.moe_eamc_neighbors          =*/ 4,
++        /*.moe_eamc_prefetch_layers    =*/ 4,
++        /*.moe_eamc_prefetch_queue_capacity =*/ 64,
+         /*.vocab_only                  =*/ false,
+         /*.use_mmap                    =*/ true,
+         /*.use_direct_io               =*/ false,
+@@ -2617,6 +2652,7 @@ llama_model_params llama_model_default_params() {
+         /*.no_host                     =*/ false,
+         /*.no_alloc                    =*/ false,
+         /*.moe_eamc_eviction           =*/ false,
++        /*.moe_eamc_prefetch           =*/ false,
+     };
+ 
+     return result;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 3c3f1457a..783157920 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -666,6 +666,7 @@ struct llama_model {
+     bool moe_static_slots_enabled() const;
+     bool moe_demand_slots_enabled() const;
+     llama_moe_eamc_corpus * moe_eamc_corpus() const;
++    void moe_eamc_prefetch_cancel(llama_moe_eamc_request & request) const;
+     ggml_status moe_demand_prepare(
+             ggml_backend_t ids_backend,
+             ggml_backend_t compute_backend,
+diff --git a/src/llama-moe-demand.cpp b/src/llama-moe-demand.cpp
+index db564fc7d..e1a5a2e8b 100644
+--- a/src/llama-moe-demand.cpp
++++ b/src/llama-moe-demand.cpp
+@@ -422,6 +422,70 @@ llama_moe_slot_plan llama_moe_lru_slot_cache::plan(
+     return result;
+ }
+ 
++llama_moe_slot_plan llama_moe_lru_slot_cache::plan_prefetch(uint32_t logical_expert) const {
++    if (logical_expert >= n_expert_) {
++        throw std::out_of_range("prefetch MoE logical expert is out of range");
++    }
++    llama_moe_slot_plan result;
++    result.base_version = version_;
++    result.clock_after = clock_;
++    result.slots_after = slots_;
++    result.page_table_after = page_table_;
++    result.required.push_back(logical_expert);
++
++    const int32_t existing = result.page_table_after[logical_expert];
++    if (existing >= 0) {
++        if ((size_t) existing >= result.slots_after.size() ||
++                result.slots_after[(size_t) existing].logical_expert != (int32_t) logical_expert ||
++                result.slots_after[(size_t) existing].state == llama_moe_slot_state::empty) {
++            throw std::runtime_error("prefetch MoE page table and slot state disagree");
++        }
++        result.hits = 1;
++        return result;
++    }
++
++    size_t victim = result.slots_after.size();
++    if (result.slots_after.size() == n_expert_ &&
++            result.slots_after[logical_expert].state == llama_moe_slot_state::empty) {
++        victim = logical_expert;
++    }
++    if (victim == result.slots_after.size()) {
++        victim = std::find_if(result.slots_after.begin(), result.slots_after.end(), [](const auto & record) {
++            return record.state == llama_moe_slot_state::empty;
++        }) - result.slots_after.begin();
++    }
++    if (victim == result.slots_after.size()) {
++        uint64_t oldest = std::numeric_limits<uint64_t>::max();
++        for (size_t i = 0; i < result.slots_after.size(); ++i) {
++            const auto & candidate = result.slots_after[i];
++            if (candidate.references == 0 && candidate.state == llama_moe_slot_state::resident &&
++                    candidate.last_used < oldest) {
++                oldest = candidate.last_used;
++                victim = i;
++            }
++        }
++    }
++    if (victim == result.slots_after.size()) {
++        throw std::runtime_error("no evictable prefetch MoE slot is available");
++    }
++
++    auto & record = result.slots_after[victim];
++    const int32_t evicted = record.logical_expert;
++    if (evicted >= 0) {
++        result.page_table_after[(uint32_t) evicted] = -1;
++        result.evictions = 1;
++    }
++    record.logical_expert = (int32_t) logical_expert;
++    record.generation++;
++    record.last_used = ++result.clock_after;
++    record.references = 0;
++    record.state = llama_moe_slot_state::h2d_pending;
++    result.page_table_after[logical_expert] = (int32_t) victim;
++    result.loads.push_back({logical_expert, (uint32_t) victim, record.generation, evicted});
++    result.misses = 1;
++    return result;
++}
++
+ llama_moe_slot_ticket llama_moe_lru_slot_cache::commit(
+         const llama_moe_slot_plan & plan,
+         uint64_t ticket_id) {
+@@ -448,6 +512,25 @@ llama_moe_slot_ticket llama_moe_lru_slot_cache::commit(
+     return ticket;
+ }
+ 
++llama_moe_prefetch_slot_ticket llama_moe_lru_slot_cache::commit_prefetch(
++        const llama_moe_slot_plan & plan) {
++    if (plan.base_version != version_ || plan.required.size() != 1 || plan.loads.size() != 1 ||
++            plan.slots_after.size() != slots_.size() || plan.page_table_after.size() != page_table_.size()) {
++        throw std::runtime_error("stale or invalid prefetch MoE slot plan");
++    }
++    const auto & load = plan.loads.front();
++    if (load.logical_expert != plan.required.front() || load.slot >= slots_.size() ||
++            plan.slots_after[load.slot].references != 0 ||
++            plan.slots_after[load.slot].state != llama_moe_slot_state::h2d_pending) {
++        throw std::runtime_error("invalid prefetch MoE slot admission");
++    }
++    slots_ = plan.slots_after;
++    page_table_ = plan.page_table_after;
++    clock_ = plan.clock_after;
++    version_++;
++    return {load.logical_expert, load.slot, load.generation};
++}
++
+ bool llama_moe_lru_slot_cache::complete(const llama_moe_slot_ticket & ticket) {
+     if (ticket.id == 0 || !records_match(slots_, ticket)) {
+         return false;
+@@ -481,6 +564,37 @@ bool llama_moe_lru_slot_cache::release(const llama_moe_slot_ticket & ticket) {
+     return true;
+ }
+ 
++bool llama_moe_lru_slot_cache::complete_prefetch(const llama_moe_prefetch_slot_ticket & ticket) {
++    if (ticket.slot >= slots_.size()) {
++        return false;
++    }
++    auto & record = slots_[ticket.slot];
++    if (record.logical_expert != (int32_t) ticket.logical_expert ||
++            record.generation != ticket.generation || record.references != 0 ||
++            record.state != llama_moe_slot_state::h2d_pending) {
++        return false;
++    }
++    record.state = llama_moe_slot_state::resident;
++    return true;
++}
++
++bool llama_moe_lru_slot_cache::cancel_prefetch(const llama_moe_prefetch_slot_ticket & ticket) {
++    if (ticket.slot >= slots_.size()) {
++        return false;
++    }
++    auto & record = slots_[ticket.slot];
++    if (record.logical_expert != (int32_t) ticket.logical_expert ||
++            record.generation != ticket.generation || record.references != 0 ||
++            record.state != llama_moe_slot_state::h2d_pending) {
++        return false;
++    }
++    page_table_[ticket.logical_expert] = -1;
++    record.logical_expert = -1;
++    record.state = llama_moe_slot_state::empty;
++    version_++;
++    return true;
++}
++
+ uint32_t llama_moe_lru_slot_cache::n_expert() const {
+     return n_expert_;
+ }
+@@ -509,6 +623,8 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+         uint32_t n_expert,
+         uint32_t n_expert_used,
+         uint32_t n_slots,
++        bool prefetch_enabled,
++        uint32_t prefetch_queue_capacity,
+         ggml_backend_dev_t device,
+         ggml_backend_buffer_type_t buft,
+         const std::vector<llama_moe_static_source_layer> & sources) :
+@@ -516,7 +632,9 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+     device_(device),
+     n_expert_(n_expert),
+     n_expert_used_(n_expert_used),
+-    n_slots_(n_slots) {
++    n_slots_(n_slots),
++    prefetch_enabled_(prefetch_enabled),
++    predicted_experts_(prefetch_enabled ? (size_t) n_layer * n_expert : 0) {
+     const auto & manifest = store_.manifest();
+     if (architecture != manifest.architecture || n_layer != manifest.n_layer ||
+             n_expert != manifest.n_expert || sources.size() != n_layer) {
+@@ -525,6 +643,12 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+     if (n_slots < n_expert_used || n_slots > n_expert) {
+         throw std::runtime_error("Phase 4 slots per layer must cover decode top-k and not exceed expert count");
+     }
++    if (prefetch_enabled && prefetch_queue_capacity == 0) {
++        throw std::runtime_error("Phase 9 prefetch requires a bounded non-zero queue");
++    }
++    if (prefetch_enabled) {
++        prefetch_queue_ = std::make_unique<llama_moe_prefetch_queue>(prefetch_queue_capacity);
++    }
+     if (device == nullptr || buft == nullptr || ggml_backend_buft_get_device(buft) != device ||
+             ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+         throw std::runtime_error("Phase 4 demand MoE slots require one GPU buffer type");
+@@ -539,12 +663,16 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+         throw std::runtime_error("Phase 6 demand MoE slots require a separate transfer backend");
+     }
+     router_event_.reset(ggml_backend_event_new(device));
++    if (prefetch_enabled_) {
++        prefetch_ready_event_.reset(ggml_backend_event_new(device));
++    }
+     for (uint32_t bank = 0; bank < 2; ++bank) {
+         transfer_ready_events_[bank].reset(ggml_backend_event_new(device));
+         compute_done_events_[bank].reset(ggml_backend_event_new(device));
+     }
+     if (!router_event_ || !transfer_ready_events_[0] || !transfer_ready_events_[1] ||
+-            !compute_done_events_[0] || !compute_done_events_[1]) {
++            !compute_done_events_[0] || !compute_done_events_[1] ||
++            (prefetch_enabled_ && !prefetch_ready_event_)) {
+         throw std::runtime_error("Phase 6 demand MoE slots require per-bank backend events");
+     }
+ 
+@@ -645,6 +773,12 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+ }
+ 
+ llama_moe_demand_runtime::~llama_moe_demand_runtime() {
++    if (prefetch_in_flight_ && prefetch_ready_event_) {
++        ggml_backend_event_synchronize(prefetch_ready_event_.get());
++        states_[prefetch_in_flight_->task.target_layer].caches[0].complete_prefetch(
++            prefetch_in_flight_->slot_ticket);
++        prefetch_in_flight_.reset();
++    }
+     for (uint32_t bank = 0; bank < 2; ++bank) {
+         if (bank_pipeline_.phase(bank) != llama_moe_bank_phase::idle && transfer_ready_events_[bank]) {
+             ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
+@@ -767,13 +901,14 @@ bool llama_moe_demand_runtime::prepare(
+ 
+             std::vector<int32_t> ids(bytes / sizeof(int32_t));
+             std::memcpy(ids.data(), router_data, bytes);
+-            std::vector<float> victim_priorities;
++            llama_moe_eamc_decision eamc_decision;
+             if (eamc_request != nullptr) {
+                 if (ids.size() % n_expert_used_ != 0) {
+                     throw std::runtime_error("decode EAMC router shape is not divisible by top-k");
+                 }
+-                victim_priorities = eamc_request->observe_and_score(
++                eamc_decision = eamc_request->observe_and_predict(
+                     eamc_phase, il, ids, n_expert_used_, (uint32_t) (ids.size() / n_expert_used_));
++                reconcile_prefetch(il, ids, *eamc_request);
+             }
+             try {
+                 state.wave_plan = llama_moe_plan_waves(ids, n_expert_, n_slots_, (uint32_t) wave_count);
+@@ -786,7 +921,11 @@ bool llama_moe_demand_runtime::prepare(
+             metrics_.logical_ids += ids.size();
+             metrics_.max_waves_per_layer = std::max(
+                 metrics_.max_waves_per_layer, (uint32_t) state.wave_plan->waves.size());
+-            state.eamc_victim_priorities = std::move(victim_priorities);
++            state.eamc_victim_priorities = std::move(eamc_decision.victim_priorities);
++            if (eamc_request != nullptr) {
++                enqueue_prefetch(
++                    eamc_decision, *eamc_request, il);
++            }
+         } else if (!staged_current) {
+             release_pending(state, bank);
+         }
+@@ -1027,6 +1166,9 @@ bool llama_moe_demand_runtime::prepare(
+             state.staged_waves[next_bank] = layer_state::staged_wave{
+                 next_wave, std::move(next_plan)};
+         }
++        if (eamc_request != nullptr && wave_index + 1 == wave_count) {
++            submit_prefetch(*eamc_request, il);
++        }
+         return true;
+     } catch (const std::exception & e) {
+         for (auto it = active_pipeline_tickets.rbegin(); it != active_pipeline_tickets.rend(); ++it) {
+@@ -1106,6 +1248,220 @@ size_t llama_moe_demand_runtime::gpu_bytes() const {
+     return buffer_ ? ggml_backend_buffer_get_size(buffer_.get()) : 0;
+ }
+ 
++void llama_moe_demand_runtime::cancel_prefetch(llama_moe_eamc_request & request) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!prefetch_enabled_ || !prefetch_queue_ || request.epoch() == 0) {
++        return;
++    }
++    llama_moe_prefetch_runtime_delta delta;
++    delta.canceled = prefetch_queue_->cancel_epoch(request.epoch());
++    if (prefetch_in_flight_ && prefetch_in_flight_->task.request_epoch == request.epoch()) {
++        ggml_backend_event_synchronize(prefetch_ready_event_.get());
++        auto & cache = states_[prefetch_in_flight_->task.target_layer].caches[0];
++        if (!cache.complete_prefetch(prefetch_in_flight_->slot_ticket)) {
++            metrics_.stale_ticket_rejections++;
++        }
++        delta.completed++;
++        delta.wasted_bytes += prefetch_in_flight_->bytes;
++        prefetch_in_flight_.reset();
++    }
++    if (prediction_epoch_ == request.epoch()) {
++        std::fill(predicted_experts_.begin(), predicted_experts_.end(), 0);
++        prediction_epoch_ = 0;
++    }
++    request.record_prefetch_runtime(delta);
++}
++
++size_t llama_moe_demand_runtime::expert_bytes(uint32_t layer, uint32_t expert) const {
++    size_t result = (size_t) find_entry(layer, expert, llama_moe_expert_kind::down).length;
++    if (layers_[layer].gate_up != nullptr) {
++        const uint64_t length = find_entry(layer, expert, llama_moe_expert_kind::gate_up).length;
++        if (length > std::numeric_limits<size_t>::max() - result) {
++            throw std::runtime_error("prefetch MoE expert size overflow");
++        }
++        result += (size_t) length;
++    } else {
++        for (const auto kind : {llama_moe_expert_kind::gate, llama_moe_expert_kind::up}) {
++            const uint64_t length = find_entry(layer, expert, kind).length;
++            if (length > std::numeric_limits<size_t>::max() - result) {
++                throw std::runtime_error("prefetch MoE expert size overflow");
++            }
++            result += (size_t) length;
++        }
++    }
++    return result;
++}
++
++void llama_moe_demand_runtime::reconcile_prefetch(
++        uint32_t current_layer,
++        const std::vector<int32_t> & logical_ids,
++        llama_moe_eamc_request & request) {
++    if (!prefetch_enabled_) {
++        return;
++    }
++    llama_moe_prefetch_runtime_delta delta;
++    if (prediction_epoch_ == request.epoch()) {
++        const size_t row = (size_t) current_layer * n_expert_;
++        std::vector<uint8_t> actual(n_expert_);
++        for (int32_t logical : logical_ids) {
++            if (logical >= 0 && (uint32_t) logical < n_expert_) {
++                actual[(uint32_t) logical] = 1;
++            }
++        }
++        for (uint32_t expert = 0; expert < n_expert_; ++expert) {
++            if (predicted_experts_[row + expert]) {
++                delta.prediction_candidates++;
++                delta.prediction_true_positives += actual[expert];
++                predicted_experts_[row + expert] = 0;
++            }
++            delta.demand_experts += actual[expert];
++        }
++        if (delta.prediction_candidates == 0) {
++            delta.demand_experts = 0;
++        }
++    }
++    if (!prefetch_in_flight_ || (prefetch_in_flight_->task.request_epoch == request.epoch() &&
++            prefetch_in_flight_->task.target_layer > current_layer)) {
++        request.record_prefetch_runtime(delta);
++        return;
++    }
++
++    auto & in_flight = *prefetch_in_flight_;
++    ggml_backend_event_synchronize(prefetch_ready_event_.get());
++    auto & cache = states_[in_flight.task.target_layer].caches[0];
++    delta.completed = 1;
++    const bool valid = cache.complete_prefetch(in_flight.slot_ticket);
++    const bool useful = valid && in_flight.task.request_epoch == request.epoch() &&
++        in_flight.task.target_layer == current_layer &&
++        std::find(logical_ids.begin(), logical_ids.end(), (int32_t) in_flight.task.logical_expert) != logical_ids.end();
++    if (!valid) {
++        metrics_.stale_ticket_rejections++;
++    }
++    if (useful) {
++        delta.hits = 1;
++        delta.useful_bytes = in_flight.bytes;
++    } else {
++        delta.wasted_bytes = in_flight.bytes;
++    }
++    prefetch_in_flight_.reset();
++    request.record_prefetch_runtime(delta);
++}
++
++void llama_moe_demand_runtime::enqueue_prefetch(
++        const llama_moe_eamc_decision & decision,
++        llama_moe_eamc_request & request,
++        uint32_t current_layer) {
++    if (!prefetch_enabled_ || !prefetch_queue_) {
++        return;
++    }
++    llama_moe_prefetch_runtime_delta delta;
++    const uint64_t canceled = prefetch_queue_->cancel_stale(request.epoch(), current_layer);
++    delta.canceled = canceled;
++    delta.late = canceled;
++    if (prediction_epoch_ != request.epoch()) {
++        std::fill(predicted_experts_.begin(), predicted_experts_.end(), 0);
++        prediction_epoch_ = request.epoch();
++    }
++    for (uint32_t target = current_layer + 1; target < layers_.size(); ++target) {
++        std::vector<uint32_t> retained;
++        uint64_t generation = 0;
++        for (const auto & task : decision.prefetch_tasks) {
++            if (task.target_layer == target) {
++                retained.push_back(task.logical_expert);
++                generation = task.prediction_generation;
++            }
++        }
++        if (generation == 0) {
++            continue;
++        }
++        delta.canceled += prefetch_queue_->cancel_superseded(
++            request.epoch(), target, generation, retained);
++        const size_t row = (size_t) target * n_expert_;
++        std::fill(
++            predicted_experts_.begin() + row,
++            predicted_experts_.begin() + row + n_expert_, 0);
++    }
++    for (const auto & task : decision.prefetch_tasks) {
++        predicted_experts_[(size_t) task.target_layer * n_expert_ + task.logical_expert] = 1;
++        const auto submitted = prefetch_queue_->submit(task);
++        if (submitted == llama_moe_prefetch_submit_result::inserted) {
++            delta.enqueued++;
++        } else if (submitted == llama_moe_prefetch_submit_result::replaced) {
++            delta.enqueued++;
++            delta.canceled++;
++        } else if (submitted == llama_moe_prefetch_submit_result::coalesced) {
++            delta.coalesced++;
++        } else {
++            delta.canceled++;
++        }
++    }
++    delta.queue_peak = (uint32_t) prefetch_queue_->size();
++    request.record_prefetch_runtime(delta);
++}
++
++void llama_moe_demand_runtime::submit_prefetch(
++        llama_moe_eamc_request & request,
++        uint32_t current_layer) {
++    if (!prefetch_enabled_ || !prefetch_queue_ || prefetch_in_flight_) {
++        return;
++    }
++
++    llama_moe_prefetch_runtime_delta delta;
++    while (const auto next = prefetch_queue_->pop(request.epoch(), current_layer)) {
++        const auto task = *next;
++        auto & cache = states_[task.target_layer].caches[0];
++        llama_moe_slot_plan plan;
++        try {
++            plan = cache.plan_prefetch(task.logical_expert);
++        } catch (const std::runtime_error &) {
++            delta.canceled++;
++            continue;
++        }
++        if (plan.loads.empty()) {
++            continue;
++        }
++        const auto slot_ticket = cache.commit_prefetch(plan);
++        try {
++            const size_t bytes = expert_bytes(task.target_layer, task.logical_expert);
++            ensure_prefetch_staging(bytes);
++            auto * data = static_cast<uint8_t *>(ggml_backend_buffer_get_base(prefetch_staging_.get()));
++            size_t offset = 0;
++            const auto & slots = layers_[task.target_layer];
++            const auto & load = plan.loads.front();
++            upload_slice(transfer_backend_.get(), slots.down, task.target_layer, task.logical_expert,
++                load.slot, 0, llama_moe_expert_kind::down, data, bytes, offset);
++            if (slots.gate_up != nullptr) {
++                upload_slice(transfer_backend_.get(), slots.gate_up, task.target_layer, task.logical_expert,
++                    load.slot, 0, llama_moe_expert_kind::gate_up, data, bytes, offset);
++            } else {
++                upload_slice(transfer_backend_.get(), slots.gate, task.target_layer, task.logical_expert,
++                    load.slot, 0, llama_moe_expert_kind::gate, data, bytes, offset);
++                upload_slice(transfer_backend_.get(), slots.up, task.target_layer, task.logical_expert,
++                    load.slot, 0, llama_moe_expert_kind::up, data, bytes, offset);
++            }
++            if (offset != bytes) {
++                throw std::runtime_error("prefetch MoE staging byte count mismatch");
++            }
++            ggml_backend_event_record(prefetch_ready_event_.get(), transfer_backend_.get());
++            prefetch_in_flight_.emplace(prefetch_in_flight{task, slot_ticket, bytes});
++            delta.submitted = 1;
++            delta.h2d_bytes = bytes;
++            delta.in_flight_peak = 1;
++            break;
++        } catch (...) {
++            ggml_backend_event_record(prefetch_ready_event_.get(), transfer_backend_.get());
++            ggml_backend_event_synchronize(prefetch_ready_event_.get());
++            if (!cache.cancel_prefetch(slot_ticket)) {
++                metrics_.stale_ticket_rejections++;
++            }
++            metrics_.transfer_failures++;
++            delta.canceled++;
++            break;
++        }
++    }
++    request.record_prefetch_runtime(delta);
++}
++
+ const llama_moe_store_entry & llama_moe_demand_runtime::find_entry(
+         uint32_t layer,
+         uint32_t expert,
+@@ -1227,3 +1583,19 @@ void llama_moe_demand_runtime::ensure_transfer_staging(uint32_t bank, size_t siz
+     transfer_staging_size_[bank] = size;
+     metrics_.pinned_staging_bytes += size - previous;
+ }
++
++void llama_moe_demand_runtime::ensure_prefetch_staging(size_t size) {
++    if (!prefetch_enabled_ || size == 0 || size > max_transfer_staging_size_) {
++        throw std::runtime_error("invalid prefetch MoE staging size");
++    }
++    if (prefetch_staging_ && prefetch_staging_size_ >= size) {
++        return;
++    }
++    const size_t previous = prefetch_staging_size_;
++    prefetch_staging_.reset(ggml_backend_buft_alloc_buffer(host_buft_, size));
++    if (!prefetch_staging_) {
++        throw std::runtime_error("failed to allocate bounded prefetch MoE staging");
++    }
++    prefetch_staging_size_ = size;
++    metrics_.pinned_staging_bytes += size - previous;
++}
+diff --git a/src/llama-moe-demand.h b/src/llama-moe-demand.h
+index 18a594efb..842c8b9f7 100644
+--- a/src/llama-moe-demand.h
++++ b/src/llama-moe-demand.h
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml-backend.h"
+ #include "ggml-cpp.h"
++#include "llama-moe-eamc.h"
+ #include "llama-moe-static.h"
+ #include "llama.h"
+ 
+@@ -13,8 +14,6 @@
+ #include <string>
+ #include <vector>
+ 
+-class llama_moe_eamc_request;
+-
+ enum class llama_moe_slot_state : uint8_t {
+     empty,
+     resident,
+@@ -59,6 +58,12 @@ struct llama_moe_slot_ticket {
+     std::vector<llama_moe_slot_ticket_ref> refs;
+ };
+ 
++struct llama_moe_prefetch_slot_ticket {
++    uint32_t logical_expert = 0;
++    uint32_t slot = 0;
++    uint64_t generation = 0;
++};
++
+ struct llama_moe_wave_plan {
+     uint32_t max_waves = 0;
+     std::vector<uint32_t> active_experts;
+@@ -132,10 +137,14 @@ public:
+     llama_moe_slot_plan plan(
+             const std::vector<int32_t> & logical_ids,
+             const std::vector<float> * victim_priorities = nullptr) const;
++    llama_moe_slot_plan plan_prefetch(uint32_t logical_expert) const;
+     llama_moe_slot_ticket commit(const llama_moe_slot_plan & plan, uint64_t ticket_id);
++    llama_moe_prefetch_slot_ticket commit_prefetch(const llama_moe_slot_plan & plan);
+ 
+     bool complete(const llama_moe_slot_ticket & ticket);
+     bool release(const llama_moe_slot_ticket & ticket);
++    bool complete_prefetch(const llama_moe_prefetch_slot_ticket & ticket);
++    bool cancel_prefetch(const llama_moe_prefetch_slot_ticket & ticket);
+ 
+     uint32_t n_expert() const;
+     uint32_t n_slots() const;
+@@ -196,6 +205,8 @@ public:
+             uint32_t n_expert,
+             uint32_t n_expert_used,
+             uint32_t n_slots,
++            bool prefetch_enabled,
++            uint32_t prefetch_queue_capacity,
+             ggml_backend_dev_t device,
+             ggml_backend_buffer_type_t buft,
+             const std::vector<llama_moe_static_source_layer> & sources);
+@@ -227,6 +238,7 @@ public:
+             std::string & error);
+ 
+     llama_moe_demand_metrics metrics() const;
++    void cancel_prefetch(llama_moe_eamc_request & request);
+ 
+     uint32_t n_layer() const;
+     uint32_t n_expert() const;
+@@ -257,6 +269,12 @@ private:
+         uint32_t bank = 0;
+     };
+ 
++    struct prefetch_in_flight {
++        llama_moe_prefetch_task task;
++        llama_moe_prefetch_slot_ticket slot_ticket;
++        size_t bytes = 0;
++    };
++
+     const llama_moe_store_entry & find_entry(
+             uint32_t layer,
+             uint32_t expert,
+@@ -282,7 +300,18 @@ private:
+     void ensure_router_staging(size_t size);
+     void ensure_route_staging(uint32_t bank, size_t route_capacity);
+     void ensure_transfer_staging(uint32_t bank, size_t size);
++    void ensure_prefetch_staging(size_t size);
+     void release_pending(layer_state & state, uint32_t bank);
++    void reconcile_prefetch(
++            uint32_t current_layer,
++            const std::vector<int32_t> & logical_ids,
++            llama_moe_eamc_request & request);
++    void enqueue_prefetch(
++            const llama_moe_eamc_decision & decision,
++            llama_moe_eamc_request & request,
++            uint32_t current_layer);
++    void submit_prefetch(llama_moe_eamc_request & request, uint32_t current_layer);
++    size_t expert_bytes(uint32_t layer, uint32_t expert) const;
+ 
+     llama_moe_host_ram_store store_;
+     ggml_context_ptr ctx_ = nullptr;
+@@ -293,9 +322,11 @@ private:
+     std::array<ggml_backend_buffer_ptr, 2> presence_staging_;
+     std::array<ggml_backend_buffer_ptr, 2> route_staging_;
+     std::array<ggml_backend_buffer_ptr, 2> transfer_staging_;
++    ggml_backend_buffer_ptr prefetch_staging_ = nullptr;
+     ggml_backend_event_ptr router_event_ = nullptr;
+     std::array<ggml_backend_event_ptr, 2> transfer_ready_events_;
+     std::array<ggml_backend_event_ptr, 2> compute_done_events_;
++    ggml_backend_event_ptr prefetch_ready_event_ = nullptr;
+     std::vector<llama_moe_static_slot_layer> layers_;
+     std::vector<layer_state> states_;
+     ggml_backend_dev_t device_ = nullptr;
+@@ -304,10 +335,16 @@ private:
+     std::array<size_t, 2> route_staging_capacity_ = {};
+     std::array<size_t, 2> transfer_staging_size_ = {};
+     size_t max_transfer_staging_size_ = 0;
++    size_t prefetch_staging_size_ = 0;
+     uint32_t n_expert_ = 0;
+     uint32_t n_expert_used_ = 0;
+     uint32_t n_slots_ = 0;
++    bool prefetch_enabled_ = false;
+     uint64_t next_ticket_id_ = 1;
++    std::unique_ptr<llama_moe_prefetch_queue> prefetch_queue_;
++    std::optional<prefetch_in_flight> prefetch_in_flight_;
++    uint64_t prediction_epoch_ = 0;
++    std::vector<uint8_t> predicted_experts_;
+     llama_moe_bank_pipeline bank_pipeline_;
+     mutable std::mutex mutex_;
+     llama_moe_demand_metrics metrics_;
+diff --git a/src/llama-moe-eamc.cpp b/src/llama-moe-eamc.cpp
+index 6990bbde3..d3441409b 100644
+--- a/src/llama-moe-eamc.cpp
++++ b/src/llama-moe-eamc.cpp
+@@ -24,17 +24,169 @@ bool concrete_phase(llama_moe_activation_phase phase) {
+ 
+ } // namespace
+ 
++llama_moe_prefetch_queue::llama_moe_prefetch_queue(size_t capacity) : capacity_(capacity) {
++    if (capacity == 0) {
++        throw std::invalid_argument("decode EAMC prefetch queue capacity must be positive");
++    }
++    tasks_.reserve(capacity);
++}
++
++bool llama_moe_prefetch_queue::higher_priority(
++        const llama_moe_prefetch_task & lhs,
++        const llama_moe_prefetch_task & rhs) const {
++    if (lhs.task_class != rhs.task_class) {
++        return lhs.task_class == llama_moe_prefetch_class::demand;
++    }
++    if (lhs.priority != rhs.priority) {
++        return lhs.priority > rhs.priority;
++    }
++    if (lhs.target_layer != rhs.target_layer) {
++        return lhs.target_layer < rhs.target_layer;
++    }
++    if (lhs.logical_expert != rhs.logical_expert) {
++        return lhs.logical_expert < rhs.logical_expert;
++    }
++    return lhs.sequence < rhs.sequence;
++}
++
++bool llama_moe_prefetch_queue::same_key(
++        const llama_moe_prefetch_task & lhs,
++        const llama_moe_prefetch_task & rhs) const {
++    return lhs.task_class == rhs.task_class && lhs.request_epoch == rhs.request_epoch &&
++        lhs.target_layer == rhs.target_layer && lhs.logical_expert == rhs.logical_expert;
++}
++
++llama_moe_prefetch_submit_result llama_moe_prefetch_queue::submit(llama_moe_prefetch_task task) {
++    if (task.request_epoch == 0 || task.target_layer <= task.source_layer ||
++            !std::isfinite(task.probability) || !std::isfinite(task.priority) ||
++            task.probability <= 0.0f || task.priority <= 0.0f) {
++        throw std::invalid_argument("invalid decode EAMC prefetch task");
++    }
++    auto duplicate = std::find_if(tasks_.begin(), tasks_.end(), [&](const auto & queued) {
++        return same_key(queued, task);
++    });
++    if (duplicate != tasks_.end()) {
++        task.sequence = duplicate->sequence;
++        *duplicate = task;
++        metrics_.coalesced++;
++        return llama_moe_prefetch_submit_result::coalesced;
++    }
++
++    task.sequence = next_sequence_++;
++    if (tasks_.size() == capacity_) {
++        auto worst = std::max_element(tasks_.begin(), tasks_.end(), [&](const auto & lhs, const auto & rhs) {
++            return higher_priority(lhs, rhs);
++        });
++        if (worst == tasks_.end() || !higher_priority(task, *worst)) {
++            metrics_.rejected++;
++            return llama_moe_prefetch_submit_result::rejected;
++        }
++        *worst = task;
++        metrics_.rejected++;
++        metrics_.inserted++;
++        return llama_moe_prefetch_submit_result::replaced;
++    } else {
++        tasks_.push_back(task);
++    }
++    metrics_.inserted++;
++    metrics_.peak_size = std::max(metrics_.peak_size, (uint32_t) tasks_.size());
++    return llama_moe_prefetch_submit_result::inserted;
++}
++
++uint64_t llama_moe_prefetch_queue::cancel_stale(uint64_t request_epoch, uint32_t current_layer) {
++    const size_t before = tasks_.size();
++    tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [&](const auto & task) {
++        return task.request_epoch != request_epoch || task.target_layer <= current_layer;
++    }), tasks_.end());
++    const uint64_t canceled = before - tasks_.size();
++    metrics_.canceled += canceled;
++    return canceled;
++}
++
++uint64_t llama_moe_prefetch_queue::cancel_superseded(
++        uint64_t request_epoch,
++        uint32_t target_layer,
++        uint64_t prediction_generation,
++        const std::vector<uint32_t> & retained_experts) {
++    if (request_epoch == 0 || prediction_generation == 0) {
++        throw std::invalid_argument("invalid superseded prefetch generation");
++    }
++    const size_t before = tasks_.size();
++    tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [&](const auto & task) {
++        return task.request_epoch == request_epoch && task.target_layer == target_layer &&
++            task.prediction_generation < prediction_generation &&
++            std::find(retained_experts.begin(), retained_experts.end(), task.logical_expert) ==
++                retained_experts.end();
++    }), tasks_.end());
++    const uint64_t canceled = before - tasks_.size();
++    metrics_.canceled += canceled;
++    return canceled;
++}
++
++uint64_t llama_moe_prefetch_queue::cancel_epoch(uint64_t request_epoch) {
++    const size_t before = tasks_.size();
++    tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [&](const auto & task) {
++        return task.request_epoch == request_epoch;
++    }), tasks_.end());
++    const uint64_t canceled = before - tasks_.size();
++    metrics_.canceled += canceled;
++    return canceled;
++}
++
++std::optional<llama_moe_prefetch_task> llama_moe_prefetch_queue::pop(
++        uint64_t request_epoch,
++        uint32_t current_layer) {
++    cancel_stale(request_epoch, current_layer);
++    if (tasks_.empty()) {
++        return std::nullopt;
++    }
++    const auto best = std::min_element(tasks_.begin(), tasks_.end(), [&](const auto & lhs, const auto & rhs) {
++        return higher_priority(lhs, rhs);
++    });
++    llama_moe_prefetch_task result = *best;
++    tasks_.erase(best);
++    metrics_.popped++;
++    return result;
++}
++
++size_t llama_moe_prefetch_queue::size() const {
++    return tasks_.size();
++}
++
++size_t llama_moe_prefetch_queue::capacity() const {
++    return capacity_;
++}
++
++bool llama_moe_prefetch_queue::contains(
++        uint64_t request_epoch,
++        uint32_t target_layer,
++        uint32_t logical_expert) const {
++    return std::any_of(tasks_.begin(), tasks_.end(), [&](const auto & task) {
++        return task.request_epoch == request_epoch && task.target_layer == target_layer &&
++            task.logical_expert == logical_expert;
++    });
++}
++
++llama_moe_prefetch_queue_metrics llama_moe_prefetch_queue::metrics() const {
++    return metrics_;
++}
++
+ llama_moe_eamc_corpus::llama_moe_eamc_corpus(
+         uint32_t n_layer,
+         uint32_t n_expert,
+         uint32_t capacity,
+-        uint32_t n_neighbors) :
++        uint32_t n_neighbors,
++        uint32_t prefetch_layers,
++        uint32_t prefetch_experts) :
+     n_layer_(n_layer),
+     n_expert_(n_expert),
+     capacity_(capacity),
+-    n_neighbors_(n_neighbors) {
++    n_neighbors_(n_neighbors),
++    prefetch_layers_(prefetch_layers),
++    prefetch_experts_(prefetch_experts) {
+     if (n_layer == 0 || n_expert == 0 || capacity < 2 ||
+-            n_neighbors < 2 || n_neighbors > capacity) {
++            n_neighbors < 2 || n_neighbors > capacity || prefetch_layers >= n_layer ||
++            prefetch_experts > n_expert || ((prefetch_layers == 0) != (prefetch_experts == 0))) {
+         throw std::invalid_argument("invalid decode EAMC dimensions or capacity");
+     }
+     entries_.reserve(capacity);
+@@ -147,19 +299,19 @@ llama_moe_eamc_prediction llama_moe_eamc_corpus::predict(
+ 
+ std::vector<float> llama_moe_eamc_corpus::apply_layer_proximity(
+         const llama_moe_eamc_prediction & prediction,
+-        uint32_t current_layer,
+-        uint32_t target_layer) {
++        uint32_t current_layer) {
+     if (prediction.probabilities.size() != (size_t) n_layer_ * n_expert_ ||
+-            current_layer >= n_layer_ || target_layer >= n_layer_) {
++            current_layer >= n_layer_) {
+         throw std::invalid_argument("invalid EAMC layer-proximity input");
+     }
+-    const uint32_t distance = current_layer > target_layer ?
+-        current_layer - target_layer : target_layer - current_layer;
+-    const float proximity = 1.0f / (1.0f + (float) distance);
+-    std::vector<float> result(n_expert_);
+-    const size_t row = (size_t) target_layer * n_expert_;
+-    for (uint32_t expert = 0; expert < n_expert_; ++expert) {
+-        result[expert] = prediction.probabilities[row + expert] * proximity;
++    std::vector<float> result(prediction.probabilities);
++    for (uint32_t layer = 0; layer < n_layer_; ++layer) {
++        const uint32_t distance = current_layer > layer ? current_layer - layer : layer - current_layer;
++        const float proximity = 1.0f / (1.0f + (float) distance);
++        const size_t row = (size_t) layer * n_expert_;
++        for (uint32_t expert = 0; expert < n_expert_; ++expert) {
++            result[row + expert] *= proximity;
++        }
+     }
+     std::lock_guard<std::mutex> lock(mutex_);
+     metrics_.layer_proximity_applications++;
+@@ -215,12 +367,37 @@ void llama_moe_eamc_corpus::record_batch_rejection() {
+     metrics_.batch_rejections++;
+ }
+ 
+-void llama_moe_eamc_corpus::acquire_request() {
++void llama_moe_eamc_corpus::record_prefetch_tasks(uint64_t count) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    metrics_.prefetch_tasks += count;
++}
++
++void llama_moe_eamc_corpus::record_prefetch_runtime(const llama_moe_prefetch_runtime_delta & delta) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    metrics_.prefetch_enqueued += delta.enqueued;
++    metrics_.prefetch_coalesced += delta.coalesced;
++    metrics_.prefetch_canceled += delta.canceled;
++    metrics_.prefetch_submitted += delta.submitted;
++    metrics_.prefetch_completed += delta.completed;
++    metrics_.prefetch_hits += delta.hits;
++    metrics_.prefetch_late += delta.late;
++    metrics_.prefetch_prediction_candidates += delta.prediction_candidates;
++    metrics_.prefetch_prediction_true_positives += delta.prediction_true_positives;
++    metrics_.prefetch_demand_experts += delta.demand_experts;
++    metrics_.prefetch_h2d_bytes += delta.h2d_bytes;
++    metrics_.prefetch_useful_bytes += delta.useful_bytes;
++    metrics_.prefetch_wasted_bytes += delta.wasted_bytes;
++    metrics_.prefetch_queue_peak = std::max(metrics_.prefetch_queue_peak, delta.queue_peak);
++    metrics_.prefetch_in_flight_peak = std::max(metrics_.prefetch_in_flight_peak, delta.in_flight_peak);
++}
++
++uint64_t llama_moe_eamc_corpus::acquire_request() {
+     std::lock_guard<std::mutex> lock(mutex_);
+     if (request_active_) {
+         throw std::runtime_error("decode EAMC already has an active request for this model");
+     }
+     request_active_ = true;
++    return next_request_epoch_++;
+ }
+ 
+ void llama_moe_eamc_corpus::release_request() {
+@@ -243,6 +420,14 @@ uint32_t llama_moe_eamc_corpus::capacity() const {
+     return capacity_;
+ }
+ 
++uint32_t llama_moe_eamc_corpus::prefetch_layers() const {
++    return prefetch_layers_;
++}
++
++uint32_t llama_moe_eamc_corpus::prefetch_experts() const {
++    return prefetch_experts_;
++}
++
+ size_t llama_moe_eamc_corpus::size() const {
+     std::lock_guard<std::mutex> lock(mutex_);
+     return entries_.size();
+@@ -296,10 +481,11 @@ void llama_moe_eamc_request::begin() {
+     if (active_) {
+         throw std::runtime_error("decode EAMC request is already active");
+     }
+-    corpus_.acquire_request();
++    epoch_ = corpus_.acquire_request();
+     std::fill(counts_.begin(), counts_.end(), 0);
+     std::fill(tokens_per_layer_.begin(), tokens_per_layer_.end(), 0);
+     decode_tokens_ = 0;
++    prediction_generation_ = 0;
+     active_ = true;
+ }
+ 
+@@ -320,6 +506,7 @@ bool llama_moe_eamc_request::end() {
+     }
+     active_ = false;
+     corpus_.release_request();
++    epoch_ = 0;
+     return inserted;
+ }
+ 
+@@ -332,6 +519,8 @@ void llama_moe_eamc_request::cancel() {
+     std::fill(counts_.begin(), counts_.end(), 0);
+     std::fill(tokens_per_layer_.begin(), tokens_per_layer_.end(), 0);
+     decode_tokens_ = 0;
++    epoch_ = 0;
++    prediction_generation_ = 0;
+ }
+ 
+ bool llama_moe_eamc_request::active() const {
+@@ -358,8 +547,18 @@ std::vector<float> llama_moe_eamc_request::observe_and_score(
+         const std::vector<int32_t> & logical_ids,
+         uint32_t n_expert_used,
+         uint32_t n_tokens) {
++    return observe_and_predict(phase, layer, logical_ids, n_expert_used, n_tokens).victim_priorities;
++}
++
++llama_moe_eamc_decision llama_moe_eamc_request::observe_and_predict(
++        llama_moe_activation_phase phase,
++        uint32_t layer,
++        const std::vector<int32_t> & logical_ids,
++        uint32_t n_expert_used,
++        uint32_t n_tokens) {
++    llama_moe_eamc_decision result;
+     if (!active_ || phase == LLAMA_MOE_ACTIVATION_PHASE_PREFILL) {
+-        return {};
++        return result;
+     }
+     if (phase != LLAMA_MOE_ACTIVATION_PHASE_DECODE) {
+         throw std::invalid_argument("decode EAMC observation requires an explicit data phase");
+@@ -383,15 +582,61 @@ std::vector<float> llama_moe_eamc_request::observe_and_score(
+     corpus_.record_decode_observation();
+     const auto prediction = corpus_.predict(counts_, tokens_per_layer_);
+     if (prediction.neighbor_ids.empty()) {
+-        return {};
++        return result;
+     }
+-    return corpus_.apply_layer_proximity(prediction, layer, layer);
++
++    result.has_neighbors = true;
++    const auto priorities = corpus_.apply_layer_proximity(prediction, layer);
++    result.victim_priorities.assign(
++        priorities.begin() + row, priorities.begin() + row + corpus_.n_expert());
++
++    const uint32_t last_layer = std::min(
++        corpus_.n_layer() - 1, layer + corpus_.prefetch_layers());
++    for (uint32_t target = layer + 1; target <= last_layer; ++target) {
++        std::vector<uint32_t> experts(corpus_.n_expert());
++        for (uint32_t expert = 0; expert < corpus_.n_expert(); ++expert) {
++            experts[expert] = expert;
++        }
++        const size_t target_row = (size_t) target * corpus_.n_expert();
++        std::stable_sort(experts.begin(), experts.end(), [&](uint32_t lhs, uint32_t rhs) {
++            if (prediction.probabilities[target_row + lhs] != prediction.probabilities[target_row + rhs]) {
++                return prediction.probabilities[target_row + lhs] > prediction.probabilities[target_row + rhs];
++            }
++            return lhs < rhs;
++        });
++        experts.resize(corpus_.prefetch_experts());
++        for (uint32_t expert : experts) {
++            const float probability = prediction.probabilities[target_row + expert];
++            const float priority = priorities[target_row + expert];
++            if (probability <= 0.0f || priority <= 0.0f) {
++                continue;
++            }
++            result.prefetch_tasks.push_back({
++                llama_moe_prefetch_class::speculative,
++                epoch_,
++                prediction_generation_ + 1,
++                0,
++                layer,
++                target,
++                expert,
++                probability,
++                priority,
++            });
++        }
++    }
++    prediction_generation_++;
++    corpus_.record_prefetch_tasks(result.prefetch_tasks.size());
++    return result;
+ }
+ 
+ void llama_moe_eamc_request::record_victim_selections(uint64_t count) {
+     corpus_.record_victim_selections(count);
+ }
+ 
++void llama_moe_eamc_request::record_prefetch_runtime(const llama_moe_prefetch_runtime_delta & delta) {
++    corpus_.record_prefetch_runtime(delta);
++}
++
+ const std::vector<uint64_t> & llama_moe_eamc_request::counts() const {
+     return counts_;
+ }
+@@ -403,3 +648,7 @@ const std::vector<uint64_t> & llama_moe_eamc_request::tokens_per_layer() const {
+ uint64_t llama_moe_eamc_request::decode_tokens() const {
+     return decode_tokens_;
+ }
++
++uint64_t llama_moe_eamc_request::epoch() const {
++    return epoch_;
++}
+diff --git a/src/llama-moe-eamc.h b/src/llama-moe-eamc.h
+index cba3a4d43..a93e3f011 100644
+--- a/src/llama-moe-eamc.h
++++ b/src/llama-moe-eamc.h
+@@ -14,13 +14,101 @@ struct llama_moe_eamc_prediction {
+     std::vector<double> neighbor_similarities;
+ };
+ 
++enum class llama_moe_prefetch_class : uint8_t {
++    speculative,
++    demand,
++};
++
++struct llama_moe_prefetch_task {
++    llama_moe_prefetch_class task_class = llama_moe_prefetch_class::speculative;
++    uint64_t request_epoch = 0;
++    uint64_t prediction_generation = 0;
++    uint64_t sequence = 0;
++    uint32_t source_layer = 0;
++    uint32_t target_layer = 0;
++    uint32_t logical_expert = 0;
++    float probability = 0.0f;
++    float priority = 0.0f;
++};
++
++enum class llama_moe_prefetch_submit_result : uint8_t {
++    inserted,
++    replaced,
++    coalesced,
++    rejected,
++};
++
++struct llama_moe_prefetch_queue_metrics {
++    uint64_t inserted = 0;
++    uint64_t coalesced = 0;
++    uint64_t rejected = 0;
++    uint64_t canceled = 0;
++    uint64_t popped = 0;
++    uint32_t peak_size = 0;
++};
++
++class llama_moe_prefetch_queue {
++public:
++    explicit llama_moe_prefetch_queue(size_t capacity);
++
++    llama_moe_prefetch_submit_result submit(llama_moe_prefetch_task task);
++    std::optional<llama_moe_prefetch_task> pop(uint64_t request_epoch, uint32_t current_layer);
++    uint64_t cancel_stale(uint64_t request_epoch, uint32_t current_layer);
++    uint64_t cancel_superseded(
++            uint64_t request_epoch,
++            uint32_t target_layer,
++            uint64_t prediction_generation,
++            const std::vector<uint32_t> & retained_experts);
++    uint64_t cancel_epoch(uint64_t request_epoch);
++
++    size_t size() const;
++    size_t capacity() const;
++    bool contains(uint64_t request_epoch, uint32_t target_layer, uint32_t logical_expert) const;
++    llama_moe_prefetch_queue_metrics metrics() const;
++
++private:
++    bool higher_priority(const llama_moe_prefetch_task & lhs, const llama_moe_prefetch_task & rhs) const;
++    bool same_key(const llama_moe_prefetch_task & lhs, const llama_moe_prefetch_task & rhs) const;
++
++    size_t capacity_ = 0;
++    uint64_t next_sequence_ = 1;
++    std::vector<llama_moe_prefetch_task> tasks_;
++    llama_moe_prefetch_queue_metrics metrics_;
++};
++
++struct llama_moe_eamc_decision {
++    bool has_neighbors = false;
++    std::vector<float> victim_priorities;
++    std::vector<llama_moe_prefetch_task> prefetch_tasks;
++};
++
++struct llama_moe_prefetch_runtime_delta {
++    uint64_t enqueued = 0;
++    uint64_t coalesced = 0;
++    uint64_t canceled = 0;
++    uint64_t submitted = 0;
++    uint64_t completed = 0;
++    uint64_t hits = 0;
++    uint64_t late = 0;
++    uint64_t prediction_candidates = 0;
++    uint64_t prediction_true_positives = 0;
++    uint64_t demand_experts = 0;
++    uint64_t h2d_bytes = 0;
++    uint64_t useful_bytes = 0;
++    uint64_t wasted_bytes = 0;
++    uint32_t queue_peak = 0;
++    uint32_t in_flight_peak = 0;
++};
++
+ class llama_moe_eamc_corpus {
+ public:
+     llama_moe_eamc_corpus(
+             uint32_t n_layer,
+             uint32_t n_expert,
+             uint32_t capacity,
+-            uint32_t n_neighbors);
++            uint32_t n_neighbors,
++            uint32_t prefetch_layers = 0,
++            uint32_t prefetch_experts = 0);
+ 
+     llama_moe_eamc_prediction predict(
+             const std::vector<uint64_t> & partial_counts,
+@@ -28,19 +116,22 @@ public:
+ 
+     std::vector<float> apply_layer_proximity(
+             const llama_moe_eamc_prediction & prediction,
+-            uint32_t current_layer,
+-            uint32_t target_layer);
++            uint32_t current_layer);
+ 
+     uint64_t insert(const std::vector<uint64_t> & complete_counts);
+     void record_decode_observation();
+     void record_victim_selections(uint64_t count);
+     void record_batch_rejection();
+-    void acquire_request();
++    void record_prefetch_tasks(uint64_t count);
++    void record_prefetch_runtime(const llama_moe_prefetch_runtime_delta & delta);
++    uint64_t acquire_request();
+     void release_request();
+ 
+     uint32_t n_layer() const;
+     uint32_t n_expert() const;
+     uint32_t capacity() const;
++    uint32_t prefetch_layers() const;
++    uint32_t prefetch_experts() const;
+     size_t size() const;
+     std::vector<uint64_t> request_ids() const;
+     std::vector<uint64_t> entry_counts(uint64_t request_id) const;
+@@ -63,7 +154,10 @@ private:
+     uint32_t n_expert_ = 0;
+     uint32_t capacity_ = 0;
+     uint32_t n_neighbors_ = 0;
++    uint32_t prefetch_layers_ = 0;
++    uint32_t prefetch_experts_ = 0;
+     uint64_t next_request_id_ = 1;
++    uint64_t next_request_epoch_ = 1;
+     std::vector<entry> entries_;
+     bool request_active_ = false;
+     mutable std::mutex mutex_;
+@@ -90,17 +184,28 @@ public:
+             uint32_t n_expert_used,
+             uint32_t n_tokens);
+ 
++    llama_moe_eamc_decision observe_and_predict(
++            llama_moe_activation_phase phase,
++            uint32_t layer,
++            const std::vector<int32_t> & logical_ids,
++            uint32_t n_expert_used,
++            uint32_t n_tokens);
++
+     void record_victim_selections(uint64_t count);
++    void record_prefetch_runtime(const llama_moe_prefetch_runtime_delta & delta);
+ 
+     const std::vector<uint64_t> & counts() const;
+     const std::vector<uint64_t> & tokens_per_layer() const;
+     uint64_t decode_tokens() const;
++    uint64_t epoch() const;
+ 
+ private:
+     llama_moe_eamc_corpus & corpus_;
+     llama_moe_activation_phase phase_ = LLAMA_MOE_ACTIVATION_PHASE_AUTO;
+     bool active_ = false;
+     uint64_t decode_tokens_ = 0;
++    uint64_t epoch_ = 0;
++    uint64_t prediction_generation_ = 0;
+     std::vector<uint64_t> counts_;
+     std::vector<uint64_t> tokens_per_layer_;
+ };
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index a0582c9ca..fcd1cfa88 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -213,6 +213,7 @@ llama_test(test-moe-demand)
+ llama_build(test-moe-eamc.cpp)
+ target_include_directories(test-moe-eamc PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_test(test-moe-eamc)
++llama_build(test-moe-prefetch-runtime.cpp)
+ llama_build(test-moe-scheduler.cpp)
+ llama_test(test-moe-scheduler)
+ llama_build_and_test(test-jinja.cpp)
+diff --git a/tests/test-moe-demand.cpp b/tests/test-moe-demand.cpp
+index f113d9984..a7a5b0bd1 100644
+--- a/tests/test-moe-demand.cpp
++++ b/tests/test-moe-demand.cpp
+@@ -135,6 +135,32 @@ void test_eamc_priority_changes_only_victim_choice() {
+     require_throws([&] { cache.plan({2}, &invalid); });
+ }
+ 
++void test_speculative_admission_is_unpinned_and_generation_safe() {
++    llama_moe_lru_slot_cache cache(4, 1);
++    const auto plan = cache.plan_prefetch(2);
++    require(plan.required == std::vector<uint32_t>({2}));
++    require(plan.misses == 1 && plan.loads.size() == 1);
++    const auto first = cache.commit_prefetch(plan);
++    require(cache.slots()[0].logical_expert == 2);
++    require(cache.slots()[0].references == 0);
++    require(cache.slots()[0].state == llama_moe_slot_state::h2d_pending);
++    require(cache.complete_prefetch(first));
++    require(cache.slots()[0].state == llama_moe_slot_state::resident);
++
++    const auto demand = cache.plan({2});
++    require(demand.hits == 1 && demand.misses == 0);
++    const auto demand_ticket = cache.commit(demand, 1);
++    require(cache.complete(demand_ticket));
++    require(cache.release(demand_ticket));
++
++    const auto second = cache.commit_prefetch(cache.plan_prefetch(1));
++    require(cache.cancel_prefetch(second));
++    const auto third = cache.commit_prefetch(cache.plan_prefetch(3));
++    require(!cache.complete_prefetch(second));
++    require(cache.complete_prefetch(third));
++    require(cache.page_table()[1] == -1 && cache.page_table()[3] == 0);
++}
++
+ void test_wave_planner_preserves_routes() {
+     const std::vector<int32_t> ids = {3, 1, 3, 4, 2, 1, 5};
+     const auto plan = llama_moe_plan_waves(ids, 6, 2, 3);
+@@ -269,6 +295,7 @@ int main() {
+     test_failed_plan_is_not_published();
+     test_full_capacity_uses_identity_slots();
+     test_eamc_priority_changes_only_victim_choice();
++    test_speculative_admission_is_unpinned_and_generation_safe();
+     test_wave_planner_preserves_routes();
+     test_wave_route_packing();
+     test_bank_pipeline_ordering_and_faults();
+diff --git a/tests/test-moe-eamc.cpp b/tests/test-moe-eamc.cpp
+index 5915ad331..c76c9aafa 100644
+--- a/tests/test-moe-eamc.cpp
++++ b/tests/test-moe-eamc.cpp
+@@ -109,16 +109,15 @@ void test_neighbor_aggregation_normalization_and_proximity() {
+         }
+         require_near(row_sum, 1.0);
+     }
+-    const auto near = corpus.apply_layer_proximity(prediction, 0, 0);
+-    const auto far = corpus.apply_layer_proximity(prediction, 0, 1);
+-    require_near(near[0], prediction.probabilities[0]);
+-    require_near(far[0], prediction.probabilities[4] * 0.5);
++    const auto priorities = corpus.apply_layer_proximity(prediction, 0);
++    require_near(priorities[0], prediction.probabilities[0]);
++    require_near(priorities[4], prediction.probabilities[4] * 0.5);
+ 
+     const auto metrics = corpus.metrics();
+     require(metrics.corpus_queries == 1);
+     require(metrics.neighbor_aggregations == 1);
+     require(metrics.row_normalizations == 2);
+-    require(metrics.layer_proximity_applications == 2);
++    require(metrics.layer_proximity_applications == 1);
+     require(metrics.prefetch_tasks == 0);
+     require(metrics.sidecar_writes == 0);
+ }
+@@ -178,6 +177,90 @@ void test_request_prediction_drives_only_lru_victim() {
+     request.cancel();
+ }
+ 
++llama_moe_prefetch_task task(
++        uint64_t epoch,
++        uint32_t source,
++        uint32_t target,
++        uint32_t expert,
++        float priority,
++        llama_moe_prefetch_class task_class = llama_moe_prefetch_class::speculative) {
++    return {task_class, epoch, 1, 0, source, target, expert, priority, priority};
++}
++
++void test_prefetch_queue_priority_coalescing_and_cancellation() {
++    require_throws([] { llama_moe_prefetch_queue(0); });
++    llama_moe_prefetch_queue queue(3);
++    require(queue.submit(task(1, 0, 3, 2, 0.25f)) == llama_moe_prefetch_submit_result::inserted);
++    require(queue.submit(task(1, 0, 1, 1, 0.5f)) == llama_moe_prefetch_submit_result::inserted);
++    require(queue.submit(task(1, 0, 2, 3, 0.01f, llama_moe_prefetch_class::demand)) ==
++        llama_moe_prefetch_submit_result::inserted);
++    require(queue.submit(task(1, 0, 1, 1, 0.75f)) == llama_moe_prefetch_submit_result::coalesced);
++    require(queue.size() == 3 && queue.contains(1, 1, 1));
++
++    const auto demand = queue.pop(1, 0);
++    require(demand && demand->task_class == llama_moe_prefetch_class::demand && demand->logical_expert == 3);
++    const auto near = queue.pop(1, 0);
++    require(near && near->target_layer == 1 && near->logical_expert == 1);
++
++    require(queue.submit(task(2, 0, 2, 0, 0.9f)) == llama_moe_prefetch_submit_result::inserted);
++    require(queue.cancel_stale(1, 3) == 2);
++    require(queue.size() == 0);
++    const auto metrics = queue.metrics();
++    require(metrics.inserted == 4 && metrics.coalesced == 1 && metrics.popped == 2);
++    require(metrics.canceled == 2 && metrics.peak_size == 3);
++    require_throws([&] { queue.submit(task(0, 0, 1, 0, 1.0f)); });
++    require_throws([&] { queue.submit(task(1, 1, 1, 0, 1.0f)); });
++
++    llama_moe_prefetch_queue bounded(2);
++    require(bounded.submit(task(3, 0, 3, 0, 0.1f)) == llama_moe_prefetch_submit_result::inserted);
++    require(bounded.submit(task(3, 0, 2, 1, 0.2f)) == llama_moe_prefetch_submit_result::inserted);
++    require(bounded.submit(task(3, 0, 1, 2, 0.9f)) == llama_moe_prefetch_submit_result::replaced);
++    require(!bounded.contains(3, 3, 0) && bounded.contains(3, 1, 2));
++    require(bounded.submit(task(3, 0, 4, 3, 0.01f)) == llama_moe_prefetch_submit_result::rejected);
++    require(bounded.cancel_epoch(3) == 2 && bounded.size() == 0);
++
++    llama_moe_prefetch_queue generations(4);
++    require(generations.submit(task(4, 0, 3, 0, 0.4f)) == llama_moe_prefetch_submit_result::inserted);
++    require(generations.submit(task(4, 0, 3, 1, 0.3f)) == llama_moe_prefetch_submit_result::inserted);
++    require(generations.cancel_superseded(4, 3, 2, {1}) == 1);
++    require(!generations.contains(4, 3, 0) && generations.contains(4, 3, 1));
++    require_throws([&] { generations.cancel_superseded(0, 3, 2, {}); });
++}
++
++void test_prediction_creates_future_multilayer_tasks_once() {
++    llama_moe_eamc_corpus corpus(3, 4, 4, 2, 2, 2);
++    corpus.insert({4, 0, 0, 0, 0, 3, 1, 0, 0, 0, 1, 3});
++    corpus.insert({3, 1, 0, 0, 0, 2, 2, 0, 0, 1, 0, 3});
++
++    llama_moe_eamc_request request(corpus);
++    request.begin();
++    const auto decision = request.observe_and_predict(
++        LLAMA_MOE_ACTIVATION_PHASE_DECODE, 0, {0, 1}, 2, 1);
++    require(decision.has_neighbors);
++    require(decision.victim_priorities.size() == 4);
++    require(decision.prefetch_tasks.size() == 4);
++    require(decision.prefetch_tasks[0].target_layer == 1);
++    require(decision.prefetch_tasks[2].target_layer == 2);
++    require(decision.prefetch_tasks[0].priority > decision.prefetch_tasks[2].priority);
++    for (const auto & predicted : decision.prefetch_tasks) {
++        require(predicted.request_epoch == request.epoch());
++        require(predicted.target_layer > predicted.source_layer);
++    }
++
++    const auto before_prefill = corpus.metrics();
++    const auto prefill = request.observe_and_predict(
++        LLAMA_MOE_ACTIVATION_PHASE_PREFILL, 0, {0, 1, 2, 3}, 2, 2);
++    require(!prefill.has_neighbors && prefill.prefetch_tasks.empty());
++    const auto metrics = corpus.metrics();
++    require(metrics.corpus_queries == 1);
++    require(metrics.neighbor_aggregations == 1);
++    require(metrics.row_normalizations == 3);
++    require(metrics.layer_proximity_applications == 1);
++    require(metrics.prefetch_tasks == 4);
++    require(metrics.prefetch_tasks == before_prefill.prefetch_tasks);
++    request.cancel();
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -188,5 +271,7 @@ int main() {
+     test_zero_similarity_is_not_a_neighbor();
+     test_most_similar_replacement();
+     test_request_prediction_drives_only_lru_victim();
++    test_prefetch_queue_priority_coalescing_and_cancellation();
++    test_prediction_creates_future_multilayer_tasks_once();
+     return 0;
+ }

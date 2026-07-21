@@ -1,0 +1,27 @@
+ M common/arg.cpp
+ M common/common.cpp
+ M common/common.h
+ M docs/architecture.md
+ M docs/integration-map.md
+ M docs/v2-progress.md
+ M include/llama.h
+ M src/llama-context.cpp
+ M src/llama-model.cpp
+ M src/llama-model.h
+ M src/llama-moe-demand.cpp
+ M src/llama-moe-demand.h
+ M src/llama-moe-eamc.cpp
+ M src/llama-moe-eamc.h
+ M tests/CMakeLists.txt
+ M tests/test-moe-demand.cpp
+ M tests/test-moe-eamc.cpp
+?? docs/benchmarks/moe-v2/phase9/
+?? scripts/moe-v2/phase9-audit.sh
+?? scripts/moe-v2/phase9-build.sh
+?? scripts/moe-v2/phase9-compute-sanitize.sh
+?? scripts/moe-v2/phase9-finalize.sh
+?? scripts/moe-v2/phase9-golden.sh
+?? scripts/moe-v2/phase9-run.sh
+?? scripts/moe-v2/phase9-sanitize.sh
+?? scripts/moe-v2/phase9-test.sh
+?? tests/test-moe-prefetch-runtime.cpp
