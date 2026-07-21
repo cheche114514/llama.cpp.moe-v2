@@ -1,0 +1,9 @@
+mode	runtime_cache_state	boundaries	required_experts	wave_active_experts	hits	misses	evictions	h2d_bytes	miss_h2d_bytes	demand_stall_us	lookahead_h2d_bytes	transfer_waits	compute_tickets	compute_done_waits	bank_reuses	conservation
+stock	cold	0	0	0	0	0	0	0	0	0	0	0	0	0	0	N/A
+stock	warm	0	0	0	0	0	0	0	0	0	0	0	0	0	0	N/A
+patched-off	cold	0	0	0	0	0	0	0	0	0	0	0	0	0	0	N/A
+patched-off	warm	0	0	0	0	0	0	0	0	0	0	0	0	0	0	N/A
+full-resident-v2	cold	0	0	0	0	0	0	0	0	0	0	0	0	0	0	N/A
+full-resident-v2	warm	0	0	0	0	0	0	0	0	0	0	0	0	0	0	N/A
+lru-demand	cold	5360	47426	47426	33153	14273	10433	27249156096	27249156096	1082545	8678727680	5360	5360	5358	5358	PASS
+lru-demand	warm	27080	243588	243588	171034	72554	68714	138604126208	138604126208	8383621	45646610432	27080	27080	27078	27078	PASS

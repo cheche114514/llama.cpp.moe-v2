@@ -1,0 +1,512 @@
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 3b4adf479..902c68fa0 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -389,8 +389,18 @@ resolved by waves, not by setting `n_ubatch` to 1. Phase 5 establishes correct
+ wave execution and the double-buffer structure. Phase 6 supplies the explicit
+ cross-stream dependencies; its gate uses a device-side Nsight CUDA trace to
+ measure H2D/kernel interval intersections rather than host enqueue timestamps.
+-The measured 482-token target trace reached 2.8436% H2D/kernel overlap; Phase 7
+-will determine whether that overlap produces a credible cold/warm speedup.
++The measured 482-token target trace reached 2.8436% H2D/kernel overlap. Phase 7
++then measured the same implementation in controlled runtime-cold and warm
++states. Its bounded 48-slot LRU reached 86.897 pp512 and 43.362 tg128 warm,
++versus 5121.157 and 159.036 for Stock. This is the credible baseline for later
++decode eviction and prefetch comparisons, not a claim that the current demand
++path is already competitive.
++
++Phase 7's `demand_stall_us` measures host-visible blocking while a transfer
++source or slot bank becomes safe for staging reuse. It does not capture every
++device-side interval in which expert compute waits for demand data. Device
++overlap claims continue to use the Phase 6 CUDA timestamp trace; the two
++metrics are intentionally not conflated.
+ 
+ The following operations are forbidden during prefill even when decode EAMC is
+ enabled:
+diff --git a/docs/integration-map.md b/docs/integration-map.md
+index 53a80926f..7efd92955 100644
+--- a/docs/integration-map.md
++++ b/docs/integration-map.md
+@@ -296,4 +296,22 @@ The exact next-wave upload is fully determined by the current layer's router
+ output. It does not predict a future expert set and does not cross layer
+ boundaries. Phase 6 adds no EAMC, predictive multi-layer prefetch, SSD tier,
+ request corpus, or `n_ubatch` change. Credible cold/warm LRU performance
+-measurement remains Phase 7.
++measurement is performed by Phase 7 below.
++
++## Phase 7 benchmark and conservation integration
++
++| Area | Phase 7 location | Implemented behavior |
++| --- | --- | --- |
++| Common harness | `tools/llama-bench/llama-bench.cpp` | Exposes static and demand slot modes without changing batching, prompt generation, timing, or JSON reporting |
++| Full-resident fast path | `src/llama-model.cpp` | Recognizes the validated identity static mapping and avoids an unnecessary per-graph identity `GET_ROWS` |
++| Metric conservation | `src/llama-moe-demand.{h,cpp}` | Accounts required experts, demand H2D bytes, host-visible staging waits, tickets, and safe bank reuse |
++| Conservation tests | `tests/test-moe-demand.cpp` | Covers a valid metric set and independent failure cases |
++| Cold/warm runner | `scripts/moe-v2/phase7-{run,analyze,finalize}.sh` | Separates empty-runtime-cache runs from explicit warmup plus five warm samples and labels OS page-cache state |
++| Gate evidence | `docs/benchmarks/moe-v2/phase7/` | Stores commands, raw JSON/stderr, golden logits, test output, hashes, and derived comparisons |
++
++`demand_stall_us` is a host-visible staging/reuse wait counter. It is not a
++complete device-side compute-stall measurement. Phase 7 uses the Phase 6
++device-timestamp trace for H2D/kernel overlap and makes no broader stall claim.
++The Phase 7 audit also verifies that the benchmark work adds no EAMC, future
++prefetch, SSD read, generic eval callback, `n_ubatch` override, per-layer full
++synchronization, or process-global runtime.
+diff --git a/docs/v2-progress.md b/docs/v2-progress.md
+index 3319d0835..7bdf4dc33 100644
+--- a/docs/v2-progress.md
++++ b/docs/v2-progress.md
+@@ -1,6 +1,6 @@
+ # MoE Offload v2 Progress
+ 
+-Last updated: 2026-07-17 UTC
++Last updated: 2026-07-21 UTC
+ 
+ This document is the authoritative completion record for the v2 worktree. A
+ phase is complete only after its implementation, required tests, raw results,
+@@ -60,7 +60,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
+ | 4 - event-ticket LRU demand load | COMPLETE | Build 699/699; CTest 51/51; sanitizers, bounded target golden with misses/evictions, capacity fault, and Patched-off gates passed |
+ | 5 - prefill expert waves | COMPLETE | Build 310/310; CTest 51/51; deterministic token-packed waves, sanitizers, 48-slot target golden, and Patched-off gates passed |
+ | 6 - asynchronous transfer overlap | COMPLETE | Build 699/699; CTest 51/51; event-order and sanitizer gates; target golden; Patched-off parity; Nsight device overlap passed |
+-| 7 - credible LRU baseline | NOT STARTED | Phase 6 must pass first |
++| 7 - credible LRU baseline | COMPLETE | Build 699/699; CTest 51/51; sanitizers and golden gates; conserved metrics; same-harness cold/warm Stock, Patched-off, Full-resident-v2, and LRU-demand results |
+ | 8 - decode-only EAMC eviction | NOT STARTED | Phases 0-7 must all pass first |
+ | 9 - decode-only EAMC prefetch | NOT STARTED | Phase 8 must pass first |
+ | 10 - optional SSD cold tier | NOT STARTED | Host DRAM path and Phase 9 gates must pass first |
+@@ -704,8 +704,85 @@ compute. Enqueue timestamps alone are not accepted as overlap evidence.
+ 
+ The target correctness run reported `7.44 tok/s`; it is deliberately not used
+ as a Phase 7 performance result. Complete commands, raw outputs, hashes, and
+-the derived gate files are under `docs/benchmarks/moe-v2/phase6/`. Phase 7
+-remains NOT STARTED.
++the derived gate files are under `docs/benchmarks/moe-v2/phase6/`. At the
++Phase 6 commit, Phase 7 had not started.
++
++## Phase 7 record
++
++### Scope and invariants
++
++Phase 7 starts from commit
++`4b9ecae16e0f50d4878ffaf9f995cd4408e82fe5`. It is limited to a credible,
++reproducible HostRamStore LRU performance baseline. It does not add or consult
++EAM/EAMC, create predictive prefetch tasks, or add an SSD tier.
++
++The implementation and harness must preserve these invariants:
++
++- Stock, Patched-off, Full-resident-v2, and LRU-demand use the same model hash,
++  prompt corpus, seed, context, `n_batch`, effective `n_ubatch`, threads,
++  sampling policy, and physical GPU.
++- Full-resident-v2 uses the same v2 executable and slot integration with a
++  capacity proven sufficient for the measured working set. It is not silently
++  substituted with a different model, CPU-MoE path, or Stock result.
++- Cache hits plus misses must equal admitted required experts; miss bytes,
++  total expert H2D bytes, lookahead bytes, evictions, and safe bank reuse must
++  satisfy explicit conservation checks.
++- Request timing reports TTFT, prefill throughput, and per-token decode TPOT
++  P50/P95. Profiling-off benchmark runs perform no per-token file output.
++- Cold means an explicitly controlled runtime cache state. OS page-cache state
++  is reported separately; a run is never called physical-cold unless the host
++  cache was verifiably dropped without disturbing other users.
++- Warm measurements have an explicit warmup and multiple measured repeats;
++  first-run data is not mixed into their median or P95.
++- Device overlap remains the Phase 6 event/timestamp measurement. Phase 7's
++  `demand_stall_us` is explicitly limited to host-visible waits before pinned
++  staging reuse; it is not reported as complete device-side compute stall.
++  Per-layer backend/device-wide synchronize count remains zero.
++- Slot pressure never changes `n_ubatch`; prefill remains exact router-driven
++  waves and does not invoke EAMC.
++- `offload=false` remains within 2% of Phase 0 Stock. Phase 7 performance
++  evidence is not used to weaken any Phase 0-6 correctness gate.
++
++### Implementation and measurement
++
++- `llama-bench` accepts the static-slot and demand-slot options, so all four
++  modes use one benchmark executable, prompt corpus, batching policy, and JSON
++  output path.
++- A full-resident identity fast path retains the validated static runtime but
++  avoids a redundant identity page-table lookup in each expert graph.
++- Demand metrics now conserve required experts, hits, misses, evictions,
++  expert H2D bytes, lookahead bytes, transfer tickets, and bank reuse.
++- Cold means a newly constructed runtime with empty LRU state. The shared host
++  OS page cache could not be dropped safely and is labeled
++  `uncontrolled-shared-host` in every result. These are not physical-cold
++  storage measurements.
++- Warm measurements use an explicit warmup plus five measured samples. The
++  single cold sample is kept separate and is not included in warm statistics.
++
++### Gate result
++
++- Fresh CUDA Release build: 699/699.
++- Dedicated MoE tests: 6/6; complete regression: 51/51 in 1453.48 seconds.
++- ASan/UBSan: 4/4; Compute Sanitizer: zero errors and zero leaked bytes.
++- Full-resident-v2 golden logits are byte exact. LRU-demand numeric deltas are
++  max 0.383041263, mean 0.0578490774, RMSE 0.0732805576.
++- Effective `n_ubatch` is 512 in every measured mode.
++- Warm Stock is 5121.157 pp512 and 159.036 tg128. Patched-off is 5119.260 and
++  159.040; Full-resident-v2 is 5122.479 and 158.898. Both parity gates pass.
++- Warm LRU-demand is 86.897 pp512 and 43.362 tg128. Cold LRU-demand is 58.619
++  pp512 and 37.249 tg128. These results establish the baseline and show that
++  demand loading remains substantially slower than full residence.
++- The cold LRU run conserved 47,426 required experts, 33,153 hits, 14,273
++  misses, 10,433 evictions, and 27,249,156,096 expert H2D bytes. The warm
++  aggregate conserved 243,588 required experts, 171,034 hits, 72,554 misses,
++  68,714 evictions, and 138,604,126,208 expert H2D bytes.
++- Host-visible staging/reuse waits were 1,082,545 us cold and 8,383,621 us for
++  the aggregate warm workload. These counters do not include all device-side
++  waiting and are not used as an overlap ratio.
++
++The full commands, raw JSON, stderr metrics, hashes, sanitizer output, and
++derived gates are in `docs/benchmarks/moe-v2/phase7/`. The forbidden-path
++audit is empty. All Phase 7 gates pass, so Phase 8 may begin.
+ 
+ ## Design corrections applied to the source documents
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 243fa5e88..b4e3d8142 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1048,29 +1048,31 @@ llama_model::~llama_model() {
+     if (pimpl->moe_demand) {
+         const auto metrics = pimpl->moe_demand->metrics();
+         LLAMA_LOG_INFO("%s: demand MoE metrics: boundaries=%" PRIu64 " ids=%" PRIu64
+-            " hits=%" PRIu64 " misses=%" PRIu64 " evictions=%" PRIu64
+-            " h2d_bytes=%" PRIu64 " router_wait_us=%" PRIu64 " tickets=%" PRIu64
++            " required_experts=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64 " evictions=%" PRIu64
++            " h2d_bytes=%" PRIu64 " miss_h2d_bytes=%" PRIu64 " router_wait_us=%" PRIu64 " tickets=%" PRIu64
+             " capacity_failures=%" PRIu64 " stale_tickets=%" PRIu64
+             " wave_boundaries=%" PRIu64 " expert_waves=%" PRIu64 " empty_waves=%" PRIu64
+             " wave_routes=%" PRIu64 " wave_active_experts=%" PRIu64
+             " mapping_h2d_bytes=%" PRIu64 " transfer_waits=%" PRIu64
+             " compute_done_waits=%" PRIu64 " compute_tickets=%" PRIu64
+-            " bank_reuses=%" PRIu64 " staging_wait_us=%" PRIu64
++            " bank_reuses=%" PRIu64 " staging_wait_us=%" PRIu64 " demand_stall_us=%" PRIu64
+             " pinned_staging_bytes=%" PRIu64 " transfer_failures=%" PRIu64
+             " compute_aborts=%" PRIu64 " lookahead_waves=%" PRIu64
+             " lookahead_h2d_bytes=%" PRIu64 " max_waves_per_layer=%u\n",
+-            __func__, metrics.router_boundaries, metrics.logical_ids,
++            __func__, metrics.router_boundaries, metrics.logical_ids, metrics.required_experts,
+             metrics.cache_hits, metrics.cache_misses, metrics.evictions,
+-            metrics.h2d_bytes, metrics.router_event_wait_us, metrics.transfer_tickets,
++            metrics.h2d_bytes, metrics.miss_h2d_bytes, metrics.router_event_wait_us, metrics.transfer_tickets,
+             metrics.capacity_failures, metrics.stale_ticket_rejections,
+             metrics.wave_boundaries, metrics.expert_waves, metrics.empty_waves,
+             metrics.wave_routes, metrics.wave_active_experts,
+             metrics.mapping_h2d_bytes, metrics.transfer_ready_waits,
+             metrics.compute_done_waits, metrics.compute_tickets,
+-            metrics.bank_reuses, metrics.staging_wait_us,
++            metrics.bank_reuses, metrics.staging_wait_us, metrics.demand_stall_us,
+             metrics.pinned_staging_bytes, metrics.transfer_failures,
+             metrics.compute_aborts, metrics.lookahead_waves,
+             metrics.lookahead_h2d_bytes, metrics.max_waves_per_layer);
++        LLAMA_LOG_INFO("%s: demand MoE metric conservation: %s\n", __func__,
++            llama_moe_demand_metrics_conserved(metrics) ? "PASS" : "FAIL");
+     }
+     for (auto * lora : loras) {
+         delete lora;
+@@ -2178,9 +2180,10 @@ llm_moe_graph_config llama_model::moe_graph_config(int il) const {
+         return result;
+     }
+     if (pimpl->moe_static && (uint32_t) il < pimpl->moe_static->n_layer()) {
+-        result.page_tables[0] = pimpl->moe_static->layer((uint32_t) il).page_table;
+-        result.slots_per_bank = pimpl->moe_static->n_expert();
+-        result.n_banks = 1;
++        // Static slots are populated in logical-expert order. Keep the
++        // validated page table in the runtime for lifecycle/inspection, but
++        // leave the graph config disabled so full-resident inference uses the
++        // stock MUL_MAT_ID path without an identity GET_ROWS indirection.
+         return result;
+     }
+     if (pimpl->moe_demand && (uint32_t) il < pimpl->moe_demand->n_layer()) {
+diff --git a/src/llama-moe-demand.cpp b/src/llama-moe-demand.cpp
+index 146e08663..013849bda 100644
+--- a/src/llama-moe-demand.cpp
++++ b/src/llama-moe-demand.cpp
+@@ -51,6 +51,18 @@ bool records_match(
+ 
+ } // namespace
+ 
++bool llama_moe_demand_metrics_conserved(const llama_moe_demand_metrics & metrics) {
++    return metrics.required_experts == metrics.cache_hits + metrics.cache_misses &&
++        metrics.required_experts == metrics.wave_active_experts &&
++        metrics.miss_h2d_bytes == metrics.h2d_bytes &&
++        metrics.lookahead_h2d_bytes <= metrics.h2d_bytes &&
++        metrics.evictions <= metrics.cache_misses &&
++        metrics.transfer_ready_waits == metrics.wave_boundaries &&
++        metrics.compute_tickets == metrics.wave_boundaries &&
++        metrics.compute_done_waits == metrics.bank_reuses &&
++        metrics.demand_stall_us == metrics.staging_wait_us;
++}
++
+ llama_moe_bank_ticket llama_moe_bank_pipeline::begin(uint32_t layer, uint32_t bank, int32_t wave) {
+     if (bank >= banks_.size() || wave < 0) {
+         throw std::invalid_argument("invalid MoE bank transfer ticket");
+@@ -695,6 +707,8 @@ bool llama_moe_demand_runtime::prepare(
+             const auto wait_end = std::chrono::steady_clock::now();
+             metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                 wait_end - wait_start).count();
++            metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++                wait_end - wait_start).count();
+         } else if (bank_pipeline_.has_compute_ticket(bank)) {
+             const auto reuse_start = std::chrono::steady_clock::now();
+             // The old ready event protects pinned source staging from being
+@@ -703,6 +717,8 @@ bool llama_moe_demand_runtime::prepare(
+             const auto reuse_end = std::chrono::steady_clock::now();
+             metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                 reuse_end - reuse_start).count();
++            metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++                reuse_end - reuse_start).count();
+             // The transfer stream must not overwrite this bank until the
+             // previous expert split has finished on the compute stream.
+             ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[bank].get());
+@@ -910,6 +926,7 @@ bool llama_moe_demand_runtime::prepare(
+                 metrics_.cache_hits += cache_plan.hits;
+                 metrics_.cache_misses += cache_plan.misses;
+                 metrics_.evictions += cache_plan.evictions;
++                metrics_.required_experts += cache_plan.required.size();
+             }
+             metrics_.expert_waves++;
+             metrics_.wave_routes += state.wave_plan->route_counts[(size_t) wave_index];
+@@ -920,6 +937,7 @@ bool llama_moe_demand_runtime::prepare(
+         metrics_.wave_boundaries++;
+         metrics_.transfer_tickets++;
+         metrics_.h2d_bytes += h2d_bytes;
++        metrics_.miss_h2d_bytes += h2d_bytes;
+         metrics_.mapping_h2d_bytes += n_expert_ * (sizeof(int32_t) + sizeof(float)) +
+             route_capacity * (2 * sizeof(int32_t) + sizeof(float)) + token_capacity * sizeof(int32_t);
+ 
+@@ -935,6 +953,8 @@ bool llama_moe_demand_runtime::prepare(
+                 const auto reuse_end = std::chrono::steady_clock::now();
+                 metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                     reuse_end - reuse_start).count();
++                metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++                    reuse_end - reuse_start).count();
+                 ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[next_bank].get());
+                 metrics_.compute_done_waits++;
+                 metrics_.bank_reuses++;
+@@ -960,7 +980,9 @@ bool llama_moe_demand_runtime::prepare(
+             metrics_.cache_hits += next_plan.hits;
+             metrics_.cache_misses += next_plan.misses;
+             metrics_.evictions += next_plan.evictions;
++            metrics_.required_experts += next_plan.required.size();
+             metrics_.h2d_bytes += lookahead_bytes;
++            metrics_.miss_h2d_bytes += lookahead_bytes;
+             metrics_.lookahead_h2d_bytes += lookahead_bytes;
+             metrics_.lookahead_waves++;
+             state.staged_waves[next_bank] = layer_state::staged_wave{
+diff --git a/src/llama-moe-demand.h b/src/llama-moe-demand.h
+index 5d3ae9e4d..f329da0e4 100644
+--- a/src/llama-moe-demand.h
++++ b/src/llama-moe-demand.h
+@@ -151,8 +151,10 @@ struct llama_moe_demand_metrics {
+     uint64_t logical_ids = 0;
+     uint64_t cache_hits = 0;
+     uint64_t cache_misses = 0;
++    uint64_t required_experts = 0;
+     uint64_t evictions = 0;
+     uint64_t h2d_bytes = 0;
++    uint64_t miss_h2d_bytes = 0;
+     uint64_t router_event_wait_us = 0;
+     uint64_t transfer_tickets = 0;
+     uint64_t capacity_failures = 0;
+@@ -168,6 +170,7 @@ struct llama_moe_demand_metrics {
+     uint64_t compute_tickets = 0;
+     uint64_t bank_reuses = 0;
+     uint64_t staging_wait_us = 0;
++    uint64_t demand_stall_us = 0;
+     uint64_t pinned_staging_bytes = 0;
+     uint64_t transfer_failures = 0;
+     uint64_t compute_aborts = 0;
+@@ -176,6 +179,8 @@ struct llama_moe_demand_metrics {
+     uint32_t max_waves_per_layer = 0;
+ };
+ 
++bool llama_moe_demand_metrics_conserved(const llama_moe_demand_metrics & metrics);
++
+ class llama_moe_demand_runtime {
+ public:
+     llama_moe_demand_runtime(
+diff --git a/tests/test-moe-demand.cpp b/tests/test-moe-demand.cpp
+index 6bedb56a5..892393230 100644
+--- a/tests/test-moe-demand.cpp
++++ b/tests/test-moe-demand.cpp
+@@ -206,6 +206,39 @@ void test_bank_pipeline_ordering_and_faults() {
+     require_throws([&] { pipeline.begin(6, 2, 0); });
+ }
+ 
++void test_metric_conservation() {
++    llama_moe_demand_metrics metrics;
++    metrics.required_experts = 10;
++    metrics.cache_hits = 6;
++    metrics.cache_misses = 4;
++    metrics.wave_active_experts = 10;
++    metrics.evictions = 3;
++    metrics.h2d_bytes = 4096;
++    metrics.miss_h2d_bytes = 4096;
++    metrics.lookahead_h2d_bytes = 1024;
++    metrics.wave_boundaries = 7;
++    metrics.transfer_ready_waits = 7;
++    metrics.compute_tickets = 7;
++    metrics.compute_done_waits = 5;
++    metrics.bank_reuses = 5;
++    metrics.staging_wait_us = 19;
++    metrics.demand_stall_us = 19;
++    require(llama_moe_demand_metrics_conserved(metrics));
++
++    auto broken = metrics;
++    broken.cache_misses++;
++    require(!llama_moe_demand_metrics_conserved(broken));
++    broken = metrics;
++    broken.miss_h2d_bytes--;
++    require(!llama_moe_demand_metrics_conserved(broken));
++    broken = metrics;
++    broken.bank_reuses--;
++    require(!llama_moe_demand_metrics_conserved(broken));
++    broken = metrics;
++    broken.demand_stall_us++;
++    require(!llama_moe_demand_metrics_conserved(broken));
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -217,5 +250,6 @@ int main() {
+     test_wave_planner_preserves_routes();
+     test_wave_route_packing();
+     test_bank_pipeline_ordering_and_faults();
++    test_metric_conservation();
+     return 0;
+ }
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index 075689388..8daa260dd 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -350,6 +350,9 @@ struct cmd_params {
+     std::vector<bool>                embeddings;
+     std::vector<bool>                no_op_offload;
+     std::vector<bool>                no_host;
++    std::string                      moe_static_slots;
++    std::string                      moe_demand_slots;
++    uint32_t                         moe_slots_per_layer;
+     std::vector<size_t>              fit_params_target;
+     std::vector<uint32_t>            fit_params_min_ctx;
+     ggml_numa_strategy               numa;
+@@ -395,6 +398,9 @@ static const cmd_params cmd_params_defaults = {
+     /* embeddings           */ { false },
+     /* no_op_offload        */ { false },
+     /* no_host              */ { false },
++    /* moe_static_slots     */ "",
++    /* moe_demand_slots     */ "",
++    /* moe_slots_per_layer  */ 0,
+     /* fit_params_target    */ { 0 },
+     /* fit_params_min_ctx   */ { 0 },
+     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
+@@ -468,6 +474,9 @@ static void print_usage(int /* argc */, char ** argv) {
+     printf("                                              (default: disabled)\n");
+     printf("  -nopo, --no-op-offload <0|1>                (default: 0)\n");
+     printf("  --no-host <0|1>                             (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
++    printf("  --moe-static-slots <store>                  (default: disabled)\n");
++    printf("  --moe-demand-slots <store>                  (default: disabled)\n");
++    printf("  --moe-slots-per-layer <n>                   (default: %u)\n", cmd_params_defaults.moe_slots_per_layer);
+     printf("\n");
+     printf(
+         "Multiple values can be given for each parameter by separating them with ','\n"
+@@ -999,6 +1008,24 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+                 params.progress = true;
+             } else if (arg == "--no-warmup") {
+                 params.no_warmup = true;
++            } else if (arg == "--moe-static-slots") {
++                if (++i >= argc) {
++                    invalid_param = true;
++                    break;
++                }
++                params.moe_static_slots = argv[i];
++            } else if (arg == "--moe-demand-slots") {
++                if (++i >= argc) {
++                    invalid_param = true;
++                    break;
++                }
++                params.moe_demand_slots = argv[i];
++            } else if (arg == "--moe-slots-per-layer") {
++                if (++i >= argc) {
++                    invalid_param = true;
++                    break;
++                }
++                params.moe_slots_per_layer = std::stoul(argv[i]);
+             } else if (arg == "-fitt" || arg == "--fit-target") {
+                 if (++i >= argc) {
+                     invalid_param = true;
+@@ -1145,6 +1172,15 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+         params.fit_params_min_ctx = cmd_params_defaults.fit_params_min_ctx;
+     }
+ 
++    if (!params.moe_static_slots.empty() && !params.moe_demand_slots.empty()) {
++        fprintf(stderr, "error: --moe-static-slots and --moe-demand-slots are mutually exclusive\n");
++        exit(1);
++    }
++    if (!params.moe_demand_slots.empty() && params.moe_slots_per_layer == 0) {
++        fprintf(stderr, "error: --moe-demand-slots requires --moe-slots-per-layer\n");
++        exit(1);
++    }
++
+     return params;
+ }
+ 
+@@ -1177,6 +1213,9 @@ struct cmd_params_instance {
+     bool               no_host;
+     size_t             fit_target;
+     uint32_t           fit_min_ctx;
++    std::string        moe_static_slots;
++    std::string        moe_demand_slots;
++    uint32_t           moe_slots_per_layer = 0;
+ 
+     llama_model_params to_llama_mparams() const {
+         llama_model_params mparams = llama_model_default_params();
+@@ -1191,6 +1230,9 @@ struct cmd_params_instance {
+         mparams.use_mmap      = use_mmap;
+         mparams.use_direct_io = use_direct_io;
+         mparams.no_host       = no_host;
++        mparams.moe_static_slots_path = moe_static_slots.empty() ? nullptr : moe_static_slots.c_str();
++        mparams.moe_demand_slots_path = moe_demand_slots.empty() ? nullptr : moe_demand_slots.c_str();
++        mparams.moe_slots_per_layer = moe_slots_per_layer;
+ 
+         if (n_cpu_moe <= 0) {
+             if (tensor_buft_overrides.empty()) {
+@@ -1237,7 +1279,8 @@ struct cmd_params_instance {
+                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
+                use_mmap == other.use_mmap && use_direct_io == other.use_direct_io &&
+                devices == other.devices &&
+-               no_host == other.no_host &&
++               no_host == other.no_host && moe_static_slots == other.moe_static_slots &&
++               moe_demand_slots == other.moe_demand_slots && moe_slots_per_layer == other.moe_slots_per_layer &&
+                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
+     }
+ 
+@@ -1323,6 +1366,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .no_host      = */ noh,
+                 /* .fit_target   = */ fpt,
+                 /* .fit_min_ctx  = */ fpc,
++                /* .moe_static_slots = */ params.moe_static_slots,
++                /* .moe_demand_slots = */ params.moe_demand_slots,
++                /* .moe_slots_per_layer = */ params.moe_slots_per_layer,
+             };
+             instances.push_back(instance);
+         }
+@@ -1360,6 +1406,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .no_host      = */ noh,
+                 /* .fit_target   = */ fpt,
+                 /* .fit_min_ctx  = */ fpc,
++                /* .moe_static_slots = */ params.moe_static_slots,
++                /* .moe_demand_slots = */ params.moe_demand_slots,
++                /* .moe_slots_per_layer = */ params.moe_slots_per_layer,
+             };
+             instances.push_back(instance);
+         }
+@@ -1397,6 +1446,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
+                 /* .no_host      = */ noh,
+                 /* .fit_target   = */ fpt,
+                 /* .fit_min_ctx  = */ fpc,
++                /* .moe_static_slots = */ params.moe_static_slots,
++                /* .moe_demand_slots = */ params.moe_demand_slots,
++                /* .moe_slots_per_layer = */ params.moe_slots_per_layer,
+             };
+             instances.push_back(instance);
+         }

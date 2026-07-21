@@ -389,8 +389,18 @@ resolved by waves, not by setting `n_ubatch` to 1. Phase 5 establishes correct
 wave execution and the double-buffer structure. Phase 6 supplies the explicit
 cross-stream dependencies; its gate uses a device-side Nsight CUDA trace to
 measure H2D/kernel interval intersections rather than host enqueue timestamps.
-The measured 482-token target trace reached 2.8436% H2D/kernel overlap; Phase 7
-will determine whether that overlap produces a credible cold/warm speedup.
+The measured 482-token target trace reached 2.8436% H2D/kernel overlap. Phase 7
+then measured the same implementation in controlled runtime-cold and warm
+states. Its bounded 48-slot LRU reached 86.897 pp512 and 43.362 tg128 warm,
+versus 5121.157 and 159.036 for Stock. This is the credible baseline for later
+decode eviction and prefetch comparisons, not a claim that the current demand
+path is already competitive.
+
+Phase 7's `demand_stall_us` measures host-visible blocking while a transfer
+source or slot bank becomes safe for staging reuse. It does not capture every
+device-side interval in which expert compute waits for demand data. Device
+overlap claims continue to use the Phase 6 CUDA timestamp trace; the two
+metrics are intentionally not conflated.
 
 The following operations are forbidden during prefill even when decode EAMC is
 enabled:

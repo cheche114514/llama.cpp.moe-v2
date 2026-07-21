@@ -151,8 +151,10 @@ struct llama_moe_demand_metrics {
     uint64_t logical_ids = 0;
     uint64_t cache_hits = 0;
     uint64_t cache_misses = 0;
+    uint64_t required_experts = 0;
     uint64_t evictions = 0;
     uint64_t h2d_bytes = 0;
+    uint64_t miss_h2d_bytes = 0;
     uint64_t router_event_wait_us = 0;
     uint64_t transfer_tickets = 0;
     uint64_t capacity_failures = 0;
@@ -168,6 +170,7 @@ struct llama_moe_demand_metrics {
     uint64_t compute_tickets = 0;
     uint64_t bank_reuses = 0;
     uint64_t staging_wait_us = 0;
+    uint64_t demand_stall_us = 0;
     uint64_t pinned_staging_bytes = 0;
     uint64_t transfer_failures = 0;
     uint64_t compute_aborts = 0;
@@ -175,6 +178,8 @@ struct llama_moe_demand_metrics {
     uint64_t lookahead_h2d_bytes = 0;
     uint32_t max_waves_per_layer = 0;
 };
+
+bool llama_moe_demand_metrics_conserved(const llama_moe_demand_metrics & metrics);
 
 class llama_moe_demand_runtime {
 public:

@@ -1,0 +1,3 @@
+MemAvailable:   501267956 kB
+Cached:         425411928 kB
+SwapCached:        78476 kB

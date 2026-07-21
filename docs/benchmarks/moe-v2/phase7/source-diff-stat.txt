@@ -1,0 +1,9 @@
+ docs/architecture.md              | 14 ++++++-
+ docs/integration-map.md           | 20 ++++++++-
+ docs/v2-progress.md               | 85 +++++++++++++++++++++++++++++++++++++--
+ src/llama-model.cpp               | 21 +++++-----
+ src/llama-moe-demand.cpp          | 22 ++++++++++
+ src/llama-moe-demand.h            |  5 +++
+ tests/test-moe-demand.cpp         | 34 ++++++++++++++++
+ tools/llama-bench/llama-bench.cpp | 54 ++++++++++++++++++++++++-
+ 8 files changed, 238 insertions(+), 17 deletions(-)

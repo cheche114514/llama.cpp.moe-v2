@@ -296,4 +296,22 @@ The exact next-wave upload is fully determined by the current layer's router
 output. It does not predict a future expert set and does not cross layer
 boundaries. Phase 6 adds no EAMC, predictive multi-layer prefetch, SSD tier,
 request corpus, or `n_ubatch` change. Credible cold/warm LRU performance
-measurement remains Phase 7.
+measurement is performed by Phase 7 below.
+
+## Phase 7 benchmark and conservation integration
+
+| Area | Phase 7 location | Implemented behavior |
+| --- | --- | --- |
+| Common harness | `tools/llama-bench/llama-bench.cpp` | Exposes static and demand slot modes without changing batching, prompt generation, timing, or JSON reporting |
+| Full-resident fast path | `src/llama-model.cpp` | Recognizes the validated identity static mapping and avoids an unnecessary per-graph identity `GET_ROWS` |
+| Metric conservation | `src/llama-moe-demand.{h,cpp}` | Accounts required experts, demand H2D bytes, host-visible staging waits, tickets, and safe bank reuse |
+| Conservation tests | `tests/test-moe-demand.cpp` | Covers a valid metric set and independent failure cases |
+| Cold/warm runner | `scripts/moe-v2/phase7-{run,analyze,finalize}.sh` | Separates empty-runtime-cache runs from explicit warmup plus five warm samples and labels OS page-cache state |
+| Gate evidence | `docs/benchmarks/moe-v2/phase7/` | Stores commands, raw JSON/stderr, golden logits, test output, hashes, and derived comparisons |
+
+`demand_stall_us` is a host-visible staging/reuse wait counter. It is not a
+complete device-side compute-stall measurement. Phase 7 uses the Phase 6
+device-timestamp trace for H2D/kernel overlap and makes no broader stall claim.
+The Phase 7 audit also verifies that the benchmark work adds no EAMC, future
+prefetch, SSD read, generic eval callback, `n_ubatch` override, per-layer full
+synchronization, or process-global runtime.

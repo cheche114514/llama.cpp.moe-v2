@@ -1048,29 +1048,31 @@ llama_model::~llama_model() {
     if (pimpl->moe_demand) {
         const auto metrics = pimpl->moe_demand->metrics();
         LLAMA_LOG_INFO("%s: demand MoE metrics: boundaries=%" PRIu64 " ids=%" PRIu64
-            " hits=%" PRIu64 " misses=%" PRIu64 " evictions=%" PRIu64
-            " h2d_bytes=%" PRIu64 " router_wait_us=%" PRIu64 " tickets=%" PRIu64
+            " required_experts=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64 " evictions=%" PRIu64
+            " h2d_bytes=%" PRIu64 " miss_h2d_bytes=%" PRIu64 " router_wait_us=%" PRIu64 " tickets=%" PRIu64
             " capacity_failures=%" PRIu64 " stale_tickets=%" PRIu64
             " wave_boundaries=%" PRIu64 " expert_waves=%" PRIu64 " empty_waves=%" PRIu64
             " wave_routes=%" PRIu64 " wave_active_experts=%" PRIu64
             " mapping_h2d_bytes=%" PRIu64 " transfer_waits=%" PRIu64
             " compute_done_waits=%" PRIu64 " compute_tickets=%" PRIu64
-            " bank_reuses=%" PRIu64 " staging_wait_us=%" PRIu64
+            " bank_reuses=%" PRIu64 " staging_wait_us=%" PRIu64 " demand_stall_us=%" PRIu64
             " pinned_staging_bytes=%" PRIu64 " transfer_failures=%" PRIu64
             " compute_aborts=%" PRIu64 " lookahead_waves=%" PRIu64
             " lookahead_h2d_bytes=%" PRIu64 " max_waves_per_layer=%u\n",
-            __func__, metrics.router_boundaries, metrics.logical_ids,
+            __func__, metrics.router_boundaries, metrics.logical_ids, metrics.required_experts,
             metrics.cache_hits, metrics.cache_misses, metrics.evictions,
-            metrics.h2d_bytes, metrics.router_event_wait_us, metrics.transfer_tickets,
+            metrics.h2d_bytes, metrics.miss_h2d_bytes, metrics.router_event_wait_us, metrics.transfer_tickets,
             metrics.capacity_failures, metrics.stale_ticket_rejections,
             metrics.wave_boundaries, metrics.expert_waves, metrics.empty_waves,
             metrics.wave_routes, metrics.wave_active_experts,
             metrics.mapping_h2d_bytes, metrics.transfer_ready_waits,
             metrics.compute_done_waits, metrics.compute_tickets,
-            metrics.bank_reuses, metrics.staging_wait_us,
+            metrics.bank_reuses, metrics.staging_wait_us, metrics.demand_stall_us,
             metrics.pinned_staging_bytes, metrics.transfer_failures,
             metrics.compute_aborts, metrics.lookahead_waves,
             metrics.lookahead_h2d_bytes, metrics.max_waves_per_layer);
+        LLAMA_LOG_INFO("%s: demand MoE metric conservation: %s\n", __func__,
+            llama_moe_demand_metrics_conserved(metrics) ? "PASS" : "FAIL");
     }
     for (auto * lora : loras) {
         delete lora;
@@ -2178,9 +2180,10 @@ llm_moe_graph_config llama_model::moe_graph_config(int il) const {
         return result;
     }
     if (pimpl->moe_static && (uint32_t) il < pimpl->moe_static->n_layer()) {
-        result.page_tables[0] = pimpl->moe_static->layer((uint32_t) il).page_table;
-        result.slots_per_bank = pimpl->moe_static->n_expert();
-        result.n_banks = 1;
+        // Static slots are populated in logical-expert order. Keep the
+        // validated page table in the runtime for lifecycle/inspection, but
+        // leave the graph config disabled so full-resident inference uses the
+        // stock MUL_MAT_ID path without an identity GET_ROWS indirection.
         return result;
     }
     if (pimpl->moe_demand && (uint32_t) il < pimpl->moe_demand->n_layer()) {

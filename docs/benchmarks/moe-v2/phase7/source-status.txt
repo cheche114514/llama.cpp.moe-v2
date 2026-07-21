@@ -1,0 +1,18 @@
+ M docs/architecture.md
+ M docs/integration-map.md
+ M docs/v2-progress.md
+ M src/llama-model.cpp
+ M src/llama-moe-demand.cpp
+ M src/llama-moe-demand.h
+ M tests/test-moe-demand.cpp
+ M tools/llama-bench/llama-bench.cpp
+?? docs/benchmarks/moe-v2/phase7/
+?? scripts/moe-v2/phase7-analyze.sh
+?? scripts/moe-v2/phase7-audit.sh
+?? scripts/moe-v2/phase7-build.sh
+?? scripts/moe-v2/phase7-compute-sanitize.sh
+?? scripts/moe-v2/phase7-finalize.sh
+?? scripts/moe-v2/phase7-golden.sh
+?? scripts/moe-v2/phase7-run.sh
+?? scripts/moe-v2/phase7-sanitize.sh
+?? scripts/moe-v2/phase7-test.sh

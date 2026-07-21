@@ -206,6 +206,39 @@ void test_bank_pipeline_ordering_and_faults() {
     require_throws([&] { pipeline.begin(6, 2, 0); });
 }
 
+void test_metric_conservation() {
+    llama_moe_demand_metrics metrics;
+    metrics.required_experts = 10;
+    metrics.cache_hits = 6;
+    metrics.cache_misses = 4;
+    metrics.wave_active_experts = 10;
+    metrics.evictions = 3;
+    metrics.h2d_bytes = 4096;
+    metrics.miss_h2d_bytes = 4096;
+    metrics.lookahead_h2d_bytes = 1024;
+    metrics.wave_boundaries = 7;
+    metrics.transfer_ready_waits = 7;
+    metrics.compute_tickets = 7;
+    metrics.compute_done_waits = 5;
+    metrics.bank_reuses = 5;
+    metrics.staging_wait_us = 19;
+    metrics.demand_stall_us = 19;
+    require(llama_moe_demand_metrics_conserved(metrics));
+
+    auto broken = metrics;
+    broken.cache_misses++;
+    require(!llama_moe_demand_metrics_conserved(broken));
+    broken = metrics;
+    broken.miss_h2d_bytes--;
+    require(!llama_moe_demand_metrics_conserved(broken));
+    broken = metrics;
+    broken.bank_reuses--;
+    require(!llama_moe_demand_metrics_conserved(broken));
+    broken = metrics;
+    broken.demand_stall_us++;
+    require(!llama_moe_demand_metrics_conserved(broken));
+}
+
 } // namespace
 
 int main() {
@@ -217,5 +250,6 @@ int main() {
     test_wave_planner_preserves_routes();
     test_wave_route_packing();
     test_bank_pipeline_ordering_and_faults();
+    test_metric_conservation();
     return 0;
 }

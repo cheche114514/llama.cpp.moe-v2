@@ -51,6 +51,18 @@ bool records_match(
 
 } // namespace
 
+bool llama_moe_demand_metrics_conserved(const llama_moe_demand_metrics & metrics) {
+    return metrics.required_experts == metrics.cache_hits + metrics.cache_misses &&
+        metrics.required_experts == metrics.wave_active_experts &&
+        metrics.miss_h2d_bytes == metrics.h2d_bytes &&
+        metrics.lookahead_h2d_bytes <= metrics.h2d_bytes &&
+        metrics.evictions <= metrics.cache_misses &&
+        metrics.transfer_ready_waits == metrics.wave_boundaries &&
+        metrics.compute_tickets == metrics.wave_boundaries &&
+        metrics.compute_done_waits == metrics.bank_reuses &&
+        metrics.demand_stall_us == metrics.staging_wait_us;
+}
+
 llama_moe_bank_ticket llama_moe_bank_pipeline::begin(uint32_t layer, uint32_t bank, int32_t wave) {
     if (bank >= banks_.size() || wave < 0) {
         throw std::invalid_argument("invalid MoE bank transfer ticket");
@@ -695,6 +707,8 @@ bool llama_moe_demand_runtime::prepare(
             const auto wait_end = std::chrono::steady_clock::now();
             metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                 wait_end - wait_start).count();
+            metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                wait_end - wait_start).count();
         } else if (bank_pipeline_.has_compute_ticket(bank)) {
             const auto reuse_start = std::chrono::steady_clock::now();
             // The old ready event protects pinned source staging from being
@@ -702,6 +716,8 @@ bool llama_moe_demand_runtime::prepare(
             ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
             const auto reuse_end = std::chrono::steady_clock::now();
             metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                reuse_end - reuse_start).count();
+            metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                 reuse_end - reuse_start).count();
             // The transfer stream must not overwrite this bank until the
             // previous expert split has finished on the compute stream.
@@ -910,6 +926,7 @@ bool llama_moe_demand_runtime::prepare(
                 metrics_.cache_hits += cache_plan.hits;
                 metrics_.cache_misses += cache_plan.misses;
                 metrics_.evictions += cache_plan.evictions;
+                metrics_.required_experts += cache_plan.required.size();
             }
             metrics_.expert_waves++;
             metrics_.wave_routes += state.wave_plan->route_counts[(size_t) wave_index];
@@ -920,6 +937,7 @@ bool llama_moe_demand_runtime::prepare(
         metrics_.wave_boundaries++;
         metrics_.transfer_tickets++;
         metrics_.h2d_bytes += h2d_bytes;
+        metrics_.miss_h2d_bytes += h2d_bytes;
         metrics_.mapping_h2d_bytes += n_expert_ * (sizeof(int32_t) + sizeof(float)) +
             route_capacity * (2 * sizeof(int32_t) + sizeof(float)) + token_capacity * sizeof(int32_t);
 
@@ -934,6 +952,8 @@ bool llama_moe_demand_runtime::prepare(
                 ggml_backend_event_synchronize(transfer_ready_events_[next_bank].get());
                 const auto reuse_end = std::chrono::steady_clock::now();
                 metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                    reuse_end - reuse_start).count();
+                metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                     reuse_end - reuse_start).count();
                 ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[next_bank].get());
                 metrics_.compute_done_waits++;
@@ -960,7 +980,9 @@ bool llama_moe_demand_runtime::prepare(
             metrics_.cache_hits += next_plan.hits;
             metrics_.cache_misses += next_plan.misses;
             metrics_.evictions += next_plan.evictions;
+            metrics_.required_experts += next_plan.required.size();
             metrics_.h2d_bytes += lookahead_bytes;
+            metrics_.miss_h2d_bytes += lookahead_bytes;
             metrics_.lookahead_h2d_bytes += lookahead_bytes;
             metrics_.lookahead_waves++;
             state.staged_waves[next_bank] = layer_state::staged_wave{

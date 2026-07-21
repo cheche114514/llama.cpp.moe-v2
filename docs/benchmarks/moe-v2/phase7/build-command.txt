@@ -1,0 +1,1 @@
+cmake --build build-phase7-final --parallel 32 

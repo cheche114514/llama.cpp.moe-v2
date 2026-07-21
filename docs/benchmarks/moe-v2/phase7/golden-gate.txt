@@ -1,0 +1,1 @@
+prompt=tokens-exact; Full-resident-v2 and LRU-demand numeric thresholds PASS

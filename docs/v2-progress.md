@@ -1,6 +1,6 @@
 # MoE Offload v2 Progress
 
-Last updated: 2026-07-17 UTC
+Last updated: 2026-07-21 UTC
 
 This document is the authoritative completion record for the v2 worktree. A
 phase is complete only after its implementation, required tests, raw results,
@@ -60,7 +60,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
 | 4 - event-ticket LRU demand load | COMPLETE | Build 699/699; CTest 51/51; sanitizers, bounded target golden with misses/evictions, capacity fault, and Patched-off gates passed |
 | 5 - prefill expert waves | COMPLETE | Build 310/310; CTest 51/51; deterministic token-packed waves, sanitizers, 48-slot target golden, and Patched-off gates passed |
 | 6 - asynchronous transfer overlap | COMPLETE | Build 699/699; CTest 51/51; event-order and sanitizer gates; target golden; Patched-off parity; Nsight device overlap passed |
-| 7 - credible LRU baseline | NOT STARTED | Phase 6 must pass first |
+| 7 - credible LRU baseline | COMPLETE | Build 699/699; CTest 51/51; sanitizers and golden gates; conserved metrics; same-harness cold/warm Stock, Patched-off, Full-resident-v2, and LRU-demand results |
 | 8 - decode-only EAMC eviction | NOT STARTED | Phases 0-7 must all pass first |
 | 9 - decode-only EAMC prefetch | NOT STARTED | Phase 8 must pass first |
 | 10 - optional SSD cold tier | NOT STARTED | Host DRAM path and Phase 9 gates must pass first |
@@ -704,8 +704,85 @@ compute. Enqueue timestamps alone are not accepted as overlap evidence.
 
 The target correctness run reported `7.44 tok/s`; it is deliberately not used
 as a Phase 7 performance result. Complete commands, raw outputs, hashes, and
-the derived gate files are under `docs/benchmarks/moe-v2/phase6/`. Phase 7
-remains NOT STARTED.
+the derived gate files are under `docs/benchmarks/moe-v2/phase6/`. At the
+Phase 6 commit, Phase 7 had not started.
+
+## Phase 7 record
+
+### Scope and invariants
+
+Phase 7 starts from commit
+`4b9ecae16e0f50d4878ffaf9f995cd4408e82fe5`. It is limited to a credible,
+reproducible HostRamStore LRU performance baseline. It does not add or consult
+EAM/EAMC, create predictive prefetch tasks, or add an SSD tier.
+
+The implementation and harness must preserve these invariants:
+
+- Stock, Patched-off, Full-resident-v2, and LRU-demand use the same model hash,
+  prompt corpus, seed, context, `n_batch`, effective `n_ubatch`, threads,
+  sampling policy, and physical GPU.
+- Full-resident-v2 uses the same v2 executable and slot integration with a
+  capacity proven sufficient for the measured working set. It is not silently
+  substituted with a different model, CPU-MoE path, or Stock result.
+- Cache hits plus misses must equal admitted required experts; miss bytes,
+  total expert H2D bytes, lookahead bytes, evictions, and safe bank reuse must
+  satisfy explicit conservation checks.
+- Request timing reports TTFT, prefill throughput, and per-token decode TPOT
+  P50/P95. Profiling-off benchmark runs perform no per-token file output.
+- Cold means an explicitly controlled runtime cache state. OS page-cache state
+  is reported separately; a run is never called physical-cold unless the host
+  cache was verifiably dropped without disturbing other users.
+- Warm measurements have an explicit warmup and multiple measured repeats;
+  first-run data is not mixed into their median or P95.
+- Device overlap remains the Phase 6 event/timestamp measurement. Phase 7's
+  `demand_stall_us` is explicitly limited to host-visible waits before pinned
+  staging reuse; it is not reported as complete device-side compute stall.
+  Per-layer backend/device-wide synchronize count remains zero.
+- Slot pressure never changes `n_ubatch`; prefill remains exact router-driven
+  waves and does not invoke EAMC.
+- `offload=false` remains within 2% of Phase 0 Stock. Phase 7 performance
+  evidence is not used to weaken any Phase 0-6 correctness gate.
+
+### Implementation and measurement
+
+- `llama-bench` accepts the static-slot and demand-slot options, so all four
+  modes use one benchmark executable, prompt corpus, batching policy, and JSON
+  output path.
+- A full-resident identity fast path retains the validated static runtime but
+  avoids a redundant identity page-table lookup in each expert graph.
+- Demand metrics now conserve required experts, hits, misses, evictions,
+  expert H2D bytes, lookahead bytes, transfer tickets, and bank reuse.
+- Cold means a newly constructed runtime with empty LRU state. The shared host
+  OS page cache could not be dropped safely and is labeled
+  `uncontrolled-shared-host` in every result. These are not physical-cold
+  storage measurements.
+- Warm measurements use an explicit warmup plus five measured samples. The
+  single cold sample is kept separate and is not included in warm statistics.
+
+### Gate result
+
+- Fresh CUDA Release build: 699/699.
+- Dedicated MoE tests: 6/6; complete regression: 51/51 in 1453.48 seconds.
+- ASan/UBSan: 4/4; Compute Sanitizer: zero errors and zero leaked bytes.
+- Full-resident-v2 golden logits are byte exact. LRU-demand numeric deltas are
+  max 0.383041263, mean 0.0578490774, RMSE 0.0732805576.
+- Effective `n_ubatch` is 512 in every measured mode.
+- Warm Stock is 5121.157 pp512 and 159.036 tg128. Patched-off is 5119.260 and
+  159.040; Full-resident-v2 is 5122.479 and 158.898. Both parity gates pass.
+- Warm LRU-demand is 86.897 pp512 and 43.362 tg128. Cold LRU-demand is 58.619
+  pp512 and 37.249 tg128. These results establish the baseline and show that
+  demand loading remains substantially slower than full residence.
+- The cold LRU run conserved 47,426 required experts, 33,153 hits, 14,273
+  misses, 10,433 evictions, and 27,249,156,096 expert H2D bytes. The warm
+  aggregate conserved 243,588 required experts, 171,034 hits, 72,554 misses,
+  68,714 evictions, and 138,604,126,208 expert H2D bytes.
+- Host-visible staging/reuse waits were 1,082,545 us cold and 8,383,621 us for
+  the aggregate warm workload. These counters do not include all device-side
+  waiting and are not used as an overlap ratio.
+
+The full commands, raw JSON, stderr metrics, hashes, sanitizer output, and
+derived gates are in `docs/benchmarks/moe-v2/phase7/`. The forbidden-path
+audit is empty. All Phase 7 gates pass, so Phase 8 may begin.
 
 ## Design corrections applied to the source documents
 

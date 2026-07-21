@@ -350,6 +350,9 @@ struct cmd_params {
     std::vector<bool>                embeddings;
     std::vector<bool>                no_op_offload;
     std::vector<bool>                no_host;
+    std::string                      moe_static_slots;
+    std::string                      moe_demand_slots;
+    uint32_t                         moe_slots_per_layer;
     std::vector<size_t>              fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
     ggml_numa_strategy               numa;
@@ -395,6 +398,9 @@ static const cmd_params cmd_params_defaults = {
     /* embeddings           */ { false },
     /* no_op_offload        */ { false },
     /* no_host              */ { false },
+    /* moe_static_slots     */ "",
+    /* moe_demand_slots     */ "",
+    /* moe_slots_per_layer  */ 0,
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
@@ -468,6 +474,9 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("                                              (default: disabled)\n");
     printf("  -nopo, --no-op-offload <0|1>                (default: 0)\n");
     printf("  --no-host <0|1>                             (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
+    printf("  --moe-static-slots <store>                  (default: disabled)\n");
+    printf("  --moe-demand-slots <store>                  (default: disabled)\n");
+    printf("  --moe-slots-per-layer <n>                   (default: %u)\n", cmd_params_defaults.moe_slots_per_layer);
     printf("\n");
     printf(
         "Multiple values can be given for each parameter by separating them with ','\n"
@@ -999,6 +1008,24 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.progress = true;
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
+            } else if (arg == "--moe-static-slots") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.moe_static_slots = argv[i];
+            } else if (arg == "--moe-demand-slots") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.moe_demand_slots = argv[i];
+            } else if (arg == "--moe-slots-per-layer") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.moe_slots_per_layer = std::stoul(argv[i]);
             } else if (arg == "-fitt" || arg == "--fit-target") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1145,6 +1172,15 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         params.fit_params_min_ctx = cmd_params_defaults.fit_params_min_ctx;
     }
 
+    if (!params.moe_static_slots.empty() && !params.moe_demand_slots.empty()) {
+        fprintf(stderr, "error: --moe-static-slots and --moe-demand-slots are mutually exclusive\n");
+        exit(1);
+    }
+    if (!params.moe_demand_slots.empty() && params.moe_slots_per_layer == 0) {
+        fprintf(stderr, "error: --moe-demand-slots requires --moe-slots-per-layer\n");
+        exit(1);
+    }
+
     return params;
 }
 
@@ -1177,6 +1213,9 @@ struct cmd_params_instance {
     bool               no_host;
     size_t             fit_target;
     uint32_t           fit_min_ctx;
+    std::string        moe_static_slots;
+    std::string        moe_demand_slots;
+    uint32_t           moe_slots_per_layer = 0;
 
     llama_model_params to_llama_mparams() const {
         llama_model_params mparams = llama_model_default_params();
@@ -1191,6 +1230,9 @@ struct cmd_params_instance {
         mparams.use_mmap      = use_mmap;
         mparams.use_direct_io = use_direct_io;
         mparams.no_host       = no_host;
+        mparams.moe_static_slots_path = moe_static_slots.empty() ? nullptr : moe_static_slots.c_str();
+        mparams.moe_demand_slots_path = moe_demand_slots.empty() ? nullptr : moe_demand_slots.c_str();
+        mparams.moe_slots_per_layer = moe_slots_per_layer;
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
@@ -1237,7 +1279,8 @@ struct cmd_params_instance {
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
                use_mmap == other.use_mmap && use_direct_io == other.use_direct_io &&
                devices == other.devices &&
-               no_host == other.no_host &&
+               no_host == other.no_host && moe_static_slots == other.moe_static_slots &&
+               moe_demand_slots == other.moe_demand_slots && moe_slots_per_layer == other.moe_slots_per_layer &&
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
 
@@ -1323,6 +1366,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_host      = */ noh,
                 /* .fit_target   = */ fpt,
                 /* .fit_min_ctx  = */ fpc,
+                /* .moe_static_slots = */ params.moe_static_slots,
+                /* .moe_demand_slots = */ params.moe_demand_slots,
+                /* .moe_slots_per_layer = */ params.moe_slots_per_layer,
             };
             instances.push_back(instance);
         }
@@ -1360,6 +1406,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_host      = */ noh,
                 /* .fit_target   = */ fpt,
                 /* .fit_min_ctx  = */ fpc,
+                /* .moe_static_slots = */ params.moe_static_slots,
+                /* .moe_demand_slots = */ params.moe_demand_slots,
+                /* .moe_slots_per_layer = */ params.moe_slots_per_layer,
             };
             instances.push_back(instance);
         }
@@ -1397,6 +1446,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_host      = */ noh,
                 /* .fit_target   = */ fpt,
                 /* .fit_min_ctx  = */ fpc,
+                /* .moe_static_slots = */ params.moe_static_slots,
+                /* .moe_demand_slots = */ params.moe_demand_slots,
+                /* .moe_slots_per_layer = */ params.moe_slots_per_layer,
             };
             instances.push_back(instance);
         }
