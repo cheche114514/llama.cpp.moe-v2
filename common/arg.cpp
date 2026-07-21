@@ -4121,6 +4121,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
     add_opt(common_arg(
+        {"--moe-eamc-eviction"},
+        "enable Phase 8 batch-1 decode EAMC victim selection",
+        [](common_params & params) {
+            params.moe_eamc_eviction = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+    add_opt(common_arg(
+        {"--moe-eamc-capacity"}, "N",
+        "maximum complete decode request EAMs retained by EAMC",
+        [](common_params & params, const std::string & value) {
+            params.moe_eamc_capacity = std::stoul(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+    add_opt(common_arg(
+        {"--moe-eamc-neighbors"}, "N",
+        "number of complete decode request EAM neighbors to aggregate",
+        [](common_params & params, const std::string & value) {
+            params.moe_eamc_neighbors = std::stoul(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+    add_opt(common_arg(
         {"--tensor-filter"}, "REGEX",
         "filter tensor names for debug output (regex pattern, can be specified multiple times)",
         [](common_params & params, const std::string & value) {

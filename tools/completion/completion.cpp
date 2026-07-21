@@ -114,6 +114,10 @@ int llama_completion(int argc, char ** argv) {
         LOG_WRN("%s: warning: minimum context size is 8, using minimum size.\n", __func__);
         params.n_ctx = 8;
     }
+    if (params.moe_eamc_eviction && (params.interactive || params.interactive_first)) {
+        LOG_ERR("%s: decode EAMC currently supports one non-interactive semantic request\n", __func__);
+        return 1;
+    }
 
     if (params.rope_freq_base != 0.0) {
         LOG_WRN("%s: warning: changing RoPE frequency base to %g.\n", __func__, params.rope_freq_base);
@@ -154,6 +158,13 @@ int llama_completion(int argc, char ** argv) {
     if (!params.moe_activation_trace_path.empty()) {
         llama_moe_activation_trace_reset(ctx);
         llama_moe_activation_trace_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_AUTO);
+    }
+    if (params.moe_eamc_eviction) {
+        if (llama_moe_eamc_request_begin(ctx) != 0 ||
+                llama_moe_eamc_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_PREFILL) != 0) {
+            LOG_ERR("%s: failed to begin decode EAMC request\n", __func__);
+            return 1;
+        }
     }
 
     llama_memory_t mem = llama_get_memory(ctx);
@@ -421,6 +432,12 @@ int llama_completion(int argc, char ** argv) {
     if (params.interactive_first) {
         params.interactive = true;
     }
+    if (params.moe_eamc_eviction && params.interactive) {
+        llama_moe_eamc_request_cancel(ctx);
+        LOG_ERR("%s: decode EAMC currently supports one non-interactive semantic request; use --no-conversation\n",
+            __func__);
+        return 1;
+    }
 
     if (params.verbose_prompt) {
         LOG_INF("%s: prompt: '%s'\n", __func__, params.prompt.c_str());
@@ -559,6 +576,7 @@ int llama_completion(int argc, char ** argv) {
     display = params.display_prompt;
 
     std::vector<llama_token> embd;
+    bool embd_is_decode = false;
 
     // single-token antiprompts
     std::vector<llama_token> antiprompt_token;
@@ -687,6 +705,12 @@ int llama_completion(int argc, char ** argv) {
             }
 
             if (!embd.empty()) {
+                if (params.moe_eamc_eviction && llama_moe_eamc_set_phase(
+                        ctx, embd_is_decode ? LLAMA_MOE_ACTIVATION_PHASE_DECODE :
+                                             LLAMA_MOE_ACTIVATION_PHASE_PREFILL) != 0) {
+                    LOG_ERR("%s: failed to set decode EAMC phase\n", __func__);
+                    return 1;
+                }
                 const bool is_last_batch = (n_consumed >= (int) embd_inp.size());
                 const bool save_now = session_do_save && is_last_batch;
                 session_tokens.insert(session_tokens.end(), embd.begin(), embd.end());
@@ -710,6 +734,7 @@ int llama_completion(int argc, char ** argv) {
         embd.clear();
 
         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
+            embd_is_decode = true;
 
             const llama_token id = common_sampler_sample(smpl, ctx, -1);
 
@@ -731,6 +756,7 @@ int llama_completion(int argc, char ** argv) {
 
             LOG_DBG("n_remain: %d\n", n_remain);
         } else {
+            embd_is_decode = false;
             // some user input remains from prompt or interaction, forward it to processing
             LOG_DBG("embd_inp.size(): %d, n_consumed: %d\n", (int) embd_inp.size(), n_consumed);
             while ((int) embd_inp.size() > n_consumed) {
@@ -998,6 +1024,14 @@ int llama_completion(int argc, char ** argv) {
             !common_moe_activation_trace_write(ctx, params.moe_activation_trace_path)) {
         LOG_ERR("%s: failed to save MoE activation trace to %s\n",
             __func__, params.moe_activation_trace_path.c_str());
+        return 1;
+    }
+    if (params.moe_eamc_eviction && llama_moe_eamc_request_end(ctx) != 0) {
+        LOG_ERR("%s: failed to end decode EAMC request\n", __func__);
+        return 1;
+    }
+    if (params.moe_eamc_eviction && !common_moe_eamc_metrics_log(ctx)) {
+        LOG_ERR("%s: failed to read decode EAMC metrics\n", __func__);
         return 1;
     }
     common_perf_print(ctx, smpl);

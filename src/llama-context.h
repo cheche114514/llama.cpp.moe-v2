@@ -17,6 +17,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_activation_telemetry;
+class llama_moe_eamc_request;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -67,6 +68,28 @@ struct llama_context {
             size_t counts_capacity,
             uint64_t * tokens_per_layer,
             size_t layer_capacity);
+    int moe_eamc_request_begin();
+    int moe_eamc_request_end();
+    int moe_eamc_request_cancel();
+    int moe_eamc_set_phase(llama_moe_activation_phase phase);
+    int moe_eamc_get_metrics(llama_moe_eamc_metrics * metrics) const;
+
+    ggml_status moe_demand_prepare(
+            ggml_backend_t ids_backend,
+            ggml_backend_t compute_backend,
+            ggml_tensor * page_table,
+            const ggml_tensor * logical_ids,
+            ggml_tensor * route_indices,
+            ggml_tensor * token_indices,
+            ggml_tensor * route_presence,
+            ggml_tensor * physical_slots,
+            int32_t wave_index,
+            int32_t wave_count);
+    ggml_status moe_demand_finish(
+            ggml_backend_t compute_backend,
+            ggml_tensor * page_table,
+            int32_t wave_index,
+            bool compute_succeeded);
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -355,6 +378,8 @@ private:
     ggml_backend_sched_ptr sched;
 
     std::unique_ptr<llama_moe_activation_telemetry> moe_activation_telemetry;
+    std::unique_ptr<llama_moe_eamc_request> moe_eamc_request;
+    llama_moe_activation_phase moe_eamc_call_phase = LLAMA_MOE_ACTIVATION_PHASE_AUTO;
 
     bool sched_need_reserve = true;
 

@@ -1,9 +1,12 @@
 #include "llama-moe-demand.h"
 
+#include "llama-moe-eamc.h"
+
 #include "ggml.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -298,7 +301,19 @@ llama_moe_lru_slot_cache::llama_moe_lru_slot_cache(uint32_t n_expert, uint32_t n
     }
 }
 
-llama_moe_slot_plan llama_moe_lru_slot_cache::plan(const std::vector<int32_t> & logical_ids) const {
+llama_moe_slot_plan llama_moe_lru_slot_cache::plan(
+        const std::vector<int32_t> & logical_ids,
+        const std::vector<float> * victim_priorities) const {
+    if (victim_priorities != nullptr) {
+        if (victim_priorities->size() != n_expert_) {
+            throw std::invalid_argument("invalid EAMC victim-priority dimensions");
+        }
+        for (float priority : *victim_priorities) {
+            if (!std::isfinite(priority) || priority < 0.0f) {
+                throw std::invalid_argument("invalid EAMC victim priority");
+            }
+        }
+    }
     llama_moe_slot_plan result;
     result.base_version = version_;
     result.clock_after = clock_;
@@ -366,13 +381,18 @@ llama_moe_slot_plan llama_moe_lru_slot_cache::plan(const std::vector<int32_t> & 
         }
         if (victim == result.slots_after.size()) {
             uint64_t oldest = std::numeric_limits<uint64_t>::max();
+            float lowest_priority = std::numeric_limits<float>::infinity();
             for (size_t i = 0; i < result.slots_after.size(); ++i) {
                 const auto & candidate = result.slots_after[i];
                 if (protected_slots[i] || candidate.references != 0 ||
                         candidate.state != llama_moe_slot_state::resident) {
                     continue;
                 }
-                if (candidate.last_used < oldest) {
+                const float priority = victim_priorities ?
+                    (*victim_priorities)[(size_t) candidate.logical_expert] : 0.0f;
+                if (priority < lowest_priority ||
+                        (priority == lowest_priority && candidate.last_used < oldest)) {
+                    lowest_priority = priority;
                     oldest = candidate.last_used;
                     victim = i;
                 }
@@ -650,6 +670,8 @@ bool llama_moe_demand_runtime::prepare(
         ggml_tensor * physical_slots,
         int32_t wave_index,
         int32_t wave_count,
+        llama_moe_eamc_request * eamc_request,
+        llama_moe_activation_phase eamc_phase,
         std::string & error) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<llama_moe_bank_ticket> active_pipeline_tickets;
@@ -745,6 +767,14 @@ bool llama_moe_demand_runtime::prepare(
 
             std::vector<int32_t> ids(bytes / sizeof(int32_t));
             std::memcpy(ids.data(), router_data, bytes);
+            std::vector<float> victim_priorities;
+            if (eamc_request != nullptr) {
+                if (ids.size() % n_expert_used_ != 0) {
+                    throw std::runtime_error("decode EAMC router shape is not divisible by top-k");
+                }
+                victim_priorities = eamc_request->observe_and_score(
+                    eamc_phase, il, ids, n_expert_used_, (uint32_t) (ids.size() / n_expert_used_));
+            }
             try {
                 state.wave_plan = llama_moe_plan_waves(ids, n_expert_, n_slots_, (uint32_t) wave_count);
                 state.logical_ids = ids;
@@ -756,6 +786,7 @@ bool llama_moe_demand_runtime::prepare(
             metrics_.logical_ids += ids.size();
             metrics_.max_waves_per_layer = std::max(
                 metrics_.max_waves_per_layer, (uint32_t) state.wave_plan->waves.size());
+            state.eamc_victim_priorities = std::move(victim_priorities);
         } else if (!staged_current) {
             release_pending(state, bank);
         }
@@ -783,7 +814,8 @@ bool llama_moe_demand_runtime::prepare(
                 for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
                     wave_ids.push_back((int32_t) logical);
                 }
-                cache_plan = state.caches[bank].plan(wave_ids);
+                cache_plan = state.caches[bank].plan(
+                    wave_ids, state.eamc_victim_priorities.empty() ? nullptr : &state.eamc_victim_priorities);
             }
         } else if (staged_current) {
             throw std::runtime_error("empty demand MoE wave has staged expert data");
@@ -927,6 +959,9 @@ bool llama_moe_demand_runtime::prepare(
                 metrics_.cache_misses += cache_plan.misses;
                 metrics_.evictions += cache_plan.evictions;
                 metrics_.required_experts += cache_plan.required.size();
+                if (eamc_request != nullptr && !state.eamc_victim_priorities.empty()) {
+                    eamc_request->record_victim_selections(cache_plan.evictions);
+                }
             }
             metrics_.expert_waves++;
             metrics_.wave_routes += state.wave_plan->route_counts[(size_t) wave_index];
@@ -968,7 +1003,8 @@ bool llama_moe_demand_runtime::prepare(
             for (uint32_t logical : state.wave_plan->waves[(size_t) next_wave]) {
                 next_ids.push_back((int32_t) logical);
             }
-            auto next_plan = state.caches[next_bank].plan(next_ids);
+            auto next_plan = state.caches[next_bank].plan(
+                next_ids, state.eamc_victim_priorities.empty() ? nullptr : &state.eamc_victim_priorities);
             const auto next_pipeline_ticket = bank_pipeline_.begin(il, next_bank, next_wave);
             active_pipeline_tickets.push_back(next_pipeline_ticket);
             const size_t lookahead_bytes = stage_experts(next_plan, next_bank);
@@ -981,6 +1017,9 @@ bool llama_moe_demand_runtime::prepare(
             metrics_.cache_misses += next_plan.misses;
             metrics_.evictions += next_plan.evictions;
             metrics_.required_experts += next_plan.required.size();
+            if (eamc_request != nullptr && !state.eamc_victim_priorities.empty()) {
+                eamc_request->record_victim_selections(next_plan.evictions);
+            }
             metrics_.h2d_bytes += lookahead_bytes;
             metrics_.miss_h2d_bytes += lookahead_bytes;
             metrics_.lookahead_h2d_bytes += lookahead_bytes;

@@ -315,3 +315,23 @@ device-timestamp trace for H2D/kernel overlap and makes no broader stall claim.
 The Phase 7 audit also verifies that the benchmark work adds no EAMC, future
 prefetch, SSD read, generic eval callback, `n_ubatch` override, per-layer full
 synchronization, or process-global runtime.
+
+## Phase 8 decode-only EAMC eviction integration
+
+| Area | Phase 8 location | Implemented behavior |
+| --- | --- | --- |
+| Typed opt-in | `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}` | Enables bounded EAMC eviction only with demand slots; defaults remain disabled |
+| Corpus ownership | `src/llama-model.cpp`, `src/llama-moe-eamc.{h,cpp}` | One mutex-protected, fixed-capacity corpus per model/device runtime; no singleton and no sidecar |
+| Request ownership | `src/llama-context.{h,cpp}`, `src/llama-moe-eamc.{h,cpp}` | Explicit begin/end/cancel and phase APIs; one context-owned `L x E` decode count matrix spans all decode calls |
+| Scheduler bridge | `src/llama-context.cpp` | Binds the existing dedicated MoE callback to its context and passes request state only for resolved decode; prefill passes null |
+| EAMC math | `src/llama-moe-eamc.cpp` | Masked cosine against complete history, positive top neighbors, one aggregation, one normalization per row, and one proximity conversion |
+| Corpus replacement | `src/llama-moe-eamc.cpp` | Replaces the historical request most similar to a completed new request when full, never FIFO |
+| Victim policy | `src/llama-moe-demand.{h,cpp}` | Optional priorities reorder only legal LRU victims; required experts, refcounts, generations, and ticket rules are unchanged |
+| Tool lifecycle | `tools/completion/completion.cpp`, `examples/debug/debug.cpp` | Noninteractive completion marks prompt/decode explicitly; debug proves prefill isolation; metrics are read at request safe points |
+| Unit/fault tests | `tests/test-moe-{eamc,demand}.cpp` | Lifecycle, active-request conflict, counts, batch rejection, cosine, neighbors, normalization, replacement, victim selection, and no-prefetch checks |
+| Gate evidence | `scripts/moe-v2/phase8-*.sh`, `docs/benchmarks/moe-v2/phase8/` | Fresh build/regression, sanitizers, target golden/lifecycle, Patched-off parity, raw results, and forbidden-path audit |
+
+Phase 8 creates no prefetch work. Its `prefetch_tasks` metric remains zero by
+construction, and target logs confirm zero prefill query/append/victim activity.
+Future multi-layer queue ownership, task cancellation, precision/recall, and
+EAMC+prefetch performance remain exclusively Phase 9 work.

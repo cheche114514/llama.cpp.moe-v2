@@ -8,6 +8,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
+#include "llama-moe-eamc.h"
 #include "llama-moe-telemetry.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -47,21 +48,21 @@ static enum ggml_status llama_moe_demand_boundary(
         int32_t wave_count,
         void * user_data) {
     (void) physical_ids;
-    const auto * model = static_cast<const llama_model *>(user_data);
+    auto * ctx = static_cast<llama_context *>(user_data);
     if (stage != GGML_BACKEND_SCHED_MOE_STAGE_PREPARE) {
-        return model->moe_demand_finish(
+        return ctx->moe_demand_finish(
             compute_backend, page_table, wave_index,
             stage == GGML_BACKEND_SCHED_MOE_STAGE_COMPUTE_QUEUED);
     }
-    return model->moe_demand_prepare(
+    return ctx->moe_demand_prepare(
         ids_backend, compute_backend, page_table, logical_ids,
         route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count);
 }
 
-static void llama_configure_moe_scheduler(ggml_backend_sched_t sched, const llama_model & model) {
-    if (model.moe_demand_slots_enabled()) {
+static void llama_configure_moe_scheduler(ggml_backend_sched_t sched, llama_context * ctx) {
+    if (ctx->get_model().moe_demand_slots_enabled()) {
         ggml_backend_sched_set_moe_callback(
-            sched, llama_moe_demand_boundary, const_cast<llama_model *>(&model));
+            sched, llama_moe_demand_boundary, ctx);
     }
 }
 
@@ -332,6 +333,11 @@ llama_context::llama_context(
             hparams.n_layer(), hparams.n_expert, hparams.n_expert_used, cparams.n_ubatch);
         LLAMA_LOG_INFO("%s: MoE activation trace enabled (layers = %u, experts = %u, top-k = %u)\n",
             __func__, hparams.n_layer(), hparams.n_expert, hparams.n_expert_used);
+    }
+    if (auto * corpus = model.moe_eamc_corpus()) {
+        moe_eamc_request = std::make_unique<llama_moe_eamc_request>(*corpus);
+        LLAMA_LOG_INFO("%s: decode EAMC eviction enabled (capacity = %u)\n",
+            __func__, corpus->capacity());
     }
 
     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
@@ -612,7 +618,7 @@ void llama_context::sched_reserve() {
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
-    llama_configure_moe_scheduler(sched.get(), model);
+    llama_configure_moe_scheduler(sched.get(), this);
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -648,7 +654,7 @@ void llama_context::sched_reserve() {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
-                llama_configure_moe_scheduler(sched.get(), model);
+                llama_configure_moe_scheduler(sched.get(), this);
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -803,6 +809,98 @@ int64_t llama_context::moe_activation_trace_get(
     std::copy(snapshot.counts.begin(), snapshot.counts.end(), counts);
     std::copy(snapshot.tokens_per_layer.begin(), snapshot.tokens_per_layer.end(), tokens_per_layer);
     return (int64_t) required;
+}
+
+int llama_context::moe_eamc_request_begin() {
+    if (!moe_eamc_request) {
+        return -1;
+    }
+    try {
+        moe_eamc_request->begin();
+        return 0;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return -1;
+    }
+}
+
+int llama_context::moe_eamc_request_end() {
+    if (!moe_eamc_request) {
+        return -1;
+    }
+    try {
+        synchronize();
+        moe_eamc_request->end();
+        return 0;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return -1;
+    }
+}
+
+int llama_context::moe_eamc_request_cancel() {
+    if (!moe_eamc_request) {
+        return -1;
+    }
+    try {
+        synchronize();
+        moe_eamc_request->cancel();
+        return 0;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return -1;
+    }
+}
+
+int llama_context::moe_eamc_set_phase(llama_moe_activation_phase phase) {
+    if (!moe_eamc_request) {
+        return -1;
+    }
+    try {
+        moe_eamc_request->set_phase(phase);
+        return 0;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return -1;
+    }
+}
+
+int llama_context::moe_eamc_get_metrics(llama_moe_eamc_metrics * metrics) const {
+    auto * corpus = model.moe_eamc_corpus();
+    if (!corpus || !metrics) {
+        return -1;
+    }
+    *metrics = corpus->metrics();
+    return 0;
+}
+
+ggml_status llama_context::moe_demand_prepare(
+        ggml_backend_t ids_backend,
+        ggml_backend_t compute_backend,
+        ggml_tensor * page_table,
+        const ggml_tensor * logical_ids,
+        ggml_tensor * route_indices,
+        ggml_tensor * token_indices,
+        ggml_tensor * route_presence,
+        ggml_tensor * physical_slots,
+        int32_t wave_index,
+        int32_t wave_count) {
+    return model.moe_demand_prepare(
+        ids_backend, compute_backend, page_table, logical_ids,
+        route_indices, token_indices, route_presence, physical_slots,
+        wave_index, wave_count,
+        moe_eamc_request && moe_eamc_request->active() &&
+                moe_eamc_call_phase == LLAMA_MOE_ACTIVATION_PHASE_DECODE ?
+            moe_eamc_request.get() : nullptr,
+        moe_eamc_call_phase);
+}
+
+ggml_status llama_context::moe_demand_finish(
+        ggml_backend_t compute_backend,
+        ggml_tensor * page_table,
+        int32_t wave_index,
+        bool compute_succeeded) {
+    return model.moe_demand_finish(compute_backend, page_table, wave_index, compute_succeeded);
 }
 
 const llama_model & llama_context::get_model() const {
@@ -1827,6 +1925,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const uint32_t n_outputs_all = balloc->get_n_outputs();
     const llama_moe_activation_phase moe_activation_phase = moe_activation_telemetry ?
         moe_activation_telemetry->resolve_phase(n_tokens_all) : LLAMA_MOE_ACTIVATION_PHASE_AUTO;
+    moe_eamc_call_phase = moe_eamc_request && moe_eamc_request->active() ?
+        moe_eamc_request->resolve_phase(n_tokens_all) : LLAMA_MOE_ACTIVATION_PHASE_AUTO;
 
     if (output_all) {
         // require that all tokens are output
@@ -3799,6 +3899,35 @@ int64_t llama_moe_activation_trace_get(
     }
     return ctx->moe_activation_trace_get(
         phase, meta, counts, counts_capacity, tokens_per_layer, layer_capacity);
+}
+
+int32_t llama_moe_eamc_request_begin(llama_context * ctx) {
+    return ctx ? ctx->moe_eamc_request_begin() : -1;
+}
+
+int32_t llama_moe_eamc_request_end(llama_context * ctx) {
+    return ctx ? ctx->moe_eamc_request_end() : -1;
+}
+
+int32_t llama_moe_eamc_request_cancel(llama_context * ctx) {
+    return ctx ? ctx->moe_eamc_request_cancel() : -1;
+}
+
+int32_t llama_moe_eamc_set_phase(
+        llama_context * ctx,
+        llama_moe_activation_phase phase) {
+    if (!ctx || (phase != LLAMA_MOE_ACTIVATION_PHASE_AUTO &&
+                 phase != LLAMA_MOE_ACTIVATION_PHASE_PREFILL &&
+                 phase != LLAMA_MOE_ACTIVATION_PHASE_DECODE)) {
+        return -1;
+    }
+    return ctx->moe_eamc_set_phase(phase);
+}
+
+int32_t llama_moe_eamc_get_metrics(
+        const llama_context * ctx,
+        llama_moe_eamc_metrics * metrics) {
+    return ctx ? ctx->moe_eamc_get_metrics(metrics) : -1;
 }
 
 float * llama_get_logits(llama_context * ctx) {

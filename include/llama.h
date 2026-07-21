@@ -201,6 +201,22 @@ extern "C" {
         uint64_t n_invalid_expert_ids;
     };
 
+    struct llama_moe_eamc_metrics {
+        uint64_t decode_observations;
+        uint64_t corpus_queries;
+        uint64_t neighbor_aggregations;
+        uint64_t row_normalizations;
+        uint64_t layer_proximity_applications;
+        uint64_t corpus_appends;
+        uint64_t similar_replacements;
+        uint64_t victim_selections;
+        uint64_t batch_rejections;
+        uint64_t prefetch_tasks;
+        uint64_t sidecar_writes;
+        uint32_t corpus_size;
+        uint32_t corpus_capacity;
+    };
+
     enum llama_flash_attn_type {
         LLAMA_FLASH_ATTN_TYPE_AUTO     = -1,
         LLAMA_FLASH_ATTN_TYPE_DISABLED = 0,
@@ -342,6 +358,10 @@ extern "C" {
         // Number of physical expert slots per layer in Phase 4 demand mode.
         uint32_t moe_slots_per_layer;
 
+        // Decode-only Phase 8 EAMC corpus bounds. Used only when moe_eamc_eviction is true.
+        uint32_t moe_eamc_capacity;
+        uint32_t moe_eamc_neighbors;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool use_mmap;        // use mmap if possible
@@ -351,6 +371,7 @@ extern "C" {
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
+        bool moe_eamc_eviction; // enable batch-1 decode EAMC victim selection [EXPERIMENTAL]
     };
 
     struct llama_sampler_seq_config {
@@ -1045,6 +1066,20 @@ extern "C" {
             size_t counts_capacity,
             uint64_t * tokens_per_layer,
             size_t layer_capacity);
+
+    // Decode EAMC uses an explicit semantic request boundary so one request can
+    // span every prefill chunk and decode token. These calls fail when EAMC is
+    // disabled. Ending a request is an explicit safe point and may update the
+    // in-memory corpus; canceling discards the partial request EAM.
+    LLAMA_API int32_t llama_moe_eamc_request_begin(struct llama_context * ctx);
+    LLAMA_API int32_t llama_moe_eamc_request_end(struct llama_context * ctx);
+    LLAMA_API int32_t llama_moe_eamc_request_cancel(struct llama_context * ctx);
+    LLAMA_API int32_t llama_moe_eamc_set_phase(
+            struct llama_context * ctx,
+            enum llama_moe_activation_phase phase);
+    LLAMA_API int32_t llama_moe_eamc_get_metrics(
+            const struct llama_context * ctx,
+            struct llama_moe_eamc_metrics * metrics);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

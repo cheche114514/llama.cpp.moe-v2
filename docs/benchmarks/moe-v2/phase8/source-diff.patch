@@ -1,0 +1,2156 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index dfce9a9cb..6329ad216 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4120,6 +4120,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_slots_per_layer = std::stoul(value);
+         }
+     ).set_examples({LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-eamc-eviction"},
++        "enable Phase 8 batch-1 decode EAMC victim selection",
++        [](common_params & params) {
++            params.moe_eamc_eviction = true;
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-eamc-capacity"}, "N",
++        "maximum complete decode request EAMs retained by EAMC",
++        [](common_params & params, const std::string & value) {
++            params.moe_eamc_capacity = std::stoul(value);
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
++    add_opt(common_arg(
++        {"--moe-eamc-neighbors"}, "N",
++        "number of complete decode request EAM neighbors to aggregate",
++        [](common_params & params, const std::string & value) {
++            params.moe_eamc_neighbors = std::stoul(value);
++        }
++    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DEBUG}));
+     add_opt(common_arg(
+         {"--tensor-filter"}, "REGEX",
+         "filter tensor names for debug output (regex pattern, can be specified multiple times)",
+diff --git a/common/common.cpp b/common/common.cpp
+index 3114c7e85..ccdcbedc4 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1570,6 +1570,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+     mparams.moe_static_slots_path = params.moe_static_slots_path.empty() ? nullptr : params.moe_static_slots_path.c_str();
+     mparams.moe_demand_slots_path = params.moe_demand_slots_path.empty() ? nullptr : params.moe_demand_slots_path.c_str();
+     mparams.moe_slots_per_layer = params.moe_slots_per_layer;
++    mparams.moe_eamc_eviction = params.moe_eamc_eviction;
++    mparams.moe_eamc_capacity = params.moe_eamc_capacity;
++    mparams.moe_eamc_neighbors = params.moe_eamc_neighbors;
+ 
+     if (params.kv_overrides.empty()) {
+         mparams.kv_overrides = NULL;
+@@ -1686,6 +1689,26 @@ bool common_moe_activation_trace_write(llama_context * ctx, const std::string &
+     return (bool) output;
+ }
+ 
++bool common_moe_eamc_metrics_log(llama_context * ctx) {
++    llama_moe_eamc_metrics metrics = {};
++    if (llama_moe_eamc_get_metrics(ctx, &metrics) != 0) {
++        return false;
++    }
++    LOG_INF("decode EAMC metrics: observations=%" PRIu64 " queries=%" PRIu64
++        " aggregations=%" PRIu64 " row_normalizations=%" PRIu64
++        " proximity_applications=%" PRIu64 " appends=%" PRIu64
++        " similar_replacements=%" PRIu64 " victim_selections=%" PRIu64
++        " batch_rejections=%" PRIu64 " prefetch_tasks=%" PRIu64
++        " sidecar_writes=%" PRIu64 " corpus_size=%u corpus_capacity=%u\n",
++        metrics.decode_observations, metrics.corpus_queries,
++        metrics.neighbor_aggregations, metrics.row_normalizations,
++        metrics.layer_proximity_applications, metrics.corpus_appends,
++        metrics.similar_replacements, metrics.victim_selections,
++        metrics.batch_rejections, metrics.prefetch_tasks,
++        metrics.sidecar_writes, metrics.corpus_size, metrics.corpus_capacity);
++    return true;
++}
++
+ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params) {
+     struct ggml_threadpool_params tpp;
+ 
+diff --git a/common/common.h b/common/common.h
+index 29e024f5b..16bc6bd87 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -521,6 +521,9 @@ struct common_params {
+     std::string moe_static_slots_path; // optional Phase 3 full-resident static expert store                // NOLINT
+     std::string moe_demand_slots_path; // optional Phase 4 bounded LRU demand expert store                  // NOLINT
+     uint32_t    moe_slots_per_layer = 0; // physical expert slots per layer in Phase 4                      // NOLINT
++    bool        moe_eamc_eviction = false; // Phase 8 batch-1 decode EAMC victim selection                  // NOLINT
++    uint32_t    moe_eamc_capacity = 64; // maximum complete decode request EAMs                            // NOLINT
++    uint32_t    moe_eamc_neighbors = 4; // neighbors aggregated for one decode EAMC query                   // NOLINT
+     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
+ 
+     std::vector<std::string> in_files;   // all input files
+@@ -912,6 +915,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+ struct llama_model_params     common_model_params_to_llama  (      common_params & params);
+ struct llama_context_params   common_context_params_to_llama(const common_params & params);
+ bool                          common_moe_activation_trace_write(llama_context * ctx, const std::string & path);
++bool                          common_moe_eamc_metrics_log(llama_context * ctx);
+ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params);
+ 
+ // clear LoRA adapters from context, then apply new list of adapters
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 902c68fa0..2067071de 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -428,15 +428,17 @@ rEAM_decode[l,e] = sum over all decode iterations t of iEAM_t[l,e]
+ Prefill counts never contribute to `rEAM_decode`. The decode request appends one
+ complete `rEAM_decode` to the decode EAMC only at semantic request end.
+ 
+-At a router boundary, the progressively observed current `iEAM_t` is matched
++At a router boundary, the progressively observed current request EAM is matched
+ against historical complete decode `rEAM` entries using only comparable rows.
+ One query produces the future-layer probability data used until newer evidence
+ arrives. Victim scoring must not repeat the corpus search.
+ 
+ ## Decode EAMC
+ 
+-The decode EAMC has a fixed entry and byte capacity. Each entry stores token
+-counts, a cached norm, schema information, and the model fingerprint.
++The Phase 8 decode EAMC is an in-memory, model-owned corpus with fixed entry and
++therefore fixed byte capacity. Each entry stores a request ID, token counts,
++and a cached norm. Matrix dimensions and model binding belong to the enclosing
++corpus/model owner; there is no Phase 8 sidecar schema to duplicate them into.
+ 
+ When the collection is full, a completed new request replaces the existing
+ entry with the smallest cosine distance to the new request. This retains recent
+@@ -453,12 +455,46 @@ Prediction uses multiple valid neighbors:
+ 5. Apply layer proximity exactly once in that priority conversion.
+ 6. Submit bounded future-layer prefetch tasks.
+ 
++Phase 8 implements steps 1-5 only for decode eviction. Step 6 is the Phase 9
++gate. Similarity is evaluated only over rows already observed in the current
++partial request. Zero-similarity entries are not neighbors. Positive neighbors
++are similarity weighted, every output row is normalized in one pass, and
++layer proximity is applied once when the probability row becomes an eviction
++priority. The current layer has proximity one; Phase 9 will use nontrivial
++distances for future-layer task priority.
++
++The LRU planner chooses the lowest predicted-use priority among slots that are
++already legal victims, with ordinary recency as its deterministic tie-breaker.
++EAMC cannot evict referenced, pending, protected, or otherwise ineligible
++slots, and it does not change the exact router-required expert set.
++
+ EAMC-only means EAMC influences decode eviction but creates no prefetch tasks.
+ EAMC+prefetch is valid only when future-layer tasks enter the transfer queue and
+ their precision, recall, coverage, lateness, and wasted bytes are measured.
+ 
+-Sidecar checkpoints occur in a background or explicit safe point. No token or
+-router boundary performs synchronous sidecar persistence.
++Phase 8 has no sidecar implementation. Any later checkpoint must occur in a
++background worker or explicit safe point; no token or router boundary may
++perform synchronous sidecar persistence.
++
++### Phase 8 request lifecycle
++
++The public begin/end/cancel operations make semantic ownership explicit:
++
++```text
++begin request
++  -> zero context-owned decode rEAM
++  -> process zero or more prefill chunks (EAMC pointer is null)
++  -> process batch-1 decode calls and accumulate exact top-k counts
++  -> end: append one complete nonempty rEAM at a safe point
++     or cancel: discard it without corpus mutation
++```
++
++The model-owned corpus admits one active request in the first supported
++topology, including across multiple contexts. AUTO phase is available to API
++users, but the completion integration explicitly marks prompt chunks as
++prefill and generated-token calls as decode so a one-token final prompt chunk
++cannot be misclassified. Interactive multi-turn completion is rejected until
++it has equally explicit per-turn request boundaries.
+ 
+ ## Phase dependency
+ 
+diff --git a/docs/integration-map.md b/docs/integration-map.md
+index 7efd92955..27a7360ac 100644
+--- a/docs/integration-map.md
++++ b/docs/integration-map.md
+@@ -315,3 +315,23 @@ device-timestamp trace for H2D/kernel overlap and makes no broader stall claim.
+ The Phase 7 audit also verifies that the benchmark work adds no EAMC, future
+ prefetch, SSD read, generic eval callback, `n_ubatch` override, per-layer full
+ synchronization, or process-global runtime.
++
++## Phase 8 decode-only EAMC eviction integration
++
++| Area | Phase 8 location | Implemented behavior |
++| --- | --- | --- |
++| Typed opt-in | `include/llama.h`, `common/{common.h,common.cpp,arg.cpp}` | Enables bounded EAMC eviction only with demand slots; defaults remain disabled |
++| Corpus ownership | `src/llama-model.cpp`, `src/llama-moe-eamc.{h,cpp}` | One mutex-protected, fixed-capacity corpus per model/device runtime; no singleton and no sidecar |
++| Request ownership | `src/llama-context.{h,cpp}`, `src/llama-moe-eamc.{h,cpp}` | Explicit begin/end/cancel and phase APIs; one context-owned `L x E` decode count matrix spans all decode calls |
++| Scheduler bridge | `src/llama-context.cpp` | Binds the existing dedicated MoE callback to its context and passes request state only for resolved decode; prefill passes null |
++| EAMC math | `src/llama-moe-eamc.cpp` | Masked cosine against complete history, positive top neighbors, one aggregation, one normalization per row, and one proximity conversion |
++| Corpus replacement | `src/llama-moe-eamc.cpp` | Replaces the historical request most similar to a completed new request when full, never FIFO |
++| Victim policy | `src/llama-moe-demand.{h,cpp}` | Optional priorities reorder only legal LRU victims; required experts, refcounts, generations, and ticket rules are unchanged |
++| Tool lifecycle | `tools/completion/completion.cpp`, `examples/debug/debug.cpp` | Noninteractive completion marks prompt/decode explicitly; debug proves prefill isolation; metrics are read at request safe points |
++| Unit/fault tests | `tests/test-moe-{eamc,demand}.cpp` | Lifecycle, active-request conflict, counts, batch rejection, cosine, neighbors, normalization, replacement, victim selection, and no-prefetch checks |
++| Gate evidence | `scripts/moe-v2/phase8-*.sh`, `docs/benchmarks/moe-v2/phase8/` | Fresh build/regression, sanitizers, target golden/lifecycle, Patched-off parity, raw results, and forbidden-path audit |
++
++Phase 8 creates no prefetch work. Its `prefetch_tasks` metric remains zero by
++construction, and target logs confirm zero prefill query/append/victim activity.
++Future multi-layer queue ownership, task cancellation, precision/recall, and
++EAMC+prefetch performance remain exclusively Phase 9 work.
+diff --git a/docs/v2-progress.md b/docs/v2-progress.md
+index 7bdf4dc33..30575a352 100644
+--- a/docs/v2-progress.md
++++ b/docs/v2-progress.md
+@@ -61,7 +61,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
+ | 5 - prefill expert waves | COMPLETE | Build 310/310; CTest 51/51; deterministic token-packed waves, sanitizers, 48-slot target golden, and Patched-off gates passed |
+ | 6 - asynchronous transfer overlap | COMPLETE | Build 699/699; CTest 51/51; event-order and sanitizer gates; target golden; Patched-off parity; Nsight device overlap passed |
+ | 7 - credible LRU baseline | COMPLETE | Build 699/699; CTest 51/51; sanitizers and golden gates; conserved metrics; same-harness cold/warm Stock, Patched-off, Full-resident-v2, and LRU-demand results |
+-| 8 - decode-only EAMC eviction | NOT STARTED | Phases 0-7 must all pass first |
++| 8 - decode-only EAMC eviction | COMPLETE | Build 702/702; CTest 52/52; sanitizers; request lifecycle/math/replacement/victim tests; target prefill isolation and decode accumulation; Patched-off parity |
+ | 9 - decode-only EAMC prefetch | NOT STARTED | Phase 8 must pass first |
+ | 10 - optional SSD cold tier | NOT STARTED | Host DRAM path and Phase 9 gates must pass first |
+ 
+@@ -784,6 +784,96 @@ The full commands, raw JSON, stderr metrics, hashes, sanitizer output, and
+ derived gates are in `docs/benchmarks/moe-v2/phase7/`. The forbidden-path
+ audit is empty. All Phase 7 gates pass, so Phase 8 may begin.
+ 
++## Phase 8 record
++
++### Scope and invariants
++
++Phase 8 starts from commit
++`8481dbb37d087eab3da5967482f6c7a247115ebd`. It adds decode-only EAMC-assisted
++victim selection after all Phase 0-7 gates passed.
++
++- One explicit semantic request owns one `L x E` decode token-count matrix
++  across every decode call. Prefill chunks never contribute to that matrix.
++- The initial implementation accepts batch-1 decode only and rejects an EAMC
++  decode observation with more than one token.
++- The partial current request is compared with historical complete decode
++  request matrices. Multiple neighbors are aggregated and each comparable row
++  is normalized exactly once.
++- Layer proximity is applied exactly once when EAMC scores are combined with
++  the current layer's eviction choice.
++- A full corpus replaces its history entry most similar to the completed new
++  request. It never uses FIFO replacement.
++- Prefill performs telemetry only: zero EAMC queries, corpus appends,
++  EAMC-driven evictions, prefetch tasks, and sidecar writes.
++- Phase 8 changes victim selection only. It contains no predictive prefetch
++  queue or task; that remains Phase 9.
++- Corpus/runtime state is model-device owned; active request state is context
++  owned. No process-global singleton or synchronous hot-path sidecar write is
++  permitted.
++
++The gate requires lifecycle, accumulation, cosine matching, multi-neighbor
++aggregation, row normalization, most-similar replacement, phase isolation,
++batch rejection, victim-selection, and explicit no-prefetch tests, plus fresh
++build, regression, sanitizer, target golden, and Patched-off parity evidence.
++
++### Implementation
++
++- `llama_moe_eamc_corpus` is owned by the loaded model and protected by its own
++  mutex. It has fixed matrix dimensions, entry capacity, neighbor count, and at
++  most one active semantic request for the initial supported topology.
++- `llama_moe_eamc_request` is context owned. Explicit begin/end/cancel APIs
++  preserve one decode `L x E` count matrix across all calls; only end inserts a
++  complete nonempty decode matrix into the in-memory corpus.
++- The dedicated MoE scheduler callback is context bound and passes request
++  state to the model-owned demand runtime only for an explicitly resolved
++  batch-1 decode call. Prefill passes a null request pointer before reaching
++  the runtime and therefore performs no EAMC operation.
++- A query computes cosine similarity between observed rows of the partial
++  current request and the same rows of complete historical requests. It keeps
++  positive-similarity neighbors, aggregates them once, normalizes each matrix
++  row once, then applies layer proximity once when extracting victim priority.
++- The LRU planner accepts an optional per-expert priority vector. It still
++  protects active/referenced slots and changes only which otherwise evictable
++  resident is selected. Empty priority retains the exact Phase 7 LRU order.
++- At full capacity, insertion replaces the historical matrix with maximum
++  cosine similarity to the new complete request. Request ID breaks an exact
++  similarity tie deterministically; arrival order is not the replacement
++  policy.
++- No sidecar path, persistence call, predictive task, or prefetch queue exists
++  in Phase 8. `prefetch_tasks` and `sidecar_writes` are explicit zero metrics.
++
++### Gate result
++
++- Fresh CUDA Release build: 702/702.
++- Dedicated MoE tests: 7/7; complete main regression: 52/52 in 1487.40 seconds.
++- ASan/UBSan: 5/5. Compute Sanitizer: zero errors and zero leaked bytes.
++- Unit/fault tests cover request begin/end/cancel, cross-context active-request
++  rejection, multi-call token-count accumulation, prefill isolation, batch>1
++  decode rejection, masked cosine, positive-neighbor aggregation, zero-similarity
++  rejection, per-row normalization, single layer-proximity application,
++  most-similar replacement, EAMC victim choice, and no-prefetch metrics.
++- On the target model, EAMC-prefill and LRU-demand logits are byte exact. Both
++  have max/mean/RMSE delta 0.383041263/0.0578490774/0.0732805576 versus
++  Patched-off, within the established thresholds.
++- The target prefill log reports zero EAMC observations, queries, appends,
++  victim selections, prefetch tasks, and sidecar writes.
++- A three-token completion produces two batch-1 decode calls over 40 MoE
++  layers: 80 observations and 80 queries accumulate into exactly one corpus
++  append at semantic request end. The first request has no historical neighbor,
++  so aggregation and EAMC victim counters correctly remain zero; deterministic
++  unit integration covers the populated-corpus victim path.
++- Patched-off is 5132.962 pp512 and 158.585 tg128, +0.231% and -0.284% versus
++  the same-commit Stock reference. The 2% disabled-path gate passes.
++- The final forbidden-path audit reports no generic eval callback, `n_ubatch`
++  assignment, per-layer full synchronization, SSD/fread path, predictive
++  prefetch construction, or process-global runtime.
++
++All commands, raw logs/JSON, logits, hashes, sanitizer output, source diff, and
++derived gates are in `docs/benchmarks/moe-v2/phase8/`. The initial corpus is
++memory-only and the completion integration intentionally rejects interactive
++multi-turn mode because request boundaries there are not yet explicit. Phase 9
++may begin; no Phase 9 code is included in this commit.
++
+ ## Design corrections applied to the source documents
+ 
+ The source execution recommendation allowed a separate prefill EAMC. The user
+diff --git a/examples/debug/debug.cpp b/examples/debug/debug.cpp
+index 5fd17bb0c..ae82e3dba 100644
+--- a/examples/debug/debug.cpp
++++ b/examples/debug/debug.cpp
+@@ -198,6 +198,12 @@ static bool run(llama_context * ctx, const common_params & params) {
+         llama_moe_activation_trace_reset(ctx);
+         llama_moe_activation_trace_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
+     }
++    if (params.moe_eamc_eviction &&
++            (llama_moe_eamc_request_begin(ctx) != 0 ||
++             llama_moe_eamc_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_PREFILL) != 0)) {
++        LOG_ERR("%s : failed to begin decode EAMC request\n", __func__);
++        return false;
++    }
+ 
+     if (llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size()))) {
+         LOG_ERR("%s : failed to eval\n", __func__);
+@@ -223,6 +229,14 @@ static bool run(llama_context * ctx, const common_params & params) {
+             __func__, params.moe_activation_trace_path.c_str());
+         return false;
+     }
++    if (params.moe_eamc_eviction && llama_moe_eamc_request_end(ctx) != 0) {
++        LOG_ERR("%s : failed to end decode EAMC request\n", __func__);
++        return false;
++    }
++    if (params.moe_eamc_eviction && !common_moe_eamc_metrics_log(ctx)) {
++        LOG_ERR("%s : failed to read decode EAMC metrics\n", __func__);
++        return false;
++    }
+ 
+     return true;
+ }
+diff --git a/include/llama.h b/include/llama.h
+index 3b33f28e2..d17b66374 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -201,6 +201,22 @@ extern "C" {
+         uint64_t n_invalid_expert_ids;
+     };
+ 
++    struct llama_moe_eamc_metrics {
++        uint64_t decode_observations;
++        uint64_t corpus_queries;
++        uint64_t neighbor_aggregations;
++        uint64_t row_normalizations;
++        uint64_t layer_proximity_applications;
++        uint64_t corpus_appends;
++        uint64_t similar_replacements;
++        uint64_t victim_selections;
++        uint64_t batch_rejections;
++        uint64_t prefetch_tasks;
++        uint64_t sidecar_writes;
++        uint32_t corpus_size;
++        uint32_t corpus_capacity;
++    };
++
+     enum llama_flash_attn_type {
+         LLAMA_FLASH_ATTN_TYPE_AUTO     = -1,
+         LLAMA_FLASH_ATTN_TYPE_DISABLED = 0,
+@@ -342,6 +358,10 @@ extern "C" {
+         // Number of physical expert slots per layer in Phase 4 demand mode.
+         uint32_t moe_slots_per_layer;
+ 
++        // Decode-only Phase 8 EAMC corpus bounds. Used only when moe_eamc_eviction is true.
++        uint32_t moe_eamc_capacity;
++        uint32_t moe_eamc_neighbors;
++
+         // Keep the booleans together to avoid misalignment during copy-by-value.
+         bool vocab_only;      // only load the vocabulary, no weights
+         bool use_mmap;        // use mmap if possible
+@@ -351,6 +371,7 @@ extern "C" {
+         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
+         bool no_host;         // bypass host buffer allowing extra buffers to be used
+         bool no_alloc;        // only load metadata and simulate memory allocations
++        bool moe_eamc_eviction; // enable batch-1 decode EAMC victim selection [EXPERIMENTAL]
+     };
+ 
+     struct llama_sampler_seq_config {
+@@ -1046,6 +1067,20 @@ extern "C" {
+             uint64_t * tokens_per_layer,
+             size_t layer_capacity);
+ 
++    // Decode EAMC uses an explicit semantic request boundary so one request can
++    // span every prefill chunk and decode token. These calls fail when EAMC is
++    // disabled. Ending a request is an explicit safe point and may update the
++    // in-memory corpus; canceling discards the partial request EAM.
++    LLAMA_API int32_t llama_moe_eamc_request_begin(struct llama_context * ctx);
++    LLAMA_API int32_t llama_moe_eamc_request_end(struct llama_context * ctx);
++    LLAMA_API int32_t llama_moe_eamc_request_cancel(struct llama_context * ctx);
++    LLAMA_API int32_t llama_moe_eamc_set_phase(
++            struct llama_context * ctx,
++            enum llama_moe_activation_phase phase);
++    LLAMA_API int32_t llama_moe_eamc_get_metrics(
++            const struct llama_context * ctx,
++            struct llama_moe_eamc_metrics * metrics);
++
+     // Token logits obtained from the last call to llama_decode()
+     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
+     // in the order they have appeared in the batch.
+diff --git a/scripts/moe-v2/phase8-audit.sh b/scripts/moe-v2/phase8-audit.sh
+new file mode 100755
+index 000000000..741dad15a
+--- /dev/null
++++ b/scripts/moe-v2/phase8-audit.sh
+@@ -0,0 +1,19 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase8}
++mkdir -p "${out_dir}"
++scope=(':!docs/benchmarks/moe-v2/phase8' ':!build-phase8' ':!build-phase8-sanitize')
++git status --short > "${out_dir}/source-status.txt"
++git diff HEAD --check -- . "${scope[@]}" > "${out_dir}/source-diff-check.txt"
++git diff HEAD --stat -- . "${scope[@]}" > "${out_dir}/source-diff-stat.txt"
++git diff HEAD --binary -- . "${scope[@]}" > "${out_dir}/source-diff.patch"
++{
++    printf 'Generic eval callback additions:\n'; git diff HEAD -U0 -- include src common examples tools tests ggml | rg '^\+.*(set_eval_callback|callback_eval)' || true
++    printf '\nn_ubatch assignments:\n'; git diff HEAD -U0 -- include src common examples tools tests ggml | rg '^\+.*n_ubatch[[:space:]]*=' || true
++    printf '\nAdded per-layer backend/device-wide synchronize:\n'; git diff HEAD -U0 -- src/llama-moe-* ggml/src/ggml-backend.cpp | rg '^\+.*(backend_synchronize|sched_synchronize|cudaDeviceSynchronize)' || true
++    printf '\nSSD or synchronous file read:\n'; git diff HEAD -U0 -- src tools tests | rg '^\+.*(SSD|fread)' || true
++    printf '\nPredictive prefetch construction:\n'; git diff HEAD -U0 -- src tools tests | rg '^\+.*(enqueue.*prefetch|prefetch.*(push|emplace)|class.*prefetch.*queue)' || true
++    printf '\nMutable process-global runtime:\n'; git diff HEAD -U0 -- src/llama-moe-* src/llama-model.cpp | rg '^\+.*static[[:space:]].*(runtime|corpus|request|store|mutex|instance)' || true
++} > "${out_dir}/forbidden-path-audit.txt"
+diff --git a/scripts/moe-v2/phase8-build.sh b/scripts/moe-v2/phase8-build.sh
+new file mode 100755
+index 000000000..946f354d1
+--- /dev/null
++++ b/scripts/moe-v2/phase8-build.sh
+@@ -0,0 +1,28 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase8}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase8}
++jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-24}
++mkdir -p "${out_dir}"
++
++configure=(cmake -S . -B "${build_dir}" -G Ninja
++    -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89-real
++    -DGGML_CUDA=ON -DGGML_CUDA_CUB_3DOT2=ON -DGGML_NATIVE=OFF
++    -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_EXAMPLES=ON
++    -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_APP=OFF)
++printf '%q ' "${configure[@]}" > "${out_dir}/configure-command.txt"
++printf '\n' >> "${out_dir}/configure-command.txt"
++{ time "${configure[@]}"; } > "${out_dir}/configure-output.txt" 2>&1
++cmake -LA -N "${build_dir}" > "${out_dir}/cmake-cache.txt"
++
++build=(cmake --build "${build_dir}" --parallel "${jobs}")
++printf '%q ' "${build[@]}" > "${out_dir}/build-command.txt"
++printf '\n' >> "${out_dir}/build-command.txt"
++{ time "${build[@]}"; } > "${out_dir}/build-output.txt" 2>&1
++find "${build_dir}/bin" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort > "${out_dir}/build-artifacts.txt"
++sha256sum "${build_dir}/bin/llama-completion" "${build_dir}/bin/llama-debug" \
++    "${build_dir}/bin/test-moe-eamc" "${build_dir}/bin/test-moe-demand" \
++    "${build_dir}/bin/test-moe-scheduler" "${build_dir}/bin/test-moe-static-slots" \
++    > "${out_dir}/build-artifacts-sha256.txt"
+diff --git a/scripts/moe-v2/phase8-compute-sanitize.sh b/scripts/moe-v2/phase8-compute-sanitize.sh
+new file mode 100755
+index 000000000..50422213f
+--- /dev/null
++++ b/scripts/moe-v2/phase8-compute-sanitize.sh
+@@ -0,0 +1,15 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase8}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase8}
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++for target in test-moe-scheduler test-moe-static-slots; do
++    command=(compute-sanitizer --tool memcheck --error-exitcode 99 --leak-check full "${build_dir}/bin/${target}")
++    printf '%q ' "${command[@]}" > "${out_dir}/compute-sanitizer-${target}-command.txt"
++    printf '\n' >> "${out_dir}/compute-sanitizer-${target}-command.txt"
++    { time "${command[@]}"; } > "${out_dir}/compute-sanitizer-${target}-output.txt" 2>&1
++done
+diff --git a/scripts/moe-v2/phase8-finalize.sh b/scripts/moe-v2/phase8-finalize.sh
+new file mode 100755
+index 000000000..e62c9dd87
+--- /dev/null
++++ b/scripts/moe-v2/phase8-finalize.sh
+@@ -0,0 +1,56 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase8}
++name=llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M
++
++test "$(cut -d' ' -f1 "${out_dir}/model-sha256.txt")" = "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
++test "$(cut -d' ' -f1 "${out_dir}/store-sha256.txt")" = "7c4f01d63cc5b8f2b215557488694d9ca509e2f0424b7211a961be02816280a0"
++
++for mode in patched-off lru-demand eamc-prefill; do
++    sha256sum "${out_dir}/${mode}-golden"/* | sort > "${out_dir}/${mode}-golden-sha256.txt"
++    cmp "${out_dir}/patched-off-golden/${name}-prompt.txt" "${out_dir}/${mode}-golden/${name}-prompt.txt"
++    cmp "${out_dir}/patched-off-golden/${name}-tokens.bin" "${out_dir}/${mode}-golden/${name}-tokens.bin"
++done
++
++for mode in lru-demand eamc-prefill; do
++    perl -e '
++        use strict; use warnings;
++        my ($a_path, $b_path, $out_path) = @ARGV;
++        open my $a, "<:raw", $a_path or die $!; open my $b, "<:raw", $b_path or die $!;
++        local $/; my $xa = <$a>; my $xb = <$b>; die "size mismatch\n" unless length($xa) == length($xb);
++        my @a = unpack("f*", $xa); my @b = unpack("f*", $xb); my ($max, $sum, $sq) = (0, 0, 0);
++        for (my $i = 0; $i < @a; ++$i) { my $d = abs($a[$i] - $b[$i]); $max = $d if $d > $max; $sum += $d; $sq += $d*$d; }
++        my $mean = $sum/@a; my $rmse = sqrt($sq/@a);
++        open my $out, ">", $out_path or die $!;
++        printf $out "n=%d max_abs=%.9g mean_abs=%.9g rmse=%.9g thresholds=max_abs<=0.5,mean_abs<=0.1,rmse<=0.12\n", scalar(@a), $max, $mean, $rmse;
++        exit(($max <= 0.5 && $mean <= 0.1 && $rmse <= 0.12) ? 0 : 1);
++    ' "${out_dir}/patched-off-golden/${name}.bin" "${out_dir}/${mode}-golden/${name}.bin" \
++        "${out_dir}/${mode}-golden-numeric.txt"
++done
++cmp "${out_dir}/lru-demand-golden/${name}.bin" "${out_dir}/eamc-prefill-golden/${name}.bin"
++
++prefill_metrics=$(rg 'decode EAMC metrics:' "${out_dir}/eamc-prefill-golden-runtime.log" | tail -1)
++decode_metrics=$(rg 'decode EAMC metrics:' "${out_dir}/decode-lifecycle-runtime.log" | tail -1)
++for expected in 'observations=0' 'queries=0' 'appends=0' 'victim_selections=0' 'prefetch_tasks=0' 'sidecar_writes=0'; do
++    grep -q "${expected}" <<< "${prefill_metrics}"
++done
++for expected in 'observations=80' 'queries=80' 'appends=1' 'batch_rejections=0' 'prefetch_tasks=0' 'sidecar_writes=0' 'corpus_size=1'; do
++    grep -q "${expected}" <<< "${decode_metrics}"
++done
++
++jq -s 'flatten' "${out_dir}/patched-off-bench.json" > "${out_dir}/patched-off-results.json"
++stock_pp=$(jq -r '[.[] | select(.mode == "stock" and .runtime_cache_state == "warm" and .n_prompt == 512)][0].avg_ts' docs/benchmarks/moe-v2/phase7/phase7-results.json)
++stock_tg=$(jq -r '[.[] | select(.mode == "stock" and .runtime_cache_state == "warm" and .n_gen == 128)][0].avg_ts' docs/benchmarks/moe-v2/phase7/phase7-results.json)
++patched_pp=$(jq -r '[.[] | select(.n_prompt == 512)][0].avg_ts' "${out_dir}/patched-off-results.json")
++patched_tg=$(jq -r '[.[] | select(.n_gen == 128)][0].avg_ts' "${out_dir}/patched-off-results.json")
++jq -n --argjson stock_pp "${stock_pp}" --argjson stock_tg "${stock_tg}" \
++    --argjson patched_pp "${patched_pp}" --argjson patched_tg "${patched_tg}" \
++    '{stock_reference:{pp512:$stock_pp,tg128:$stock_tg},patched_off:{pp512:$patched_pp,tg128:$patched_tg},delta_percent:{pp512:(100*($patched_pp/$stock_pp-1)),tg128:(100*($patched_tg/$stock_tg-1))},gate:{pp512:(($patched_pp>=0.98*$stock_pp) and ($patched_pp<=1.02*$stock_pp)),tg128:(($patched_tg>=0.98*$stock_tg) and ($patched_tg<=1.02*$stock_tg))}}' \
++    > "${out_dir}/performance-comparison.json"
++jq -e '.gate.pp512 and .gate.tg128' "${out_dir}/performance-comparison.json" > "${out_dir}/performance-gate.txt"
++
++printf 'prefill EAMC isolation PASS; request-level decode EAM PASS; no prefetch/sidecar work PASS\n' > "${out_dir}/eamc-gate.txt"
++printf 'EAMC-prefill and LRU logits byte exact; patched-off numeric thresholds PASS\n' > "${out_dir}/golden-gate.txt"
++sha256sum "${out_dir}"/*.json > "${out_dir}/raw-results-sha256.txt"
+diff --git a/scripts/moe-v2/phase8-golden.sh b/scripts/moe-v2/phase8-golden.sh
+new file mode 100755
+index 000000000..0cef83a86
+--- /dev/null
++++ b/scripts/moe-v2/phase8-golden.sh
+@@ -0,0 +1,33 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase8}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase8}
++model=${MODEL:-/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}
++store=${STORE:-build-phase2-data/Qwen3.6-35B-A3B-UD-Q4_K_M.moev2}
++slots=${SLOTS_PER_LAYER:-48}
++prompt='Explain in one paragraph why overlapping host-to-device transfers with GPU compute can reduce MoE inference latency.'
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++common=("${build_dir}/bin/llama-debug" -m "${model}" -p "${prompt}" -c 2048 -b 2048 -ub 512
++    -t 16 -tb 16 -ngl all -sm none -mg 0 -dev CUDA0 --fit off --mmap --no-direct-io
++    -fa auto --offline --save-logits -lv 4)
++
++run_golden() {
++    local mode=$1
++    shift
++    local golden_dir="${out_dir}/${mode}-golden"
++    local command=("${common[@]}" --log-file "${out_dir}/${mode}-golden-runtime.log"
++        --logits-output-dir "${golden_dir}" "$@")
++    rm -rf "${golden_dir}"
++    printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/${mode}-golden-command.txt"
++    printf '%q ' "${command[@]}" >> "${out_dir}/${mode}-golden-command.txt"
++    printf '\n' >> "${out_dir}/${mode}-golden-command.txt"
++    { time "${command[@]}"; } > "${out_dir}/${mode}-golden-stdout.txt" 2> "${out_dir}/${mode}-golden-stderr.txt"
++}
++
++run_golden patched-off
++run_golden lru-demand --moe-demand-slots "${store}" --moe-slots-per-layer "${slots}"
++run_golden eamc-prefill --moe-demand-slots "${store}" --moe-slots-per-layer "${slots}" --moe-eamc-eviction
+diff --git a/scripts/moe-v2/phase8-run.sh b/scripts/moe-v2/phase8-run.sh
+new file mode 100755
+index 000000000..2538c2ad0
+--- /dev/null
++++ b/scripts/moe-v2/phase8-run.sh
+@@ -0,0 +1,32 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase8}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase8}
++model=${MODEL:-/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}
++store=${STORE:-build-phase2-data/Qwen3.6-35B-A3B-UD-Q4_K_M.moev2}
++slots=${SLOTS_PER_LAYER:-48}
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++sha256sum "${model}" > "${out_dir}/model-sha256.txt"
++sha256sum "${store}" > "${out_dir}/store-sha256.txt"
++
++bench=("${build_dir}/bin/llama-bench" -m "${model}" -p 512 -n 128 -b 2048 -ub 512
++    -ctk f16 -ctv f16 -t 16 -ngl -1 -ncmoe 0 -sm none -mg 0 -dev CUDA0
++    -nkvo 0 -fa auto -mmp 1 -dio 0 -nopo 0 --no-host 0 --offline -o json -r 3)
++printf '%q ' "${bench[@]}" > "${out_dir}/patched-off-bench-command.txt"
++printf '\n' >> "${out_dir}/patched-off-bench-command.txt"
++{ time "${bench[@]}"; } > "${out_dir}/patched-off-bench.json" 2> "${out_dir}/patched-off-bench-stderr.txt"
++
++completion=("${build_dir}/bin/llama-completion" -m "${model}"
++    -p 'Phase eight lifecycle check.' -n 3 -c 512 -b 512 -ub 512
++    -t 16 -tb 16 -ngl all -sm none -mg 0 -dev CUDA0 --fit off --mmap
++    --no-direct-io -fa auto --offline -lv 3 --seed 42 --temp 0 -no-cnv
++    --moe-demand-slots "${store}" --moe-slots-per-layer "${slots}" --moe-eamc-eviction
++    --log-file "${out_dir}/decode-lifecycle-runtime.log")
++printf 'CUDA_VISIBLE_DEVICES=0 ' > "${out_dir}/decode-lifecycle-command.txt"
++printf '%q ' "${completion[@]}" >> "${out_dir}/decode-lifecycle-command.txt"
++printf '\n' >> "${out_dir}/decode-lifecycle-command.txt"
++{ time "${completion[@]}"; } > "${out_dir}/decode-lifecycle-stdout.txt" 2> "${out_dir}/decode-lifecycle-stderr.txt"
+diff --git a/scripts/moe-v2/phase8-sanitize.sh b/scripts/moe-v2/phase8-sanitize.sh
+new file mode 100755
+index 000000000..d37d9a9d2
+--- /dev/null
++++ b/scripts/moe-v2/phase8-sanitize.sh
+@@ -0,0 +1,26 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase8-sanitize}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase8}
++mkdir -p "${out_dir}"
++
++configure=(cmake -S . -B "${build_dir}" -G Ninja
++    -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGGML_CUDA=OFF -DGGML_NATIVE=OFF
++    -DLLAMA_SANITIZE_ADDRESS=ON -DLLAMA_SANITIZE_UNDEFINED=ON
++    -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
++    -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_APP=OFF)
++printf '%q ' "${configure[@]}" > "${out_dir}/sanitize-configure-command.txt"
++printf '\n' >> "${out_dir}/sanitize-configure-command.txt"
++{ time "${configure[@]}"; } > "${out_dir}/sanitize-configure-output.txt" 2>&1
++
++build=(cmake --build "${build_dir}" --target test-moe-store test-moe-static test-moe-demand test-moe-eamc test-moe-scheduler --parallel 24)
++printf '%q ' "${build[@]}" > "${out_dir}/sanitize-build-command.txt"
++printf '\n' >> "${out_dir}/sanitize-build-command.txt"
++{ time "${build[@]}"; } > "${out_dir}/sanitize-build-output.txt" 2>&1
++
++test_command=(env ASAN_OPTIONS=detect_leaks=1 ctest --test-dir "${build_dir}" -R '^test-moe-(store|static|demand|eamc|scheduler)$' --output-on-failure)
++printf '%q ' "${test_command[@]}" > "${out_dir}/sanitize-test-command.txt"
++printf '\n' >> "${out_dir}/sanitize-test-command.txt"
++{ time "${test_command[@]}"; } > "${out_dir}/sanitize-test-output.txt" 2>&1
+diff --git a/scripts/moe-v2/phase8-test.sh b/scripts/moe-v2/phase8-test.sh
+new file mode 100755
+index 000000000..ccf6aa6cc
+--- /dev/null
++++ b/scripts/moe-v2/phase8-test.sh
+@@ -0,0 +1,22 @@
++#!/usr/bin/env bash
++
++set -euo pipefail
++
++build_dir=${BUILD_DIR:-build-phase8}
++out_dir=${OUT_DIR:-docs/benchmarks/moe-v2/phase8}
++mkdir -p "${out_dir}"
++export CUDA_VISIBLE_DEVICES=0
++
++unit_command=(ctest --test-dir "${build_dir}" -R '^test-moe-(demand|eamc|scheduler|static|static-slots|store|telemetry)$' --output-on-failure)
++printf '%q ' "${unit_command[@]}" > "${out_dir}/unit-test-command.txt"
++printf '\n' >> "${out_dir}/unit-test-command.txt"
++{ time "${unit_command[@]}"; } > "${out_dir}/unit-test-output.txt" 2>&1
++
++ctest --test-dir "${build_dir}" --show-only=json-v1 > "${out_dir}/ctest-list.json"
++if [[ "${SKIP_REGRESSION:-0}" == 1 ]]; then
++    exit 0
++fi
++regression_command=(ctest --test-dir "${build_dir}" --label-regex main --timeout 3600 --output-on-failure)
++printf '%q ' "${regression_command[@]}" > "${out_dir}/ctest-command.txt"
++printf '\n' >> "${out_dir}/ctest-command.txt"
++{ time "${regression_command[@]}"; } > "${out_dir}/ctest-output.txt" 2>&1
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d39086550..7e9bb876f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -35,6 +35,7 @@ add_library(llama
+             llama-model-saver.cpp
+             llama-model.cpp
+             llama-moe-demand.cpp
++            llama-moe-eamc.cpp
+             llama-moe-static.cpp
+             llama-moe-telemetry.cpp
+             llama-moe-store.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 63a1fd4dd..78f9cc01c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -8,6 +8,7 @@
+ #include "llama-io.h"
+ #include "llama-memory.h"
+ #include "llama-mmap.h"
++#include "llama-moe-eamc.h"
+ #include "llama-moe-telemetry.h"
+ #include "llama-model.h"
+ #include "llama-ext.h"
+@@ -47,21 +48,21 @@ static enum ggml_status llama_moe_demand_boundary(
+         int32_t wave_count,
+         void * user_data) {
+     (void) physical_ids;
+-    const auto * model = static_cast<const llama_model *>(user_data);
++    auto * ctx = static_cast<llama_context *>(user_data);
+     if (stage != GGML_BACKEND_SCHED_MOE_STAGE_PREPARE) {
+-        return model->moe_demand_finish(
++        return ctx->moe_demand_finish(
+             compute_backend, page_table, wave_index,
+             stage == GGML_BACKEND_SCHED_MOE_STAGE_COMPUTE_QUEUED);
+     }
+-    return model->moe_demand_prepare(
++    return ctx->moe_demand_prepare(
+         ids_backend, compute_backend, page_table, logical_ids,
+         route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count);
+ }
+ 
+-static void llama_configure_moe_scheduler(ggml_backend_sched_t sched, const llama_model & model) {
+-    if (model.moe_demand_slots_enabled()) {
++static void llama_configure_moe_scheduler(ggml_backend_sched_t sched, llama_context * ctx) {
++    if (ctx->get_model().moe_demand_slots_enabled()) {
+         ggml_backend_sched_set_moe_callback(
+-            sched, llama_moe_demand_boundary, const_cast<llama_model *>(&model));
++            sched, llama_moe_demand_boundary, ctx);
+     }
+ }
+ 
+@@ -333,6 +334,11 @@ llama_context::llama_context(
+         LLAMA_LOG_INFO("%s: MoE activation trace enabled (layers = %u, experts = %u, top-k = %u)\n",
+             __func__, hparams.n_layer(), hparams.n_expert, hparams.n_expert_used);
+     }
++    if (auto * corpus = model.moe_eamc_corpus()) {
++        moe_eamc_request = std::make_unique<llama_moe_eamc_request>(*corpus);
++        LLAMA_LOG_INFO("%s: decode EAMC eviction enabled (capacity = %u)\n",
++            __func__, corpus->capacity());
++    }
+ 
+     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
+         LLAMA_LOG_INFO("%s: n_ctx_seq (%u) < n_ctx_train (%u) -- the full capacity of the model will not be utilized\n",
+@@ -612,7 +618,7 @@ void llama_context::sched_reserve() {
+     gf_res_reserve.reset(new llm_graph_result(max_nodes));
+ 
+     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+-    llama_configure_moe_scheduler(sched.get(), model);
++    llama_configure_moe_scheduler(sched.get(), this);
+ 
+     llama_memory_context_ptr mctx;
+     if (memory) {
+@@ -648,7 +654,7 @@ void llama_context::sched_reserve() {
+                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
+                 cparams.pipeline_parallel = false;
+                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+-                llama_configure_moe_scheduler(sched.get(), model);
++                llama_configure_moe_scheduler(sched.get(), this);
+                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+             }
+             if (!gf) {
+@@ -805,6 +811,98 @@ int64_t llama_context::moe_activation_trace_get(
+     return (int64_t) required;
+ }
+ 
++int llama_context::moe_eamc_request_begin() {
++    if (!moe_eamc_request) {
++        return -1;
++    }
++    try {
++        moe_eamc_request->begin();
++        return 0;
++    } catch (const std::exception & e) {
++        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
++        return -1;
++    }
++}
++
++int llama_context::moe_eamc_request_end() {
++    if (!moe_eamc_request) {
++        return -1;
++    }
++    try {
++        synchronize();
++        moe_eamc_request->end();
++        return 0;
++    } catch (const std::exception & e) {
++        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
++        return -1;
++    }
++}
++
++int llama_context::moe_eamc_request_cancel() {
++    if (!moe_eamc_request) {
++        return -1;
++    }
++    try {
++        synchronize();
++        moe_eamc_request->cancel();
++        return 0;
++    } catch (const std::exception & e) {
++        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
++        return -1;
++    }
++}
++
++int llama_context::moe_eamc_set_phase(llama_moe_activation_phase phase) {
++    if (!moe_eamc_request) {
++        return -1;
++    }
++    try {
++        moe_eamc_request->set_phase(phase);
++        return 0;
++    } catch (const std::exception & e) {
++        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
++        return -1;
++    }
++}
++
++int llama_context::moe_eamc_get_metrics(llama_moe_eamc_metrics * metrics) const {
++    auto * corpus = model.moe_eamc_corpus();
++    if (!corpus || !metrics) {
++        return -1;
++    }
++    *metrics = corpus->metrics();
++    return 0;
++}
++
++ggml_status llama_context::moe_demand_prepare(
++        ggml_backend_t ids_backend,
++        ggml_backend_t compute_backend,
++        ggml_tensor * page_table,
++        const ggml_tensor * logical_ids,
++        ggml_tensor * route_indices,
++        ggml_tensor * token_indices,
++        ggml_tensor * route_presence,
++        ggml_tensor * physical_slots,
++        int32_t wave_index,
++        int32_t wave_count) {
++    return model.moe_demand_prepare(
++        ids_backend, compute_backend, page_table, logical_ids,
++        route_indices, token_indices, route_presence, physical_slots,
++        wave_index, wave_count,
++        moe_eamc_request && moe_eamc_request->active() &&
++                moe_eamc_call_phase == LLAMA_MOE_ACTIVATION_PHASE_DECODE ?
++            moe_eamc_request.get() : nullptr,
++        moe_eamc_call_phase);
++}
++
++ggml_status llama_context::moe_demand_finish(
++        ggml_backend_t compute_backend,
++        ggml_tensor * page_table,
++        int32_t wave_index,
++        bool compute_succeeded) {
++    return model.moe_demand_finish(compute_backend, page_table, wave_index, compute_succeeded);
++}
++
+ const llama_model & llama_context::get_model() const {
+     return model;
+ }
+@@ -1827,6 +1925,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
+     const uint32_t n_outputs_all = balloc->get_n_outputs();
+     const llama_moe_activation_phase moe_activation_phase = moe_activation_telemetry ?
+         moe_activation_telemetry->resolve_phase(n_tokens_all) : LLAMA_MOE_ACTIVATION_PHASE_AUTO;
++    moe_eamc_call_phase = moe_eamc_request && moe_eamc_request->active() ?
++        moe_eamc_request->resolve_phase(n_tokens_all) : LLAMA_MOE_ACTIVATION_PHASE_AUTO;
+ 
+     if (output_all) {
+         // require that all tokens are output
+@@ -3801,6 +3901,35 @@ int64_t llama_moe_activation_trace_get(
+         phase, meta, counts, counts_capacity, tokens_per_layer, layer_capacity);
+ }
+ 
++int32_t llama_moe_eamc_request_begin(llama_context * ctx) {
++    return ctx ? ctx->moe_eamc_request_begin() : -1;
++}
++
++int32_t llama_moe_eamc_request_end(llama_context * ctx) {
++    return ctx ? ctx->moe_eamc_request_end() : -1;
++}
++
++int32_t llama_moe_eamc_request_cancel(llama_context * ctx) {
++    return ctx ? ctx->moe_eamc_request_cancel() : -1;
++}
++
++int32_t llama_moe_eamc_set_phase(
++        llama_context * ctx,
++        llama_moe_activation_phase phase) {
++    if (!ctx || (phase != LLAMA_MOE_ACTIVATION_PHASE_AUTO &&
++                 phase != LLAMA_MOE_ACTIVATION_PHASE_PREFILL &&
++                 phase != LLAMA_MOE_ACTIVATION_PHASE_DECODE)) {
++        return -1;
++    }
++    return ctx->moe_eamc_set_phase(phase);
++}
++
++int32_t llama_moe_eamc_get_metrics(
++        const llama_context * ctx,
++        llama_moe_eamc_metrics * metrics) {
++    return ctx ? ctx->moe_eamc_get_metrics(metrics) : -1;
++}
++
+ float * llama_get_logits(llama_context * ctx) {
+     ctx->synchronize();
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index a4c34c619..303f37eb1 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -17,6 +17,7 @@
+ struct llama_model;
+ class llama_batch_allocr;
+ class llama_moe_activation_telemetry;
++class llama_moe_eamc_request;
+ 
+ class llama_io_read_i;
+ class llama_io_write_i;
+@@ -67,6 +68,28 @@ struct llama_context {
+             size_t counts_capacity,
+             uint64_t * tokens_per_layer,
+             size_t layer_capacity);
++    int moe_eamc_request_begin();
++    int moe_eamc_request_end();
++    int moe_eamc_request_cancel();
++    int moe_eamc_set_phase(llama_moe_activation_phase phase);
++    int moe_eamc_get_metrics(llama_moe_eamc_metrics * metrics) const;
++
++    ggml_status moe_demand_prepare(
++            ggml_backend_t ids_backend,
++            ggml_backend_t compute_backend,
++            ggml_tensor * page_table,
++            const ggml_tensor * logical_ids,
++            ggml_tensor * route_indices,
++            ggml_tensor * token_indices,
++            ggml_tensor * route_presence,
++            ggml_tensor * physical_slots,
++            int32_t wave_index,
++            int32_t wave_count);
++    ggml_status moe_demand_finish(
++            ggml_backend_t compute_backend,
++            ggml_tensor * page_table,
++            int32_t wave_index,
++            bool compute_succeeded);
+ 
+     const llama_model   & get_model()   const;
+     const llama_cparams & get_cparams() const;
+@@ -355,6 +378,8 @@ private:
+     ggml_backend_sched_ptr sched;
+ 
+     std::unique_ptr<llama_moe_activation_telemetry> moe_activation_telemetry;
++    std::unique_ptr<llama_moe_eamc_request> moe_eamc_request;
++    llama_moe_activation_phase moe_eamc_call_phase = LLAMA_MOE_ACTIVATION_PHASE_AUTO;
+ 
+     bool sched_need_reserve = true;
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index b4e3d8142..a43f10381 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -8,6 +8,7 @@
+ #include "llama-cparams.h"
+ #include "llama-model-loader.h"
+ #include "llama-moe-demand.h"
++#include "llama-moe-eamc.h"
+ #include "llama-moe-static.h"
+ 
+ #include "llama-kv-cache.h"
+@@ -1024,6 +1025,7 @@ struct llama_model::impl {
+     std::string moe_demand_slots_path_owned;
+     std::unique_ptr<llama_moe_static_runtime> moe_static;
+     std::unique_ptr<llama_moe_demand_runtime> moe_demand;
++    std::unique_ptr<llama_moe_eamc_corpus> moe_eamc;
+ };
+ 
+ llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+@@ -1045,6 +1047,20 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
+ }
+ 
+ llama_model::~llama_model() {
++    if (pimpl->moe_eamc) {
++        const auto metrics = pimpl->moe_eamc->metrics();
++        LLAMA_LOG_INFO("%s: decode EAMC metrics: observations=%" PRIu64 " queries=%" PRIu64
++            " aggregations=%" PRIu64 " row_normalizations=%" PRIu64
++            " proximity_applications=%" PRIu64 " appends=%" PRIu64
++            " similar_replacements=%" PRIu64 " victim_selections=%" PRIu64
++            " batch_rejections=%" PRIu64 " prefetch_tasks=%" PRIu64
++            " sidecar_writes=%" PRIu64 "\n",
++            __func__, metrics.decode_observations, metrics.corpus_queries,
++            metrics.neighbor_aggregations, metrics.row_normalizations,
++            metrics.layer_proximity_applications, metrics.corpus_appends,
++            metrics.similar_replacements, metrics.victim_selections,
++            metrics.batch_rejections, metrics.prefetch_tasks, metrics.sidecar_writes);
++    }
+     if (pimpl->moe_demand) {
+         const auto metrics = pimpl->moe_demand->metrics();
+         LLAMA_LOG_INFO("%s: demand MoE metrics: boundaries=%" PRIu64 " ids=%" PRIu64
+@@ -1727,6 +1743,13 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
+     if (demand_slots && params.moe_slots_per_layer == 0) {
+         throw std::runtime_error("demand MoE slots require a non-zero slots-per-layer value");
+     }
++    if (params.moe_eamc_eviction && !demand_slots) {
++        throw std::runtime_error("decode EAMC eviction requires demand MoE slots");
++    }
++    if (params.moe_eamc_eviction && (params.moe_eamc_capacity < 2 ||
++            params.moe_eamc_neighbors < 2 || params.moe_eamc_neighbors > params.moe_eamc_capacity)) {
++        throw std::runtime_error("invalid decode EAMC capacity or neighbor count");
++    }
+     if (arch != LLM_ARCH_QWEN35MOE) {
+         throw std::runtime_error("MoE slots currently support qwen35moe only");
+     }
+@@ -1790,6 +1813,11 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
+             device,
+             buft,
+             sources);
++        if (params.moe_eamc_eviction) {
++            pimpl->moe_eamc = std::make_unique<llama_moe_eamc_corpus>(
++                hparams.n_layer(), hparams.n_expert,
++                params.moe_eamc_capacity, params.moe_eamc_neighbors);
++        }
+     }
+ 
+     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+@@ -2204,6 +2232,10 @@ bool llama_model::moe_demand_slots_enabled() const {
+     return pimpl->moe_demand != nullptr;
+ }
+ 
++llama_moe_eamc_corpus * llama_model::moe_eamc_corpus() const {
++    return pimpl->moe_eamc.get();
++}
++
+ ggml_status llama_model::moe_demand_prepare(
+         ggml_backend_t ids_backend,
+         ggml_backend_t compute_backend,
+@@ -2214,14 +2246,17 @@ ggml_status llama_model::moe_demand_prepare(
+         ggml_tensor * route_presence,
+         ggml_tensor * physical_slots,
+         int32_t wave_index,
+-        int32_t wave_count) const {
++        int32_t wave_count,
++        llama_moe_eamc_request * eamc_request,
++        llama_moe_activation_phase eamc_phase) const {
+     if (!pimpl->moe_demand) {
+         return GGML_STATUS_FAILED;
+     }
+     std::string error;
+     if (!pimpl->moe_demand->prepare(
+             ids_backend, compute_backend, page_table, logical_ids,
+-            route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count, error)) {
++            route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count,
++            eamc_request, eamc_phase, error)) {
+         LLAMA_LOG_ERROR("%s: %s\n", __func__, error.c_str());
+         return GGML_STATUS_FAILED;
+     }
+@@ -2571,6 +2606,8 @@ llama_model_params llama_model_default_params() {
+         /*.moe_static_slots_path       =*/ nullptr,
+         /*.moe_demand_slots_path       =*/ nullptr,
+         /*.moe_slots_per_layer         =*/ 0,
++        /*.moe_eamc_capacity           =*/ 64,
++        /*.moe_eamc_neighbors          =*/ 4,
+         /*.vocab_only                  =*/ false,
+         /*.use_mmap                    =*/ true,
+         /*.use_direct_io               =*/ false,
+@@ -2579,6 +2616,7 @@ llama_model_params llama_model_default_params() {
+         /*.use_extra_bufts             =*/ true,
+         /*.no_host                     =*/ false,
+         /*.no_alloc                    =*/ false,
++        /*.moe_eamc_eviction           =*/ false,
+     };
+ 
+     return result;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index bab5b188a..3c3f1457a 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -18,6 +18,8 @@ struct llama_cparams;
+ struct llama_ubatch;
+ struct llama_model_loader;
+ class llama_moe_static_runtime;
++class llama_moe_eamc_corpus;
++class llama_moe_eamc_request;
+ 
+ // available models
+ enum llm_type {
+@@ -663,6 +665,7 @@ struct llama_model {
+     llm_moe_graph_config moe_graph_config(int il) const;
+     bool moe_static_slots_enabled() const;
+     bool moe_demand_slots_enabled() const;
++    llama_moe_eamc_corpus * moe_eamc_corpus() const;
+     ggml_status moe_demand_prepare(
+             ggml_backend_t ids_backend,
+             ggml_backend_t compute_backend,
+@@ -673,7 +676,9 @@ struct llama_model {
+             ggml_tensor * route_presence,
+             ggml_tensor * physical_slots,
+             int32_t wave_index,
+-            int32_t wave_count) const;
++            int32_t wave_count,
++            llama_moe_eamc_request * eamc_request,
++            llama_moe_activation_phase eamc_phase) const;
+     ggml_status moe_demand_finish(
+             ggml_backend_t compute_backend,
+             ggml_tensor * page_table,
+diff --git a/src/llama-moe-demand.cpp b/src/llama-moe-demand.cpp
+index 013849bda..db564fc7d 100644
+--- a/src/llama-moe-demand.cpp
++++ b/src/llama-moe-demand.cpp
+@@ -1,9 +1,12 @@
+ #include "llama-moe-demand.h"
+ 
++#include "llama-moe-eamc.h"
++
+ #include "ggml.h"
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <cstring>
+ #include <limits>
+ #include <stdexcept>
+@@ -298,7 +301,19 @@ llama_moe_lru_slot_cache::llama_moe_lru_slot_cache(uint32_t n_expert, uint32_t n
+     }
+ }
+ 
+-llama_moe_slot_plan llama_moe_lru_slot_cache::plan(const std::vector<int32_t> & logical_ids) const {
++llama_moe_slot_plan llama_moe_lru_slot_cache::plan(
++        const std::vector<int32_t> & logical_ids,
++        const std::vector<float> * victim_priorities) const {
++    if (victim_priorities != nullptr) {
++        if (victim_priorities->size() != n_expert_) {
++            throw std::invalid_argument("invalid EAMC victim-priority dimensions");
++        }
++        for (float priority : *victim_priorities) {
++            if (!std::isfinite(priority) || priority < 0.0f) {
++                throw std::invalid_argument("invalid EAMC victim priority");
++            }
++        }
++    }
+     llama_moe_slot_plan result;
+     result.base_version = version_;
+     result.clock_after = clock_;
+@@ -366,13 +381,18 @@ llama_moe_slot_plan llama_moe_lru_slot_cache::plan(const std::vector<int32_t> &
+         }
+         if (victim == result.slots_after.size()) {
+             uint64_t oldest = std::numeric_limits<uint64_t>::max();
++            float lowest_priority = std::numeric_limits<float>::infinity();
+             for (size_t i = 0; i < result.slots_after.size(); ++i) {
+                 const auto & candidate = result.slots_after[i];
+                 if (protected_slots[i] || candidate.references != 0 ||
+                         candidate.state != llama_moe_slot_state::resident) {
+                     continue;
+                 }
+-                if (candidate.last_used < oldest) {
++                const float priority = victim_priorities ?
++                    (*victim_priorities)[(size_t) candidate.logical_expert] : 0.0f;
++                if (priority < lowest_priority ||
++                        (priority == lowest_priority && candidate.last_used < oldest)) {
++                    lowest_priority = priority;
+                     oldest = candidate.last_used;
+                     victim = i;
+                 }
+@@ -650,6 +670,8 @@ bool llama_moe_demand_runtime::prepare(
+         ggml_tensor * physical_slots,
+         int32_t wave_index,
+         int32_t wave_count,
++        llama_moe_eamc_request * eamc_request,
++        llama_moe_activation_phase eamc_phase,
+         std::string & error) {
+     std::lock_guard<std::mutex> lock(mutex_);
+     std::vector<llama_moe_bank_ticket> active_pipeline_tickets;
+@@ -745,6 +767,14 @@ bool llama_moe_demand_runtime::prepare(
+ 
+             std::vector<int32_t> ids(bytes / sizeof(int32_t));
+             std::memcpy(ids.data(), router_data, bytes);
++            std::vector<float> victim_priorities;
++            if (eamc_request != nullptr) {
++                if (ids.size() % n_expert_used_ != 0) {
++                    throw std::runtime_error("decode EAMC router shape is not divisible by top-k");
++                }
++                victim_priorities = eamc_request->observe_and_score(
++                    eamc_phase, il, ids, n_expert_used_, (uint32_t) (ids.size() / n_expert_used_));
++            }
+             try {
+                 state.wave_plan = llama_moe_plan_waves(ids, n_expert_, n_slots_, (uint32_t) wave_count);
+                 state.logical_ids = ids;
+@@ -756,6 +786,7 @@ bool llama_moe_demand_runtime::prepare(
+             metrics_.logical_ids += ids.size();
+             metrics_.max_waves_per_layer = std::max(
+                 metrics_.max_waves_per_layer, (uint32_t) state.wave_plan->waves.size());
++            state.eamc_victim_priorities = std::move(victim_priorities);
+         } else if (!staged_current) {
+             release_pending(state, bank);
+         }
+@@ -783,7 +814,8 @@ bool llama_moe_demand_runtime::prepare(
+                 for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
+                     wave_ids.push_back((int32_t) logical);
+                 }
+-                cache_plan = state.caches[bank].plan(wave_ids);
++                cache_plan = state.caches[bank].plan(
++                    wave_ids, state.eamc_victim_priorities.empty() ? nullptr : &state.eamc_victim_priorities);
+             }
+         } else if (staged_current) {
+             throw std::runtime_error("empty demand MoE wave has staged expert data");
+@@ -927,6 +959,9 @@ bool llama_moe_demand_runtime::prepare(
+                 metrics_.cache_misses += cache_plan.misses;
+                 metrics_.evictions += cache_plan.evictions;
+                 metrics_.required_experts += cache_plan.required.size();
++                if (eamc_request != nullptr && !state.eamc_victim_priorities.empty()) {
++                    eamc_request->record_victim_selections(cache_plan.evictions);
++                }
+             }
+             metrics_.expert_waves++;
+             metrics_.wave_routes += state.wave_plan->route_counts[(size_t) wave_index];
+@@ -968,7 +1003,8 @@ bool llama_moe_demand_runtime::prepare(
+             for (uint32_t logical : state.wave_plan->waves[(size_t) next_wave]) {
+                 next_ids.push_back((int32_t) logical);
+             }
+-            auto next_plan = state.caches[next_bank].plan(next_ids);
++            auto next_plan = state.caches[next_bank].plan(
++                next_ids, state.eamc_victim_priorities.empty() ? nullptr : &state.eamc_victim_priorities);
+             const auto next_pipeline_ticket = bank_pipeline_.begin(il, next_bank, next_wave);
+             active_pipeline_tickets.push_back(next_pipeline_ticket);
+             const size_t lookahead_bytes = stage_experts(next_plan, next_bank);
+@@ -981,6 +1017,9 @@ bool llama_moe_demand_runtime::prepare(
+             metrics_.cache_misses += next_plan.misses;
+             metrics_.evictions += next_plan.evictions;
+             metrics_.required_experts += next_plan.required.size();
++            if (eamc_request != nullptr && !state.eamc_victim_priorities.empty()) {
++                eamc_request->record_victim_selections(next_plan.evictions);
++            }
+             metrics_.h2d_bytes += lookahead_bytes;
+             metrics_.miss_h2d_bytes += lookahead_bytes;
+             metrics_.lookahead_h2d_bytes += lookahead_bytes;
+diff --git a/src/llama-moe-demand.h b/src/llama-moe-demand.h
+index f329da0e4..18a594efb 100644
+--- a/src/llama-moe-demand.h
++++ b/src/llama-moe-demand.h
+@@ -3,6 +3,7 @@
+ #include "ggml-backend.h"
+ #include "ggml-cpp.h"
+ #include "llama-moe-static.h"
++#include "llama.h"
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -12,6 +13,8 @@
+ #include <string>
+ #include <vector>
+ 
++class llama_moe_eamc_request;
++
+ enum class llama_moe_slot_state : uint8_t {
+     empty,
+     resident,
+@@ -126,7 +129,9 @@ class llama_moe_lru_slot_cache {
+ public:
+     llama_moe_lru_slot_cache(uint32_t n_expert, uint32_t n_slots);
+ 
+-    llama_moe_slot_plan plan(const std::vector<int32_t> & logical_ids) const;
++    llama_moe_slot_plan plan(
++            const std::vector<int32_t> & logical_ids,
++            const std::vector<float> * victim_priorities = nullptr) const;
+     llama_moe_slot_ticket commit(const llama_moe_slot_plan & plan, uint64_t ticket_id);
+ 
+     bool complete(const llama_moe_slot_ticket & ticket);
+@@ -210,6 +215,8 @@ public:
+             ggml_tensor * physical_slots,
+             int32_t wave_index,
+             int32_t wave_count,
++            llama_moe_eamc_request * eamc_request,
++            llama_moe_activation_phase eamc_phase,
+             std::string & error);
+ 
+     bool finish(
+@@ -239,6 +246,7 @@ private:
+         std::array<std::optional<staged_wave>, 2> staged_waves;
+         std::optional<llama_moe_wave_plan> wave_plan;
+         std::vector<int32_t> logical_ids;
++        std::vector<float> eamc_victim_priorities;
+ 
+         layer_state(uint32_t n_expert, uint32_t n_slots) :
+             caches{llama_moe_lru_slot_cache(n_expert, n_slots), llama_moe_lru_slot_cache(n_expert, n_slots)} {}
+diff --git a/src/llama-moe-eamc.cpp b/src/llama-moe-eamc.cpp
+new file mode 100644
+index 000000000..6990bbde3
+--- /dev/null
++++ b/src/llama-moe-eamc.cpp
+@@ -0,0 +1,405 @@
++#include "llama-moe-eamc.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <stdexcept>
++#include <utility>
++
++namespace {
++
++double matrix_norm(const std::vector<uint64_t> & counts) {
++    long double sum = 0.0;
++    for (uint64_t value : counts) {
++        const long double x = (long double) value;
++        sum += x * x;
++    }
++    return std::sqrt((double) sum);
++}
++
++bool concrete_phase(llama_moe_activation_phase phase) {
++    return phase == LLAMA_MOE_ACTIVATION_PHASE_PREFILL ||
++           phase == LLAMA_MOE_ACTIVATION_PHASE_DECODE;
++}
++
++} // namespace
++
++llama_moe_eamc_corpus::llama_moe_eamc_corpus(
++        uint32_t n_layer,
++        uint32_t n_expert,
++        uint32_t capacity,
++        uint32_t n_neighbors) :
++    n_layer_(n_layer),
++    n_expert_(n_expert),
++    capacity_(capacity),
++    n_neighbors_(n_neighbors) {
++    if (n_layer == 0 || n_expert == 0 || capacity < 2 ||
++            n_neighbors < 2 || n_neighbors > capacity) {
++        throw std::invalid_argument("invalid decode EAMC dimensions or capacity");
++    }
++    entries_.reserve(capacity);
++}
++
++double llama_moe_eamc_corpus::cosine_similarity(
++        const std::vector<uint64_t> & lhs,
++        const std::vector<uint64_t> & rhs,
++        const std::vector<uint64_t> * tokens_per_layer,
++        uint32_t n_expert) {
++    if (lhs.size() != rhs.size() || lhs.empty() || n_expert == 0 || lhs.size() % n_expert != 0) {
++        throw std::invalid_argument("invalid EAMC cosine dimensions");
++    }
++    const size_t n_layer = lhs.size() / n_expert;
++    if (tokens_per_layer && tokens_per_layer->size() != n_layer) {
++        throw std::invalid_argument("invalid EAMC cosine row mask");
++    }
++
++    long double dot = 0.0;
++    long double lhs_sq = 0.0;
++    long double rhs_sq = 0.0;
++    for (size_t layer = 0; layer < n_layer; ++layer) {
++        if (tokens_per_layer && (*tokens_per_layer)[layer] == 0) {
++            continue;
++        }
++        for (size_t expert = 0; expert < n_expert; ++expert) {
++            const size_t index = layer * n_expert + expert;
++            const long double a = (long double) lhs[index];
++            const long double b = (long double) rhs[index];
++            dot += a * b;
++            lhs_sq += a * a;
++            rhs_sq += b * b;
++        }
++    }
++    if (lhs_sq == 0.0 || rhs_sq == 0.0) {
++        return 0.0;
++    }
++    return std::clamp((double) (dot / std::sqrt(lhs_sq * rhs_sq)), 0.0, 1.0);
++}
++
++llama_moe_eamc_prediction llama_moe_eamc_corpus::predict(
++        const std::vector<uint64_t> & partial_counts,
++        const std::vector<uint64_t> & tokens_per_layer) {
++    const size_t matrix_size = (size_t) n_layer_ * n_expert_;
++    if (partial_counts.size() != matrix_size || tokens_per_layer.size() != n_layer_) {
++        throw std::invalid_argument("invalid partial decode EAM dimensions");
++    }
++
++    std::lock_guard<std::mutex> lock(mutex_);
++    metrics_.corpus_queries++;
++    llama_moe_eamc_prediction result;
++    result.probabilities.resize(matrix_size);
++    if (entries_.empty()) {
++        return result;
++    }
++
++    struct match {
++        size_t index;
++        double similarity;
++    };
++    std::vector<match> matches;
++    matches.reserve(entries_.size());
++    for (size_t i = 0; i < entries_.size(); ++i) {
++        matches.push_back({i, cosine_similarity(
++            partial_counts, entries_[i].counts, &tokens_per_layer, n_expert_)});
++    }
++    std::stable_sort(matches.begin(), matches.end(), [&](const match & lhs, const match & rhs) {
++        if (lhs.similarity != rhs.similarity) {
++            return lhs.similarity > rhs.similarity;
++        }
++        return entries_[lhs.index].request_id < entries_[rhs.index].request_id;
++    });
++    matches.resize(std::min<size_t>(matches.size(), n_neighbors_));
++
++    std::vector<long double> aggregate(matrix_size);
++    long double total_weight = 0.0;
++    for (const auto & match : matches) {
++        if (match.similarity <= 0.0) {
++            continue;
++        }
++        const entry & selected = entries_[match.index];
++        const long double weight = (long double) match.similarity;
++        total_weight += weight;
++        result.neighbor_ids.push_back(selected.request_id);
++        result.neighbor_similarities.push_back(match.similarity);
++        for (size_t i = 0; i < matrix_size; ++i) {
++            aggregate[i] += weight * (long double) selected.counts[i];
++        }
++    }
++    if (result.neighbor_ids.empty() || total_weight == 0.0) {
++        return result;
++    }
++    metrics_.neighbor_aggregations++;
++
++    for (uint32_t layer = 0; layer < n_layer_; ++layer) {
++        long double row_sum = 0.0;
++        const size_t row = (size_t) layer * n_expert_;
++        for (uint32_t expert = 0; expert < n_expert_; ++expert) {
++            row_sum += aggregate[row + expert];
++        }
++        if (row_sum > 0.0) {
++            for (uint32_t expert = 0; expert < n_expert_; ++expert) {
++                result.probabilities[row + expert] = (float) (aggregate[row + expert] / row_sum);
++            }
++        }
++        metrics_.row_normalizations++;
++    }
++    return result;
++}
++
++std::vector<float> llama_moe_eamc_corpus::apply_layer_proximity(
++        const llama_moe_eamc_prediction & prediction,
++        uint32_t current_layer,
++        uint32_t target_layer) {
++    if (prediction.probabilities.size() != (size_t) n_layer_ * n_expert_ ||
++            current_layer >= n_layer_ || target_layer >= n_layer_) {
++        throw std::invalid_argument("invalid EAMC layer-proximity input");
++    }
++    const uint32_t distance = current_layer > target_layer ?
++        current_layer - target_layer : target_layer - current_layer;
++    const float proximity = 1.0f / (1.0f + (float) distance);
++    std::vector<float> result(n_expert_);
++    const size_t row = (size_t) target_layer * n_expert_;
++    for (uint32_t expert = 0; expert < n_expert_; ++expert) {
++        result[expert] = prediction.probabilities[row + expert] * proximity;
++    }
++    std::lock_guard<std::mutex> lock(mutex_);
++    metrics_.layer_proximity_applications++;
++    return result;
++}
++
++uint64_t llama_moe_eamc_corpus::insert(const std::vector<uint64_t> & complete_counts) {
++    if (complete_counts.size() != (size_t) n_layer_ * n_expert_ || matrix_norm(complete_counts) == 0.0) {
++        throw std::invalid_argument("invalid complete decode EAM");
++    }
++    std::lock_guard<std::mutex> lock(mutex_);
++    entry incoming;
++    incoming.request_id = next_request_id_++;
++    incoming.counts = complete_counts;
++    incoming.norm = matrix_norm(complete_counts);
++
++    if (entries_.size() < capacity_) {
++        entries_.push_back(std::move(incoming));
++        metrics_.corpus_appends++;
++        return 0;
++    }
++
++    size_t replacement = 0;
++    double best_similarity = -1.0;
++    for (size_t i = 0; i < entries_.size(); ++i) {
++        const double similarity = cosine_similarity(
++            complete_counts, entries_[i].counts, nullptr, n_expert_);
++        if (similarity > best_similarity ||
++                (similarity == best_similarity && entries_[i].request_id < entries_[replacement].request_id)) {
++            best_similarity = similarity;
++            replacement = i;
++        }
++    }
++    const uint64_t replaced_id = entries_[replacement].request_id;
++    entries_[replacement] = std::move(incoming);
++    metrics_.corpus_appends++;
++    metrics_.similar_replacements++;
++    return replaced_id;
++}
++
++void llama_moe_eamc_corpus::record_decode_observation() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    metrics_.decode_observations++;
++}
++
++void llama_moe_eamc_corpus::record_victim_selections(uint64_t count) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    metrics_.victim_selections += count;
++}
++
++void llama_moe_eamc_corpus::record_batch_rejection() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    metrics_.batch_rejections++;
++}
++
++void llama_moe_eamc_corpus::acquire_request() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (request_active_) {
++        throw std::runtime_error("decode EAMC already has an active request for this model");
++    }
++    request_active_ = true;
++}
++
++void llama_moe_eamc_corpus::release_request() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!request_active_) {
++        throw std::runtime_error("decode EAMC has no active request to release");
++    }
++    request_active_ = false;
++}
++
++uint32_t llama_moe_eamc_corpus::n_layer() const {
++    return n_layer_;
++}
++
++uint32_t llama_moe_eamc_corpus::n_expert() const {
++    return n_expert_;
++}
++
++uint32_t llama_moe_eamc_corpus::capacity() const {
++    return capacity_;
++}
++
++size_t llama_moe_eamc_corpus::size() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return entries_.size();
++}
++
++std::vector<uint64_t> llama_moe_eamc_corpus::request_ids() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    std::vector<uint64_t> result;
++    result.reserve(entries_.size());
++    for (const auto & item : entries_) {
++        result.push_back(item.request_id);
++    }
++    return result;
++}
++
++std::vector<uint64_t> llama_moe_eamc_corpus::entry_counts(uint64_t request_id) const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const entry & item) {
++        return item.request_id == request_id;
++    });
++    if (it == entries_.end()) {
++        throw std::out_of_range("decode EAMC request id is not present");
++    }
++    return it->counts;
++}
++
++llama_moe_eamc_metrics llama_moe_eamc_corpus::metrics() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto result = metrics_;
++    result.corpus_size = (uint32_t) entries_.size();
++    result.corpus_capacity = capacity_;
++    return result;
++}
++
++llama_moe_eamc_request::llama_moe_eamc_request(llama_moe_eamc_corpus & corpus) :
++    corpus_(corpus),
++    counts_((size_t) corpus.n_layer() * corpus.n_expert()),
++    tokens_per_layer_(corpus.n_layer()) {
++}
++
++llama_moe_eamc_request::~llama_moe_eamc_request() {
++    if (active_) {
++        try {
++            corpus_.release_request();
++        } catch (...) {
++        }
++    }
++}
++
++void llama_moe_eamc_request::begin() {
++    if (active_) {
++        throw std::runtime_error("decode EAMC request is already active");
++    }
++    corpus_.acquire_request();
++    std::fill(counts_.begin(), counts_.end(), 0);
++    std::fill(tokens_per_layer_.begin(), tokens_per_layer_.end(), 0);
++    decode_tokens_ = 0;
++    active_ = true;
++}
++
++bool llama_moe_eamc_request::end() {
++    if (!active_) {
++        throw std::runtime_error("decode EAMC request is not active");
++    }
++    bool inserted = false;
++    try {
++        if (decode_tokens_ != 0) {
++            corpus_.insert(counts_);
++            inserted = true;
++        }
++    } catch (...) {
++        active_ = false;
++        corpus_.release_request();
++        throw;
++    }
++    active_ = false;
++    corpus_.release_request();
++    return inserted;
++}
++
++void llama_moe_eamc_request::cancel() {
++    if (!active_) {
++        throw std::runtime_error("decode EAMC request is not active");
++    }
++    active_ = false;
++    corpus_.release_request();
++    std::fill(counts_.begin(), counts_.end(), 0);
++    std::fill(tokens_per_layer_.begin(), tokens_per_layer_.end(), 0);
++    decode_tokens_ = 0;
++}
++
++bool llama_moe_eamc_request::active() const {
++    return active_;
++}
++
++void llama_moe_eamc_request::set_phase(llama_moe_activation_phase phase) {
++    if (phase != LLAMA_MOE_ACTIVATION_PHASE_AUTO && !concrete_phase(phase)) {
++        throw std::invalid_argument("invalid decode EAMC phase");
++    }
++    phase_ = phase;
++}
++
++llama_moe_activation_phase llama_moe_eamc_request::resolve_phase(uint32_t n_tokens) const {
++    if (phase_ != LLAMA_MOE_ACTIVATION_PHASE_AUTO) {
++        return phase_;
++    }
++    return n_tokens > 1 ? LLAMA_MOE_ACTIVATION_PHASE_PREFILL : LLAMA_MOE_ACTIVATION_PHASE_DECODE;
++}
++
++std::vector<float> llama_moe_eamc_request::observe_and_score(
++        llama_moe_activation_phase phase,
++        uint32_t layer,
++        const std::vector<int32_t> & logical_ids,
++        uint32_t n_expert_used,
++        uint32_t n_tokens) {
++    if (!active_ || phase == LLAMA_MOE_ACTIVATION_PHASE_PREFILL) {
++        return {};
++    }
++    if (phase != LLAMA_MOE_ACTIVATION_PHASE_DECODE) {
++        throw std::invalid_argument("decode EAMC observation requires an explicit data phase");
++    }
++    if (n_tokens != 1 || logical_ids.size() != n_expert_used) {
++        corpus_.record_batch_rejection();
++        throw std::length_error("decode EAMC supports batch=1 only");
++    }
++    if (layer >= corpus_.n_layer() || n_expert_used == 0 || n_expert_used > corpus_.n_expert()) {
++        throw std::out_of_range("decode EAMC observation dimensions are invalid");
++    }
++    const size_t row = (size_t) layer * corpus_.n_expert();
++    for (int32_t expert : logical_ids) {
++        if (expert < 0 || (uint32_t) expert >= corpus_.n_expert()) {
++            throw std::out_of_range("decode EAMC expert id is out of range");
++        }
++        counts_[row + (uint32_t) expert]++;
++    }
++    tokens_per_layer_[layer]++;
++    decode_tokens_ = std::max(decode_tokens_, tokens_per_layer_[layer]);
++    corpus_.record_decode_observation();
++    const auto prediction = corpus_.predict(counts_, tokens_per_layer_);
++    if (prediction.neighbor_ids.empty()) {
++        return {};
++    }
++    return corpus_.apply_layer_proximity(prediction, layer, layer);
++}
++
++void llama_moe_eamc_request::record_victim_selections(uint64_t count) {
++    corpus_.record_victim_selections(count);
++}
++
++const std::vector<uint64_t> & llama_moe_eamc_request::counts() const {
++    return counts_;
++}
++
++const std::vector<uint64_t> & llama_moe_eamc_request::tokens_per_layer() const {
++    return tokens_per_layer_;
++}
++
++uint64_t llama_moe_eamc_request::decode_tokens() const {
++    return decode_tokens_;
++}
+diff --git a/src/llama-moe-eamc.h b/src/llama-moe-eamc.h
+new file mode 100644
+index 000000000..cba3a4d43
+--- /dev/null
++++ b/src/llama-moe-eamc.h
+@@ -0,0 +1,106 @@
++#pragma once
++
++#include "llama.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <vector>
++
++struct llama_moe_eamc_prediction {
++    std::vector<float> probabilities;
++    std::vector<uint64_t> neighbor_ids;
++    std::vector<double> neighbor_similarities;
++};
++
++class llama_moe_eamc_corpus {
++public:
++    llama_moe_eamc_corpus(
++            uint32_t n_layer,
++            uint32_t n_expert,
++            uint32_t capacity,
++            uint32_t n_neighbors);
++
++    llama_moe_eamc_prediction predict(
++            const std::vector<uint64_t> & partial_counts,
++            const std::vector<uint64_t> & tokens_per_layer);
++
++    std::vector<float> apply_layer_proximity(
++            const llama_moe_eamc_prediction & prediction,
++            uint32_t current_layer,
++            uint32_t target_layer);
++
++    uint64_t insert(const std::vector<uint64_t> & complete_counts);
++    void record_decode_observation();
++    void record_victim_selections(uint64_t count);
++    void record_batch_rejection();
++    void acquire_request();
++    void release_request();
++
++    uint32_t n_layer() const;
++    uint32_t n_expert() const;
++    uint32_t capacity() const;
++    size_t size() const;
++    std::vector<uint64_t> request_ids() const;
++    std::vector<uint64_t> entry_counts(uint64_t request_id) const;
++    llama_moe_eamc_metrics metrics() const;
++
++    static double cosine_similarity(
++            const std::vector<uint64_t> & lhs,
++            const std::vector<uint64_t> & rhs,
++            const std::vector<uint64_t> * tokens_per_layer,
++            uint32_t n_expert);
++
++private:
++    struct entry {
++        uint64_t request_id = 0;
++        std::vector<uint64_t> counts;
++        double norm = 0.0;
++    };
++
++    uint32_t n_layer_ = 0;
++    uint32_t n_expert_ = 0;
++    uint32_t capacity_ = 0;
++    uint32_t n_neighbors_ = 0;
++    uint64_t next_request_id_ = 1;
++    std::vector<entry> entries_;
++    bool request_active_ = false;
++    mutable std::mutex mutex_;
++    llama_moe_eamc_metrics metrics_ = {};
++};
++
++class llama_moe_eamc_request {
++public:
++    explicit llama_moe_eamc_request(llama_moe_eamc_corpus & corpus);
++    ~llama_moe_eamc_request();
++
++    void begin();
++    bool end();
++    void cancel();
++    bool active() const;
++
++    void set_phase(llama_moe_activation_phase phase);
++    llama_moe_activation_phase resolve_phase(uint32_t n_tokens) const;
++
++    std::vector<float> observe_and_score(
++            llama_moe_activation_phase phase,
++            uint32_t layer,
++            const std::vector<int32_t> & logical_ids,
++            uint32_t n_expert_used,
++            uint32_t n_tokens);
++
++    void record_victim_selections(uint64_t count);
++
++    const std::vector<uint64_t> & counts() const;
++    const std::vector<uint64_t> & tokens_per_layer() const;
++    uint64_t decode_tokens() const;
++
++private:
++    llama_moe_eamc_corpus & corpus_;
++    llama_moe_activation_phase phase_ = LLAMA_MOE_ACTIVATION_PHASE_AUTO;
++    bool active_ = false;
++    uint64_t decode_tokens_ = 0;
++    std::vector<uint64_t> counts_;
++    std::vector<uint64_t> tokens_per_layer_;
++};
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0aa9a5c1b..a0582c9ca 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -210,6 +210,9 @@ llama_test(test-moe-static-slots)
+ llama_build(test-moe-demand.cpp)
+ target_include_directories(test-moe-demand PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_test(test-moe-demand)
++llama_build(test-moe-eamc.cpp)
++target_include_directories(test-moe-eamc PRIVATE ${PROJECT_SOURCE_DIR}/src)
++llama_test(test-moe-eamc)
+ llama_build(test-moe-scheduler.cpp)
+ llama_test(test-moe-scheduler)
+ llama_build_and_test(test-jinja.cpp)
+diff --git a/tests/test-moe-demand.cpp b/tests/test-moe-demand.cpp
+index 892393230..f113d9984 100644
+--- a/tests/test-moe-demand.cpp
++++ b/tests/test-moe-demand.cpp
+@@ -114,6 +114,27 @@ void test_full_capacity_uses_identity_slots() {
+     require(plan.loads[1].logical_expert == 1 && plan.loads[1].slot == 1);
+ }
+ 
++void test_eamc_priority_changes_only_victim_choice() {
++    llama_moe_lru_slot_cache cache(4, 2);
++    load_and_release(cache, {0, 1}, 1);
++    load_and_release(cache, {0}, 2);
++
++    const auto lru = cache.plan({2});
++    require(lru.loads.size() == 1 && lru.loads[0].evicted_expert == 1);
++
++    const std::vector<float> priorities = {0.0f, 0.9f, 0.0f, 0.0f};
++    const auto eamc = cache.plan({2}, &priorities);
++    require(eamc.required == lru.required);
++    require(eamc.hits == lru.hits && eamc.misses == lru.misses && eamc.evictions == lru.evictions);
++    require(eamc.loads.size() == 1 && eamc.loads[0].evicted_expert == 0);
++    require(cache.version() == 2);
++
++    const std::vector<float> too_short = {0.0f};
++    require_throws([&] { cache.plan({2}, &too_short); });
++    const std::vector<float> invalid = {0.0f, -1.0f, 0.0f, 0.0f};
++    require_throws([&] { cache.plan({2}, &invalid); });
++}
++
+ void test_wave_planner_preserves_routes() {
+     const std::vector<int32_t> ids = {3, 1, 3, 4, 2, 1, 5};
+     const auto plan = llama_moe_plan_waves(ids, 6, 2, 3);
+@@ -247,6 +268,7 @@ int main() {
+     test_ticket_generation_and_refcount();
+     test_failed_plan_is_not_published();
+     test_full_capacity_uses_identity_slots();
++    test_eamc_priority_changes_only_victim_choice();
+     test_wave_planner_preserves_routes();
+     test_wave_route_packing();
+     test_bank_pipeline_ordering_and_faults();
+diff --git a/tests/test-moe-eamc.cpp b/tests/test-moe-eamc.cpp
+new file mode 100644
+index 000000000..5915ad331
+--- /dev/null
++++ b/tests/test-moe-eamc.cpp
+@@ -0,0 +1,192 @@
++#include "llama-moe-eamc.h"
++#include "llama-moe-demand.h"
++
++#include <cmath>
++#include <cstdlib>
++#include <functional>
++#include <stdexcept>
++#include <vector>
++
++namespace {
++
++void require(bool condition) {
++    if (!condition) {
++        std::abort();
++    }
++}
++
++void require_near(double actual, double expected, double tolerance = 1e-6) {
++    require(std::abs(actual - expected) <= tolerance);
++}
++
++void require_throws(const std::function<void()> & function) {
++    bool threw = false;
++    try {
++        function();
++    } catch (const std::exception &) {
++        threw = true;
++    }
++    require(threw);
++}
++
++void test_dimensions_and_cosine() {
++    require_throws([] { llama_moe_eamc_corpus(0, 4, 2, 2); });
++    require_throws([] { llama_moe_eamc_corpus(2, 0, 2, 2); });
++    require_throws([] { llama_moe_eamc_corpus(2, 4, 1, 1); });
++    require_throws([] { llama_moe_eamc_corpus(2, 4, 2, 3); });
++
++    const std::vector<uint64_t> lhs = {1, 0, 0, 0, 0, 1, 0, 0};
++    const std::vector<uint64_t> rhs = {1, 0, 0, 0, 1, 0, 0, 0};
++    require_near(llama_moe_eamc_corpus::cosine_similarity(lhs, rhs, nullptr, 4), 0.5);
++    const std::vector<uint64_t> first_row_only = {1, 0};
++    require_near(llama_moe_eamc_corpus::cosine_similarity(lhs, rhs, &first_row_only, 4), 1.0);
++}
++
++void test_request_lifecycle_and_phase_isolation() {
++    llama_moe_eamc_corpus corpus(2, 4, 4, 2);
++    llama_moe_eamc_request request(corpus);
++    require_throws([&] { request.end(); });
++    request.begin();
++    require_throws([&] { request.begin(); });
++    llama_moe_eamc_request competing(corpus);
++    require_throws([&] { competing.begin(); });
++
++    const auto before = corpus.metrics();
++    require(request.observe_and_score(
++        LLAMA_MOE_ACTIVATION_PHASE_PREFILL, 0, {0, 1, 2, 3}, 2, 2).empty());
++    require(request.counts() == std::vector<uint64_t>(8));
++    require(request.tokens_per_layer() == std::vector<uint64_t>(2));
++    require(corpus.metrics().corpus_queries == before.corpus_queries);
++    require(corpus.metrics().corpus_appends == before.corpus_appends);
++
++    require(request.observe_and_score(
++        LLAMA_MOE_ACTIVATION_PHASE_DECODE, 0, {1, 1}, 2, 1).empty());
++    require(request.observe_and_score(
++        LLAMA_MOE_ACTIVATION_PHASE_DECODE, 1, {2, 3}, 2, 1).empty());
++    require(request.observe_and_score(
++        LLAMA_MOE_ACTIVATION_PHASE_DECODE, 0, {0, 1}, 2, 1).empty());
++    require(request.observe_and_score(
++        LLAMA_MOE_ACTIVATION_PHASE_DECODE, 1, {2, 2}, 2, 1).empty());
++    require(request.decode_tokens() == 2);
++    require(request.counts() == std::vector<uint64_t>({1, 3, 0, 0, 0, 0, 3, 1}));
++    require(request.tokens_per_layer() == std::vector<uint64_t>({2, 2}));
++    require(request.end());
++    require(corpus.size() == 1);
++    require(corpus.entry_counts(1) == request.counts());
++
++    request.begin();
++    request.cancel();
++    require(corpus.size() == 1);
++}
++
++void test_batch_rejection() {
++    llama_moe_eamc_corpus corpus(2, 4, 4, 2);
++    llama_moe_eamc_request request(corpus);
++    request.begin();
++    require_throws([&] {
++        request.observe_and_score(
++            LLAMA_MOE_ACTIVATION_PHASE_DECODE, 0, {0, 1, 2, 3}, 2, 2);
++    });
++    require(corpus.metrics().batch_rejections == 1);
++    require(request.counts() == std::vector<uint64_t>(8));
++    request.cancel();
++}
++
++void test_neighbor_aggregation_normalization_and_proximity() {
++    llama_moe_eamc_corpus corpus(2, 4, 4, 2);
++    corpus.insert({4, 0, 0, 0, 0, 1, 3, 0});
++    corpus.insert({3, 1, 0, 0, 0, 3, 1, 0});
++    corpus.insert({0, 0, 4, 0, 0, 0, 0, 4});
++
++    const std::vector<uint64_t> partial = {1, 0, 0, 0, 0, 0, 0, 0};
++    const std::vector<uint64_t> observed = {1, 0};
++    const auto prediction = corpus.predict(partial, observed);
++    require(prediction.neighbor_ids == std::vector<uint64_t>({1, 2}));
++    for (uint32_t layer = 0; layer < 2; ++layer) {
++        double row_sum = 0.0;
++        for (uint32_t expert = 0; expert < 4; ++expert) {
++            row_sum += prediction.probabilities[layer * 4 + expert];
++        }
++        require_near(row_sum, 1.0);
++    }
++    const auto near = corpus.apply_layer_proximity(prediction, 0, 0);
++    const auto far = corpus.apply_layer_proximity(prediction, 0, 1);
++    require_near(near[0], prediction.probabilities[0]);
++    require_near(far[0], prediction.probabilities[4] * 0.5);
++
++    const auto metrics = corpus.metrics();
++    require(metrics.corpus_queries == 1);
++    require(metrics.neighbor_aggregations == 1);
++    require(metrics.row_normalizations == 2);
++    require(metrics.layer_proximity_applications == 2);
++    require(metrics.prefetch_tasks == 0);
++    require(metrics.sidecar_writes == 0);
++}
++
++void test_zero_similarity_is_not_a_neighbor() {
++    llama_moe_eamc_corpus corpus(1, 4, 2, 2);
++    corpus.insert({0, 0, 4, 0});
++    corpus.insert({0, 0, 0, 4});
++    const auto prediction = corpus.predict({1, 0, 0, 0}, {1});
++    require(prediction.neighbor_ids.empty());
++    require(prediction.probabilities == std::vector<float>(4));
++    require(corpus.metrics().neighbor_aggregations == 0);
++    require(corpus.metrics().row_normalizations == 0);
++}
++
++void test_most_similar_replacement() {
++    llama_moe_eamc_corpus corpus(1, 4, 2, 2);
++    corpus.insert({5, 0, 0, 0});
++    corpus.insert({0, 0, 5, 0});
++    require(corpus.request_ids() == std::vector<uint64_t>({1, 2}));
++
++    const uint64_t replaced = corpus.insert({4, 1, 0, 0});
++    require(replaced == 1);
++    require(corpus.request_ids() == std::vector<uint64_t>({3, 2}));
++    require_throws([&] { corpus.entry_counts(1); });
++    require(corpus.entry_counts(2) == std::vector<uint64_t>({0, 0, 5, 0}));
++    require(corpus.entry_counts(3) == std::vector<uint64_t>({4, 1, 0, 0}));
++    require(corpus.metrics().similar_replacements == 1);
++}
++
++void test_request_prediction_drives_only_lru_victim() {
++    llama_moe_eamc_corpus corpus(1, 4, 4, 2);
++    corpus.insert({1, 9, 0, 0});
++    corpus.insert({2, 8, 0, 0});
++
++    llama_moe_eamc_request request(corpus);
++    request.begin();
++    const auto priorities = request.observe_and_score(
++        LLAMA_MOE_ACTIVATION_PHASE_DECODE, 0, {1, 0}, 2, 1);
++    require(priorities.size() == 4 && priorities[1] > priorities[0]);
++
++    llama_moe_lru_slot_cache cache(4, 2);
++    auto first = cache.commit(cache.plan({0, 1}), 1);
++    require(cache.complete(first) && cache.release(first));
++    auto touch = cache.commit(cache.plan({0}), 2);
++    require(cache.complete(touch) && cache.release(touch));
++
++    const auto lru = cache.plan({2});
++    const auto eamc = cache.plan({2}, &priorities);
++    require(lru.loads[0].evicted_expert == 1);
++    require(eamc.loads[0].evicted_expert == 0);
++    require(eamc.required == lru.required && eamc.misses == lru.misses && eamc.evictions == lru.evictions);
++    request.record_victim_selections(eamc.evictions);
++    require(corpus.metrics().victim_selections == 1);
++    require(corpus.metrics().layer_proximity_applications == 1);
++    require(corpus.metrics().prefetch_tasks == 0);
++    request.cancel();
++}
++
++} // namespace
++
++int main() {
++    test_dimensions_and_cosine();
++    test_request_lifecycle_and_phase_isolation();
++    test_batch_rejection();
++    test_neighbor_aggregation_normalization_and_proximity();
++    test_zero_similarity_is_not_a_neighbor();
++    test_most_similar_replacement();
++    test_request_prediction_drives_only_lru_victim();
++    return 0;
++}
+diff --git a/tools/completion/completion.cpp b/tools/completion/completion.cpp
+index 0dae7ffdc..8219cf6e3 100644
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -114,6 +114,10 @@ int llama_completion(int argc, char ** argv) {
+         LOG_WRN("%s: warning: minimum context size is 8, using minimum size.\n", __func__);
+         params.n_ctx = 8;
+     }
++    if (params.moe_eamc_eviction && (params.interactive || params.interactive_first)) {
++        LOG_ERR("%s: decode EAMC currently supports one non-interactive semantic request\n", __func__);
++        return 1;
++    }
+ 
+     if (params.rope_freq_base != 0.0) {
+         LOG_WRN("%s: warning: changing RoPE frequency base to %g.\n", __func__, params.rope_freq_base);
+@@ -155,6 +159,13 @@ int llama_completion(int argc, char ** argv) {
+         llama_moe_activation_trace_reset(ctx);
+         llama_moe_activation_trace_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_AUTO);
+     }
++    if (params.moe_eamc_eviction) {
++        if (llama_moe_eamc_request_begin(ctx) != 0 ||
++                llama_moe_eamc_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_PREFILL) != 0) {
++            LOG_ERR("%s: failed to begin decode EAMC request\n", __func__);
++            return 1;
++        }
++    }
+ 
+     llama_memory_t mem = llama_get_memory(ctx);
+     const llama_vocab * vocab = llama_model_get_vocab(model);
+@@ -421,6 +432,12 @@ int llama_completion(int argc, char ** argv) {
+     if (params.interactive_first) {
+         params.interactive = true;
+     }
++    if (params.moe_eamc_eviction && params.interactive) {
++        llama_moe_eamc_request_cancel(ctx);
++        LOG_ERR("%s: decode EAMC currently supports one non-interactive semantic request; use --no-conversation\n",
++            __func__);
++        return 1;
++    }
+ 
+     if (params.verbose_prompt) {
+         LOG_INF("%s: prompt: '%s'\n", __func__, params.prompt.c_str());
+@@ -559,6 +576,7 @@ int llama_completion(int argc, char ** argv) {
+     display = params.display_prompt;
+ 
+     std::vector<llama_token> embd;
++    bool embd_is_decode = false;
+ 
+     // single-token antiprompts
+     std::vector<llama_token> antiprompt_token;
+@@ -687,6 +705,12 @@ int llama_completion(int argc, char ** argv) {
+             }
+ 
+             if (!embd.empty()) {
++                if (params.moe_eamc_eviction && llama_moe_eamc_set_phase(
++                        ctx, embd_is_decode ? LLAMA_MOE_ACTIVATION_PHASE_DECODE :
++                                             LLAMA_MOE_ACTIVATION_PHASE_PREFILL) != 0) {
++                    LOG_ERR("%s: failed to set decode EAMC phase\n", __func__);
++                    return 1;
++                }
+                 const bool is_last_batch = (n_consumed >= (int) embd_inp.size());
+                 const bool save_now = session_do_save && is_last_batch;
+                 session_tokens.insert(session_tokens.end(), embd.begin(), embd.end());
+@@ -710,6 +734,7 @@ int llama_completion(int argc, char ** argv) {
+         embd.clear();
+ 
+         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
++            embd_is_decode = true;
+ 
+             const llama_token id = common_sampler_sample(smpl, ctx, -1);
+ 
+@@ -731,6 +756,7 @@ int llama_completion(int argc, char ** argv) {
+ 
+             LOG_DBG("n_remain: %d\n", n_remain);
+         } else {
++            embd_is_decode = false;
+             // some user input remains from prompt or interaction, forward it to processing
+             LOG_DBG("embd_inp.size(): %d, n_consumed: %d\n", (int) embd_inp.size(), n_consumed);
+             while ((int) embd_inp.size() > n_consumed) {
+@@ -1000,6 +1026,14 @@ int llama_completion(int argc, char ** argv) {
+             __func__, params.moe_activation_trace_path.c_str());
+         return 1;
+     }
++    if (params.moe_eamc_eviction && llama_moe_eamc_request_end(ctx) != 0) {
++        LOG_ERR("%s: failed to end decode EAMC request\n", __func__);
++        return 1;
++    }
++    if (params.moe_eamc_eviction && !common_moe_eamc_metrics_log(ctx)) {
++        LOG_ERR("%s: failed to read decode EAMC metrics\n", __func__);
++        return 1;
++    }
+     common_perf_print(ctx, smpl);
+ 
+     llama_backend_free();

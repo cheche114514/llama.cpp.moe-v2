@@ -114,6 +114,27 @@ void test_full_capacity_uses_identity_slots() {
     require(plan.loads[1].logical_expert == 1 && plan.loads[1].slot == 1);
 }
 
+void test_eamc_priority_changes_only_victim_choice() {
+    llama_moe_lru_slot_cache cache(4, 2);
+    load_and_release(cache, {0, 1}, 1);
+    load_and_release(cache, {0}, 2);
+
+    const auto lru = cache.plan({2});
+    require(lru.loads.size() == 1 && lru.loads[0].evicted_expert == 1);
+
+    const std::vector<float> priorities = {0.0f, 0.9f, 0.0f, 0.0f};
+    const auto eamc = cache.plan({2}, &priorities);
+    require(eamc.required == lru.required);
+    require(eamc.hits == lru.hits && eamc.misses == lru.misses && eamc.evictions == lru.evictions);
+    require(eamc.loads.size() == 1 && eamc.loads[0].evicted_expert == 0);
+    require(cache.version() == 2);
+
+    const std::vector<float> too_short = {0.0f};
+    require_throws([&] { cache.plan({2}, &too_short); });
+    const std::vector<float> invalid = {0.0f, -1.0f, 0.0f, 0.0f};
+    require_throws([&] { cache.plan({2}, &invalid); });
+}
+
 void test_wave_planner_preserves_routes() {
     const std::vector<int32_t> ids = {3, 1, 3, 4, 2, 1, 5};
     const auto plan = llama_moe_plan_waves(ids, 6, 2, 3);
@@ -247,6 +268,7 @@ int main() {
     test_ticket_generation_and_refcount();
     test_failed_plan_is_not_published();
     test_full_capacity_uses_identity_slots();
+    test_eamc_priority_changes_only_victim_choice();
     test_wave_planner_preserves_routes();
     test_wave_route_packing();
     test_bank_pipeline_ordering_and_faults();

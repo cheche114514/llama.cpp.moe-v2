@@ -1,0 +1,1 @@
+cmake --build build-phase8-final --parallel 32 

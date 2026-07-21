@@ -61,7 +61,7 @@ archived `llama.cpp-master`, `llama.cpp.offload-master`, and
 | 5 - prefill expert waves | COMPLETE | Build 310/310; CTest 51/51; deterministic token-packed waves, sanitizers, 48-slot target golden, and Patched-off gates passed |
 | 6 - asynchronous transfer overlap | COMPLETE | Build 699/699; CTest 51/51; event-order and sanitizer gates; target golden; Patched-off parity; Nsight device overlap passed |
 | 7 - credible LRU baseline | COMPLETE | Build 699/699; CTest 51/51; sanitizers and golden gates; conserved metrics; same-harness cold/warm Stock, Patched-off, Full-resident-v2, and LRU-demand results |
-| 8 - decode-only EAMC eviction | NOT STARTED | Phases 0-7 must all pass first |
+| 8 - decode-only EAMC eviction | COMPLETE | Build 702/702; CTest 52/52; sanitizers; request lifecycle/math/replacement/victim tests; target prefill isolation and decode accumulation; Patched-off parity |
 | 9 - decode-only EAMC prefetch | NOT STARTED | Phase 8 must pass first |
 | 10 - optional SSD cold tier | NOT STARTED | Host DRAM path and Phase 9 gates must pass first |
 
@@ -783,6 +783,96 @@ The implementation and harness must preserve these invariants:
 The full commands, raw JSON, stderr metrics, hashes, sanitizer output, and
 derived gates are in `docs/benchmarks/moe-v2/phase7/`. The forbidden-path
 audit is empty. All Phase 7 gates pass, so Phase 8 may begin.
+
+## Phase 8 record
+
+### Scope and invariants
+
+Phase 8 starts from commit
+`8481dbb37d087eab3da5967482f6c7a247115ebd`. It adds decode-only EAMC-assisted
+victim selection after all Phase 0-7 gates passed.
+
+- One explicit semantic request owns one `L x E` decode token-count matrix
+  across every decode call. Prefill chunks never contribute to that matrix.
+- The initial implementation accepts batch-1 decode only and rejects an EAMC
+  decode observation with more than one token.
+- The partial current request is compared with historical complete decode
+  request matrices. Multiple neighbors are aggregated and each comparable row
+  is normalized exactly once.
+- Layer proximity is applied exactly once when EAMC scores are combined with
+  the current layer's eviction choice.
+- A full corpus replaces its history entry most similar to the completed new
+  request. It never uses FIFO replacement.
+- Prefill performs telemetry only: zero EAMC queries, corpus appends,
+  EAMC-driven evictions, prefetch tasks, and sidecar writes.
+- Phase 8 changes victim selection only. It contains no predictive prefetch
+  queue or task; that remains Phase 9.
+- Corpus/runtime state is model-device owned; active request state is context
+  owned. No process-global singleton or synchronous hot-path sidecar write is
+  permitted.
+
+The gate requires lifecycle, accumulation, cosine matching, multi-neighbor
+aggregation, row normalization, most-similar replacement, phase isolation,
+batch rejection, victim-selection, and explicit no-prefetch tests, plus fresh
+build, regression, sanitizer, target golden, and Patched-off parity evidence.
+
+### Implementation
+
+- `llama_moe_eamc_corpus` is owned by the loaded model and protected by its own
+  mutex. It has fixed matrix dimensions, entry capacity, neighbor count, and at
+  most one active semantic request for the initial supported topology.
+- `llama_moe_eamc_request` is context owned. Explicit begin/end/cancel APIs
+  preserve one decode `L x E` count matrix across all calls; only end inserts a
+  complete nonempty decode matrix into the in-memory corpus.
+- The dedicated MoE scheduler callback is context bound and passes request
+  state to the model-owned demand runtime only for an explicitly resolved
+  batch-1 decode call. Prefill passes a null request pointer before reaching
+  the runtime and therefore performs no EAMC operation.
+- A query computes cosine similarity between observed rows of the partial
+  current request and the same rows of complete historical requests. It keeps
+  positive-similarity neighbors, aggregates them once, normalizes each matrix
+  row once, then applies layer proximity once when extracting victim priority.
+- The LRU planner accepts an optional per-expert priority vector. It still
+  protects active/referenced slots and changes only which otherwise evictable
+  resident is selected. Empty priority retains the exact Phase 7 LRU order.
+- At full capacity, insertion replaces the historical matrix with maximum
+  cosine similarity to the new complete request. Request ID breaks an exact
+  similarity tie deterministically; arrival order is not the replacement
+  policy.
+- No sidecar path, persistence call, predictive task, or prefetch queue exists
+  in Phase 8. `prefetch_tasks` and `sidecar_writes` are explicit zero metrics.
+
+### Gate result
+
+- Fresh CUDA Release build: 702/702.
+- Dedicated MoE tests: 7/7; complete main regression: 52/52 in 1487.40 seconds.
+- ASan/UBSan: 5/5. Compute Sanitizer: zero errors and zero leaked bytes.
+- Unit/fault tests cover request begin/end/cancel, cross-context active-request
+  rejection, multi-call token-count accumulation, prefill isolation, batch>1
+  decode rejection, masked cosine, positive-neighbor aggregation, zero-similarity
+  rejection, per-row normalization, single layer-proximity application,
+  most-similar replacement, EAMC victim choice, and no-prefetch metrics.
+- On the target model, EAMC-prefill and LRU-demand logits are byte exact. Both
+  have max/mean/RMSE delta 0.383041263/0.0578490774/0.0732805576 versus
+  Patched-off, within the established thresholds.
+- The target prefill log reports zero EAMC observations, queries, appends,
+  victim selections, prefetch tasks, and sidecar writes.
+- A three-token completion produces two batch-1 decode calls over 40 MoE
+  layers: 80 observations and 80 queries accumulate into exactly one corpus
+  append at semantic request end. The first request has no historical neighbor,
+  so aggregation and EAMC victim counters correctly remain zero; deterministic
+  unit integration covers the populated-corpus victim path.
+- Patched-off is 5132.962 pp512 and 158.585 tg128, +0.231% and -0.284% versus
+  the same-commit Stock reference. The 2% disabled-path gate passes.
+- The final forbidden-path audit reports no generic eval callback, `n_ubatch`
+  assignment, per-layer full synchronization, SSD/fread path, predictive
+  prefetch construction, or process-global runtime.
+
+All commands, raw logs/JSON, logits, hashes, sanitizer output, source diff, and
+derived gates are in `docs/benchmarks/moe-v2/phase8/`. The initial corpus is
+memory-only and the completion integration intentionally rejects interactive
+multi-turn mode because request boundaries there are not yet explicit. Phase 9
+may begin; no Phase 9 code is included in this commit.
 
 ## Design corrections applied to the source documents
 

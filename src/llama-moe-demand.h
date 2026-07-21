@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "llama-moe-static.h"
+#include "llama.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,8 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+class llama_moe_eamc_request;
 
 enum class llama_moe_slot_state : uint8_t {
     empty,
@@ -126,7 +129,9 @@ class llama_moe_lru_slot_cache {
 public:
     llama_moe_lru_slot_cache(uint32_t n_expert, uint32_t n_slots);
 
-    llama_moe_slot_plan plan(const std::vector<int32_t> & logical_ids) const;
+    llama_moe_slot_plan plan(
+            const std::vector<int32_t> & logical_ids,
+            const std::vector<float> * victim_priorities = nullptr) const;
     llama_moe_slot_ticket commit(const llama_moe_slot_plan & plan, uint64_t ticket_id);
 
     bool complete(const llama_moe_slot_ticket & ticket);
@@ -210,6 +215,8 @@ public:
             ggml_tensor * physical_slots,
             int32_t wave_index,
             int32_t wave_count,
+            llama_moe_eamc_request * eamc_request,
+            llama_moe_activation_phase eamc_phase,
             std::string & error);
 
     bool finish(
@@ -239,6 +246,7 @@ private:
         std::array<std::optional<staged_wave>, 2> staged_waves;
         std::optional<llama_moe_wave_plan> wave_plan;
         std::vector<int32_t> logical_ids;
+        std::vector<float> eamc_victim_priorities;
 
         layer_state(uint32_t n_expert, uint32_t n_slots) :
             caches{llama_moe_lru_slot_cache(n_expert, n_slots), llama_moe_lru_slot_cache(n_expert, n_slots)} {}

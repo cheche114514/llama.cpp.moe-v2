@@ -1,0 +1,11 @@
+Generic eval callback additions:
+
+n_ubatch assignments:
+
+Added per-layer backend/device-wide synchronize:
+
+SSD or synchronous file read:
+
+Predictive prefetch construction:
+
+Mutable process-global runtime:

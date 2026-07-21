@@ -18,6 +18,8 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 class llama_moe_static_runtime;
+class llama_moe_eamc_corpus;
+class llama_moe_eamc_request;
 
 // available models
 enum llm_type {
@@ -663,6 +665,7 @@ struct llama_model {
     llm_moe_graph_config moe_graph_config(int il) const;
     bool moe_static_slots_enabled() const;
     bool moe_demand_slots_enabled() const;
+    llama_moe_eamc_corpus * moe_eamc_corpus() const;
     ggml_status moe_demand_prepare(
             ggml_backend_t ids_backend,
             ggml_backend_t compute_backend,
@@ -673,7 +676,9 @@ struct llama_model {
             ggml_tensor * route_presence,
             ggml_tensor * physical_slots,
             int32_t wave_index,
-            int32_t wave_count) const;
+            int32_t wave_count,
+            llama_moe_eamc_request * eamc_request,
+            llama_moe_activation_phase eamc_phase) const;
     ggml_status moe_demand_finish(
             ggml_backend_t compute_backend,
             ggml_tensor * page_table,

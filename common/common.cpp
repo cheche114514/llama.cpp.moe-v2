@@ -1570,6 +1570,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_static_slots_path = params.moe_static_slots_path.empty() ? nullptr : params.moe_static_slots_path.c_str();
     mparams.moe_demand_slots_path = params.moe_demand_slots_path.empty() ? nullptr : params.moe_demand_slots_path.c_str();
     mparams.moe_slots_per_layer = params.moe_slots_per_layer;
+    mparams.moe_eamc_eviction = params.moe_eamc_eviction;
+    mparams.moe_eamc_capacity = params.moe_eamc_capacity;
+    mparams.moe_eamc_neighbors = params.moe_eamc_neighbors;
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -1684,6 +1687,26 @@ bool common_moe_activation_trace_write(llama_context * ctx, const std::string & 
     }
     output << root.dump(2) << '\n';
     return (bool) output;
+}
+
+bool common_moe_eamc_metrics_log(llama_context * ctx) {
+    llama_moe_eamc_metrics metrics = {};
+    if (llama_moe_eamc_get_metrics(ctx, &metrics) != 0) {
+        return false;
+    }
+    LOG_INF("decode EAMC metrics: observations=%" PRIu64 " queries=%" PRIu64
+        " aggregations=%" PRIu64 " row_normalizations=%" PRIu64
+        " proximity_applications=%" PRIu64 " appends=%" PRIu64
+        " similar_replacements=%" PRIu64 " victim_selections=%" PRIu64
+        " batch_rejections=%" PRIu64 " prefetch_tasks=%" PRIu64
+        " sidecar_writes=%" PRIu64 " corpus_size=%u corpus_capacity=%u\n",
+        metrics.decode_observations, metrics.corpus_queries,
+        metrics.neighbor_aggregations, metrics.row_normalizations,
+        metrics.layer_proximity_applications, metrics.corpus_appends,
+        metrics.similar_replacements, metrics.victim_selections,
+        metrics.batch_rejections, metrics.prefetch_tasks,
+        metrics.sidecar_writes, metrics.corpus_size, metrics.corpus_capacity);
+    return true;
 }
 
 struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params) {

@@ -428,15 +428,17 @@ rEAM_decode[l,e] = sum over all decode iterations t of iEAM_t[l,e]
 Prefill counts never contribute to `rEAM_decode`. The decode request appends one
 complete `rEAM_decode` to the decode EAMC only at semantic request end.
 
-At a router boundary, the progressively observed current `iEAM_t` is matched
+At a router boundary, the progressively observed current request EAM is matched
 against historical complete decode `rEAM` entries using only comparable rows.
 One query produces the future-layer probability data used until newer evidence
 arrives. Victim scoring must not repeat the corpus search.
 
 ## Decode EAMC
 
-The decode EAMC has a fixed entry and byte capacity. Each entry stores token
-counts, a cached norm, schema information, and the model fingerprint.
+The Phase 8 decode EAMC is an in-memory, model-owned corpus with fixed entry and
+therefore fixed byte capacity. Each entry stores a request ID, token counts,
+and a cached norm. Matrix dimensions and model binding belong to the enclosing
+corpus/model owner; there is no Phase 8 sidecar schema to duplicate them into.
 
 When the collection is full, a completed new request replaces the existing
 entry with the smallest cosine distance to the new request. This retains recent
@@ -453,12 +455,46 @@ Prediction uses multiple valid neighbors:
 5. Apply layer proximity exactly once in that priority conversion.
 6. Submit bounded future-layer prefetch tasks.
 
+Phase 8 implements steps 1-5 only for decode eviction. Step 6 is the Phase 9
+gate. Similarity is evaluated only over rows already observed in the current
+partial request. Zero-similarity entries are not neighbors. Positive neighbors
+are similarity weighted, every output row is normalized in one pass, and
+layer proximity is applied once when the probability row becomes an eviction
+priority. The current layer has proximity one; Phase 9 will use nontrivial
+distances for future-layer task priority.
+
+The LRU planner chooses the lowest predicted-use priority among slots that are
+already legal victims, with ordinary recency as its deterministic tie-breaker.
+EAMC cannot evict referenced, pending, protected, or otherwise ineligible
+slots, and it does not change the exact router-required expert set.
+
 EAMC-only means EAMC influences decode eviction but creates no prefetch tasks.
 EAMC+prefetch is valid only when future-layer tasks enter the transfer queue and
 their precision, recall, coverage, lateness, and wasted bytes are measured.
 
-Sidecar checkpoints occur in a background or explicit safe point. No token or
-router boundary performs synchronous sidecar persistence.
+Phase 8 has no sidecar implementation. Any later checkpoint must occur in a
+background worker or explicit safe point; no token or router boundary may
+perform synchronous sidecar persistence.
+
+### Phase 8 request lifecycle
+
+The public begin/end/cancel operations make semantic ownership explicit:
+
+```text
+begin request
+  -> zero context-owned decode rEAM
+  -> process zero or more prefill chunks (EAMC pointer is null)
+  -> process batch-1 decode calls and accumulate exact top-k counts
+  -> end: append one complete nonempty rEAM at a safe point
+     or cancel: discard it without corpus mutation
+```
+
+The model-owned corpus admits one active request in the first supported
+topology, including across multiple contexts. AUTO phase is available to API
+users, but the completion integration explicitly marks prompt chunks as
+prefill and generated-token calls as decode so a one-token final prompt chunk
+cannot be misclassified. Interactive multi-turn completion is rejected until
+it has equally explicit per-turn request boundaries.
 
 ## Phase dependency
 

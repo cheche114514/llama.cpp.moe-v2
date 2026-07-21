@@ -521,6 +521,9 @@ struct common_params {
     std::string moe_static_slots_path; // optional Phase 3 full-resident static expert store                // NOLINT
     std::string moe_demand_slots_path; // optional Phase 4 bounded LRU demand expert store                  // NOLINT
     uint32_t    moe_slots_per_layer = 0; // physical expert slots per layer in Phase 4                      // NOLINT
+    bool        moe_eamc_eviction = false; // Phase 8 batch-1 decode EAMC victim selection                  // NOLINT
+    uint32_t    moe_eamc_capacity = 64; // maximum complete decode request EAMs                            // NOLINT
+    uint32_t    moe_eamc_neighbors = 4; // neighbors aggregated for one decode EAMC query                   // NOLINT
     std::vector<std::string> tensor_filter; // filter tensor names for debug output (regex)                 // NOLINT
 
     std::vector<std::string> in_files;   // all input files
@@ -912,6 +915,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 struct llama_model_params     common_model_params_to_llama  (      common_params & params);
 struct llama_context_params   common_context_params_to_llama(const common_params & params);
 bool                          common_moe_activation_trace_write(llama_context * ctx, const std::string & path);
+bool                          common_moe_eamc_metrics_log(llama_context * ctx);
 struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const common_cpu_params & params);
 
 // clear LoRA adapters from context, then apply new list of adapters

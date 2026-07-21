@@ -198,6 +198,12 @@ static bool run(llama_context * ctx, const common_params & params) {
         llama_moe_activation_trace_reset(ctx);
         llama_moe_activation_trace_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_PREFILL);
     }
+    if (params.moe_eamc_eviction &&
+            (llama_moe_eamc_request_begin(ctx) != 0 ||
+             llama_moe_eamc_set_phase(ctx, LLAMA_MOE_ACTIVATION_PHASE_PREFILL) != 0)) {
+        LOG_ERR("%s : failed to begin decode EAMC request\n", __func__);
+        return false;
+    }
 
     if (llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size()))) {
         LOG_ERR("%s : failed to eval\n", __func__);
@@ -221,6 +227,14 @@ static bool run(llama_context * ctx, const common_params & params) {
             !common_moe_activation_trace_write(ctx, params.moe_activation_trace_path)) {
         LOG_ERR("%s : failed to save MoE activation trace to %s\n",
             __func__, params.moe_activation_trace_path.c_str());
+        return false;
+    }
+    if (params.moe_eamc_eviction && llama_moe_eamc_request_end(ctx) != 0) {
+        LOG_ERR("%s : failed to end decode EAMC request\n", __func__);
+        return false;
+    }
+    if (params.moe_eamc_eviction && !common_moe_eamc_metrics_log(ctx)) {
+        LOG_ERR("%s : failed to read decode EAMC metrics\n", __func__);
         return false;
     }
 

@@ -8,6 +8,7 @@
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 #include "llama-moe-demand.h"
+#include "llama-moe-eamc.h"
 #include "llama-moe-static.h"
 
 #include "llama-kv-cache.h"
@@ -1024,6 +1025,7 @@ struct llama_model::impl {
     std::string moe_demand_slots_path_owned;
     std::unique_ptr<llama_moe_static_runtime> moe_static;
     std::unique_ptr<llama_moe_demand_runtime> moe_demand;
+    std::unique_ptr<llama_moe_eamc_corpus> moe_eamc;
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -1045,6 +1047,20 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    if (pimpl->moe_eamc) {
+        const auto metrics = pimpl->moe_eamc->metrics();
+        LLAMA_LOG_INFO("%s: decode EAMC metrics: observations=%" PRIu64 " queries=%" PRIu64
+            " aggregations=%" PRIu64 " row_normalizations=%" PRIu64
+            " proximity_applications=%" PRIu64 " appends=%" PRIu64
+            " similar_replacements=%" PRIu64 " victim_selections=%" PRIu64
+            " batch_rejections=%" PRIu64 " prefetch_tasks=%" PRIu64
+            " sidecar_writes=%" PRIu64 "\n",
+            __func__, metrics.decode_observations, metrics.corpus_queries,
+            metrics.neighbor_aggregations, metrics.row_normalizations,
+            metrics.layer_proximity_applications, metrics.corpus_appends,
+            metrics.similar_replacements, metrics.victim_selections,
+            metrics.batch_rejections, metrics.prefetch_tasks, metrics.sidecar_writes);
+    }
     if (pimpl->moe_demand) {
         const auto metrics = pimpl->moe_demand->metrics();
         LLAMA_LOG_INFO("%s: demand MoE metrics: boundaries=%" PRIu64 " ids=%" PRIu64
@@ -1727,6 +1743,13 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
     if (demand_slots && params.moe_slots_per_layer == 0) {
         throw std::runtime_error("demand MoE slots require a non-zero slots-per-layer value");
     }
+    if (params.moe_eamc_eviction && !demand_slots) {
+        throw std::runtime_error("decode EAMC eviction requires demand MoE slots");
+    }
+    if (params.moe_eamc_eviction && (params.moe_eamc_capacity < 2 ||
+            params.moe_eamc_neighbors < 2 || params.moe_eamc_neighbors > params.moe_eamc_capacity)) {
+        throw std::runtime_error("invalid decode EAMC capacity or neighbor count");
+    }
     if (arch != LLM_ARCH_QWEN35MOE) {
         throw std::runtime_error("MoE slots currently support qwen35moe only");
     }
@@ -1790,6 +1813,11 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
             device,
             buft,
             sources);
+        if (params.moe_eamc_eviction) {
+            pimpl->moe_eamc = std::make_unique<llama_moe_eamc_corpus>(
+                hparams.n_layer(), hparams.n_expert,
+                params.moe_eamc_capacity, params.moe_eamc_neighbors);
+        }
     }
 
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
@@ -2204,6 +2232,10 @@ bool llama_model::moe_demand_slots_enabled() const {
     return pimpl->moe_demand != nullptr;
 }
 
+llama_moe_eamc_corpus * llama_model::moe_eamc_corpus() const {
+    return pimpl->moe_eamc.get();
+}
+
 ggml_status llama_model::moe_demand_prepare(
         ggml_backend_t ids_backend,
         ggml_backend_t compute_backend,
@@ -2214,14 +2246,17 @@ ggml_status llama_model::moe_demand_prepare(
         ggml_tensor * route_presence,
         ggml_tensor * physical_slots,
         int32_t wave_index,
-        int32_t wave_count) const {
+        int32_t wave_count,
+        llama_moe_eamc_request * eamc_request,
+        llama_moe_activation_phase eamc_phase) const {
     if (!pimpl->moe_demand) {
         return GGML_STATUS_FAILED;
     }
     std::string error;
     if (!pimpl->moe_demand->prepare(
             ids_backend, compute_backend, page_table, logical_ids,
-            route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count, error)) {
+            route_indices, token_indices, route_presence, physical_slots, wave_index, wave_count,
+            eamc_request, eamc_phase, error)) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, error.c_str());
         return GGML_STATUS_FAILED;
     }
@@ -2571,6 +2606,8 @@ llama_model_params llama_model_default_params() {
         /*.moe_static_slots_path       =*/ nullptr,
         /*.moe_demand_slots_path       =*/ nullptr,
         /*.moe_slots_per_layer         =*/ 0,
+        /*.moe_eamc_capacity           =*/ 64,
+        /*.moe_eamc_neighbors          =*/ 4,
         /*.vocab_only                  =*/ false,
         /*.use_mmap                    =*/ true,
         /*.use_direct_io               =*/ false,
@@ -2579,6 +2616,7 @@ llama_model_params llama_model_default_params() {
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
+        /*.moe_eamc_eviction           =*/ false,
     };
 
     return result;

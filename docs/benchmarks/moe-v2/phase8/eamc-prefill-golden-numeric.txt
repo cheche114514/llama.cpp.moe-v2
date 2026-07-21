@@ -1,0 +1,1 @@
+n=248320 max_abs=0.383041263 mean_abs=0.0578490774 rmse=0.0732805576 thresholds=max_abs<=0.5,mean_abs<=0.1,rmse<=0.12
