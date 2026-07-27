@@ -1,0 +1,9 @@
+scope: shared-cache implementation and target benchmark source
+generic eval callback page-fault path: absent
+n_ubatch=1 slot workaround: absent; target runtime n_ubatch=512
+backend/device-wide synchronize in demand path: absent; only scoped event synchronize/wait calls
+SSD/fread demand path: absent; HostRamStore is the only inference backing store
+process-global runtime singleton: absent; runtime remains model/device scoped
+formal LRU metric conservation: PASS
+target output token parity: PASS
+10 GiB target-process VRAM gate: PASS (9920 MiB)

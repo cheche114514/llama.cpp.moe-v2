@@ -1,0 +1,3 @@
+bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3
+bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3
+bench-results/20260721T235621+0800-eamc-prefetch-vram10g-s32-ec4666m-ecap64-k4-pl4-pq64-pp1024-tg256-r3

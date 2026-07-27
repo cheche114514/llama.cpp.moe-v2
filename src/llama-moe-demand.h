@@ -98,6 +98,7 @@ public:
     llama_moe_bank_ticket begin(uint32_t layer, uint32_t bank, int32_t wave);
     bool mark_transfer_ready(const llama_moe_bank_ticket & ticket);
     bool mark_compute_queued(const llama_moe_bank_ticket & ticket);
+    bool retire(const llama_moe_bank_ticket & ticket);
     bool cancel(const llama_moe_bank_ticket & ticket);
 
     bool has_compute_ticket(uint32_t bank) const;
@@ -126,8 +127,7 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
         const llama_moe_wave_plan & plan,
         const std::vector<int32_t> & page_table,
         uint32_t n_expert_used,
-        uint32_t n_slots,
-        uint32_t bank,
+        uint32_t n_physical_slots,
         uint32_t wave_index);
 
 class llama_moe_lru_slot_cache {
@@ -143,6 +143,7 @@ public:
 
     bool complete(const llama_moe_slot_ticket & ticket);
     bool release(const llama_moe_slot_ticket & ticket);
+    bool abort(const llama_moe_slot_ticket & ticket);
     bool complete_prefetch(const llama_moe_prefetch_slot_ticket & ticket);
     bool cancel_prefetch(const llama_moe_prefetch_slot_ticket & ticket);
 
@@ -243,6 +244,7 @@ public:
     uint32_t n_layer() const;
     uint32_t n_expert() const;
     uint32_t n_slots() const;
+    uint32_t n_cache_slots() const;
     size_t host_bytes() const;
     size_t gpu_bytes() const;
 
@@ -253,15 +255,21 @@ private:
             llama_moe_slot_plan plan;
         };
 
-        std::array<llama_moe_lru_slot_cache, 2> caches;
-        std::array<std::optional<llama_moe_slot_ticket>, 2> pending_tickets;
+        struct pending_wave {
+            llama_moe_slot_ticket slot_ticket;
+            uint64_t pipeline_generation = 0;
+            int32_t wave = -1;
+        };
+
+        llama_moe_lru_slot_cache cache;
+        std::array<std::optional<pending_wave>, 2> pending_waves;
         std::array<std::optional<staged_wave>, 2> staged_waves;
         std::optional<llama_moe_wave_plan> wave_plan;
         std::vector<int32_t> logical_ids;
         std::vector<float> eamc_victim_priorities;
 
-        layer_state(uint32_t n_expert, uint32_t n_slots) :
-            caches{llama_moe_lru_slot_cache(n_expert, n_slots), llama_moe_lru_slot_cache(n_expert, n_slots)} {}
+        layer_state(uint32_t n_expert, uint32_t n_cache_slots) :
+            cache(n_expert, n_cache_slots) {}
     };
 
     struct layer_bank {
@@ -290,7 +298,6 @@ private:
             uint32_t layer,
             uint32_t expert,
             uint32_t slot,
-            uint32_t bank,
             llama_moe_expert_kind kind,
             uint8_t * staging,
             size_t staging_size,
@@ -301,7 +308,9 @@ private:
     void ensure_route_staging(uint32_t bank, size_t route_capacity);
     void ensure_transfer_staging(uint32_t bank, size_t size);
     void ensure_prefetch_staging(size_t size);
-    void release_pending(layer_state & state, uint32_t bank);
+    void release_pending(const llama_moe_bank_ticket & pipeline_ticket);
+    void abort_pending(const llama_moe_bank_ticket & pipeline_ticket);
+    void retire_pipeline_bank(uint32_t bank);
     void reconcile_prefetch(
             uint32_t current_layer,
             const std::vector<int32_t> & logical_ids,
@@ -339,6 +348,7 @@ private:
     uint32_t n_expert_ = 0;
     uint32_t n_expert_used_ = 0;
     uint32_t n_slots_ = 0;
+    uint32_t n_cache_slots_ = 0;
     bool prefetch_enabled_ = false;
     uint64_t next_ticket_id_ = 1;
     std::unique_ptr<llama_moe_prefetch_queue> prefetch_queue_;

@@ -261,7 +261,7 @@ Those capabilities remain behind Phases 5, 6, 8, 9, and 10 respectively.
 | Wave metadata | `ggml/include/ggml.h`, `ggml/src/ggml.c` | Carries wave index/count plus route, token, presence, and physical-slot controls on the dedicated boundary |
 | Scheduler publication | `ggml/src/ggml-backend.cpp` | Publishes graph-local control tensors after the router split and before the corresponding expert split |
 | Wave planner/packer | `src/llama-moe-demand.{h,cpp}` | Deterministic first-seen expert waves and token-packed top-k maps with distinct safe IDs |
-| Double slot banks | `src/llama-moe-demand.cpp` | Two model/device-owned banks with independent LRU, generations, refcounts, tickets, and page tables |
+| Wave transfer pipelines | `src/llama-moe-demand.cpp` | Two model/device-owned staging/event pipelines over one shared per-layer LRU and global physical-ID page table |
 | Gather/compute/scatter | `src/llama-graph.cpp` | Gathers active tokens, reuses upstream `MUL_MAT_ID` FFNs, scatters to original routes, and preserves ordered aggregation |
 | Single-wave fast path | `src/llama-graph.cpp` | Reuses the Phase 4 direct page-table graph when the route-count upper bound fits one bank |
 | Planner and CUDA tests | `tests/test-moe-{demand,scheduler,static-slots}.cpp` | Route conservation, distinct padding IDs, callback publication, failure propagation, quantized banks, and scatter-add |
@@ -278,13 +278,25 @@ The target gate verifies each layer-0 wave and a total normalized weight sum of
 | --- | --- | --- |
 | Scheduler stages | `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend.cpp` | Invokes the MoE callback before submission and again after success/failure so the runtime can fence compute completion |
 | Transfer ownership | `src/llama-moe-demand.{h,cpp}` | Owns a second backend instance for the same model device; disabled mode constructs none |
-| Pinned staging | `src/llama-moe-demand.cpp` | Copies ordinary HostRamStore slices into per-bank pinned buffers bounded by one layer bank's slot capacity |
+| Pinned staging | `src/llama-moe-demand.cpp` | Copies ordinary HostRamStore slices into per-pipeline pinned buffers bounded by one Prefill wave's capacity |
 | Transfer-ready dependency | `src/llama-moe-demand.cpp` | Records after expert and route-control H2D; the compute backend waits only on the selected bank event |
-| Compute-done dependency | `src/llama-moe-demand.cpp` | Records after expert split submission; the transfer backend waits before overwriting a reused bank |
+| Compute-done dependency | `src/llama-moe-demand.cpp` | Records after expert split submission; the transfer backend waits before reusing a pipeline and only then releases its shared-cache ticket |
 | Exact wave lookahead | `src/llama-moe-demand.cpp` | After exact current-layer router IDs are available, enqueues the next known wave into the other bank; this is deterministic double buffering, not predictive prefetch |
 | Generation state machine | `src/llama-moe-demand.{h,cpp}`, `tests/test-moe-demand.cpp` | Rejects stale, duplicated, canceled, missing, and out-of-order transfer/compute tickets |
 | Scheduler tests | `tests/test-moe-scheduler.cpp` | Verifies prepare/post-submit order on CPU and CUDA and prevents failed prepare from publishing completion |
 | Device timeline | `scripts/moe-v2/phase6-timeline*.sh` | Captures Nsight CUDA memcpy/kernel intervals and derives overlap from device timestamps |
+
+### Unified per-layer cache correction
+
+The original Phase 5-9 implementation used two independent LRUs of
+`slots_per_prefill_wave` entries. The current runtime keeps the same two
+transfer pipelines and GPU allocation, but gives every layer one shared LRU
+with `min(2 * slots_per_prefill_wave, n_expert)` entries. Page tables and
+packed routes publish global physical IDs. Pipeline tickets retain cache
+references until the matching compute-done event has been queued as a
+transfer-stream dependency; retirement uses the ticket's owning layer rather
+than the next layer being prepared. This preserves Prefill double buffering
+and lets Decode use all allocated slots without a device-wide synchronize.
 
 Graph-local controls remain output-retained leaves. Phase 6 publishes them
 asynchronously from the same transfer stream as expert payloads, then includes

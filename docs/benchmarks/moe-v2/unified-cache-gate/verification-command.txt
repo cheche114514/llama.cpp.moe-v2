@@ -1,0 +1,2 @@
+sg docker -c 'docker exec -w /workspace llama-moe-v2-dev ctest --test-dir build-phase9-gate --output-on-failure -R "test-moe-(telemetry|store|static|static-slots|demand|eamc|scheduler)" -j 1'
+sg docker -c 'docker exec -w /workspace llama-moe-v2-dev bash -lc "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ctest --test-dir build-phase9-sanitize-final --output-on-failure -R \"test-moe-(demand|eamc|scheduler|static-slots)\" -j 1"'

@@ -1,0 +1,1112 @@
+diff --git a/docs/architecture.md b/docs/architecture.md
+index b98a9e71e..18c5b1ae6 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -191,7 +191,7 @@ Phase 4 replaces the immutable all-expert allocation with a configured number
+ of complete expert-group slots per layer. Each model-owned layer state contains
+ a deterministic LRU cache, logical-to-physical page table, monotonically
+ increasing cache version, per-slot generation/refcount/state, and at most one
+-pending compute ticket. Planning is transactional: allocation and eviction are
++pending compute ticket per transfer pipeline. Planning is transactional: allocation and eviction are
+ computed on copies, H2D is enqueued, the page table is enqueued after the
+ payload, and only then is the new state committed.
+ 
+@@ -205,12 +205,12 @@ router IDs ready
+   -> execute page-table GET_ROWS and expert segment
+ ```
+ 
+-The router event for the next use of a layer proves that its earlier expert
+-segment has completed before the earlier ticket is completed and released.
+-Only a matching `(slot, generation)` reference can be completed or released;
+-referenced and H2D-pending slots are not eviction candidates. Uploads and the
+-page-table update share the concrete compute backend stream, so publication is
+-ordered after every required payload without a backend/device-wide barrier.
++The compute-done event for a transfer pipeline is inserted as a dependency on
++the transfer stream before that pipeline's cache ticket is released. Only a
++matching `(slot, generation)` reference can be completed or released;
++referenced and H2D-pending slots are not eviction candidates. Required payload
++and page-table uploads share the transfer stream, so publication remains
++ordered without a backend/device-wide barrier.
+ 
+ Phase 4 intentionally fails when one router boundary has more unique active
+ experts than configured slots. It does not split the micro-batch or reduce
+@@ -314,10 +314,12 @@ safe slot but are multiplied by exact zero before scatter. Empty graph waves
+ use the same safe-ID rule and contribute zero. A single-wave graph bypasses
+ packing and uses the Phase 4 page-table path.
+ 
+-The two slot banks are model/device scoped. Expert storage uses global physical
+-IDs across the two banks, while each bank has independent cache generations,
+-refcounts, LRU state, and page table. Phase 6 moves expert and route-control
+-H2D to a second backend instance for the same device. Graph-local route control
++The two transfer pipelines are model/device scoped. Expert storage uses one
++shared per-layer LRU and one global physical-ID page table spanning the whole
++GPU allocation. The pipeline bank selects only staging buffers, route-control
++buffers, and event tickets; it does not select a cache address space. Phase 6
++moves expert and route-control H2D to a second backend instance for the same
++device. Graph-local route control
+ tensors remain output-retained leaves; marking them as application inputs
+ creates scheduler copies and can publish the mask to a tensor the expert split
+ does not read.
+@@ -334,17 +336,20 @@ Stale speculative tasks can be canceled before starting or deprioritized after
+ new router evidence. Demand waits only for its required tickets. A layer never
+ uses a full backend or device synchronization as its dependency mechanism.
+ 
+-Phase 6 uses two event directions per physical bank. `transfer-ready` is
++Phase 6 uses two event directions per transfer pipeline. `transfer-ready` is
+ recorded after expert, page-table, presence, and route-control H2D on the
+ transfer stream; the compute stream waits on only that bank event. After the
+ expert split is submitted, `compute-done` is recorded on the compute stream;
+-the transfer stream waits on it before reusing the bank. A generation ticket
+-requires `transfer-pending -> transfer-ready -> compute-queued`; stale,
+-duplicated, missing, or canceled transitions cannot publish a reusable bank.
++the transfer stream waits on it before reusing the pipeline. The associated
++cache ticket is released only after that wait is enqueued, so a shared-cache
++slot cannot be overwritten while either pipeline still reads it. A generation
++ticket requires `transfer-pending -> transfer-ready -> compute-queued -> idle`;
++stale, duplicated, missing, or canceled transitions cannot publish a reusable
++pipeline.
+ 
+ HostRamStore stays ordinary DRAM. Expert payloads are copied into dynamically
+-sized but slot-capacity-bounded pinned staging for the selected bank. The host
+-waits only for that bank's old transfer-ready event before overwriting its
++sized but wave-capacity-bounded pinned staging for the selected pipeline. The
++host waits only for that pipeline's old transfer-ready event before overwriting its
+ staging source. This wait does not wait for expert compute: the transfer stream
+ separately carries the compute-done dependency. Once the current layer's exact
+ router result is known, submitting one wave may enqueue the exact next wave's
+@@ -352,6 +357,17 @@ expert H2D into the other bank. This deterministic intra-layer lookahead is
+ part of the wave pipeline; it does not predict experts and is not EAMC or the
+ future multi-layer prefetch queue introduced only in Phase 9.
+ 
++### Unified per-layer cache correction
++
++The GPU allocation remains `2 * slots_per_prefill_wave` physical expert slots
++per layer, but the cache directory spans that entire allocation. A wave still
++uses at most `slots_per_prefill_wave` distinct experts, while decode batch 1
++can use every physical ID in the shared cache. Two wave tickets may reference
++different halves simultaneously. Before any transfer pipeline is reused, its
++compute-done event is inserted on the transfer stream and its ticket is retired
++through the recorded owning layer. This makes shared-slot eviction safe without
++a backend-wide synchronization.
++
+ ### Metrics
+ 
+ Default metrics are bounded counters and accumulated durations. Detailed event
+diff --git a/docs/integration-map.md b/docs/integration-map.md
+index 724931706..3f8019630 100644
+--- a/docs/integration-map.md
++++ b/docs/integration-map.md
+@@ -261,7 +261,7 @@ Those capabilities remain behind Phases 5, 6, 8, 9, and 10 respectively.
+ | Wave metadata | `ggml/include/ggml.h`, `ggml/src/ggml.c` | Carries wave index/count plus route, token, presence, and physical-slot controls on the dedicated boundary |
+ | Scheduler publication | `ggml/src/ggml-backend.cpp` | Publishes graph-local control tensors after the router split and before the corresponding expert split |
+ | Wave planner/packer | `src/llama-moe-demand.{h,cpp}` | Deterministic first-seen expert waves and token-packed top-k maps with distinct safe IDs |
+-| Double slot banks | `src/llama-moe-demand.cpp` | Two model/device-owned banks with independent LRU, generations, refcounts, tickets, and page tables |
++| Wave transfer pipelines | `src/llama-moe-demand.cpp` | Two model/device-owned staging/event pipelines over one shared per-layer LRU and global physical-ID page table |
+ | Gather/compute/scatter | `src/llama-graph.cpp` | Gathers active tokens, reuses upstream `MUL_MAT_ID` FFNs, scatters to original routes, and preserves ordered aggregation |
+ | Single-wave fast path | `src/llama-graph.cpp` | Reuses the Phase 4 direct page-table graph when the route-count upper bound fits one bank |
+ | Planner and CUDA tests | `tests/test-moe-{demand,scheduler,static-slots}.cpp` | Route conservation, distinct padding IDs, callback publication, failure propagation, quantized banks, and scatter-add |
+@@ -278,14 +278,26 @@ The target gate verifies each layer-0 wave and a total normalized weight sum of
+ | --- | --- | --- |
+ | Scheduler stages | `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend.cpp` | Invokes the MoE callback before submission and again after success/failure so the runtime can fence compute completion |
+ | Transfer ownership | `src/llama-moe-demand.{h,cpp}` | Owns a second backend instance for the same model device; disabled mode constructs none |
+-| Pinned staging | `src/llama-moe-demand.cpp` | Copies ordinary HostRamStore slices into per-bank pinned buffers bounded by one layer bank's slot capacity |
++| Pinned staging | `src/llama-moe-demand.cpp` | Copies ordinary HostRamStore slices into per-pipeline pinned buffers bounded by one Prefill wave's capacity |
+ | Transfer-ready dependency | `src/llama-moe-demand.cpp` | Records after expert and route-control H2D; the compute backend waits only on the selected bank event |
+-| Compute-done dependency | `src/llama-moe-demand.cpp` | Records after expert split submission; the transfer backend waits before overwriting a reused bank |
++| Compute-done dependency | `src/llama-moe-demand.cpp` | Records after expert split submission; the transfer backend waits before reusing a pipeline and only then releases its shared-cache ticket |
+ | Exact wave lookahead | `src/llama-moe-demand.cpp` | After exact current-layer router IDs are available, enqueues the next known wave into the other bank; this is deterministic double buffering, not predictive prefetch |
+ | Generation state machine | `src/llama-moe-demand.{h,cpp}`, `tests/test-moe-demand.cpp` | Rejects stale, duplicated, canceled, missing, and out-of-order transfer/compute tickets |
+ | Scheduler tests | `tests/test-moe-scheduler.cpp` | Verifies prepare/post-submit order on CPU and CUDA and prevents failed prepare from publishing completion |
+ | Device timeline | `scripts/moe-v2/phase6-timeline*.sh` | Captures Nsight CUDA memcpy/kernel intervals and derives overlap from device timestamps |
+ 
++### Unified per-layer cache correction
++
++The original Phase 5-9 implementation used two independent LRUs of
++`slots_per_prefill_wave` entries. The current runtime keeps the same two
++transfer pipelines and GPU allocation, but gives every layer one shared LRU
++with `min(2 * slots_per_prefill_wave, n_expert)` entries. Page tables and
++packed routes publish global physical IDs. Pipeline tickets retain cache
++references until the matching compute-done event has been queued as a
++transfer-stream dependency; retirement uses the ticket's owning layer rather
++than the next layer being prepared. This preserves Prefill double buffering
++and lets Decode use all allocated slots without a device-wide synchronize.
++
+ Graph-local controls remain output-retained leaves. Phase 6 publishes them
+ asynchronously from the same transfer stream as expert payloads, then includes
+ them in the bank's transfer-ready dependency. The router ID D2H event is waited
+diff --git a/docs/v2-progress.md b/docs/v2-progress.md
+index 63c9ac38f..135bf7d7d 100644
+--- a/docs/v2-progress.md
++++ b/docs/v2-progress.md
+@@ -989,3 +989,156 @@ require all of these prefill counters to remain zero:
+ - EAMC prefetch tasks
+ - EAMC corpus appends
+ - synchronous EAMC sidecar writes
++
++## Post-Phase 9 formal s32 evaluation
++
++Status: IN PROGRESS.
++
++This evaluation does not change the Phase 9 runtime policy. It adds a
++reproducible, configurable, same-process request harness for the bounded-memory
++comparison requested by the user:
++
++- Model: `Qwen3.6-35B-A3B-UD-Q4_K_M`.
++- Modes: LRU-demand, decode EAMC-only, and decode EAMC+prefetch.
++- Capacity: 32 expert slots per layer per bank, with a 10 GiB process peak
++  gate and a 9 GiB preferred stability ceiling.
++- Corpus: eight semantic categories, twelve requests per category. The first
++  eight requests per category form a 64-request history stage; the remaining
++  four form a 32-request measured stage.
++- Each request presents exactly 1024 model input tokens and performs 256
++  batch-1 decode steps. Context is 2048, `n_batch=2048`, and
++  `n_ubatch=512`; slot pressure must not alter the requested micro-batch.
++- Greedy sampling is deterministic and records seed 42. Each mode runs three
++  independent repetitions, recreating model, context, LRU state, and EAMC
++  corpus for every repetition.
++- Prefill remains outside EAMC in both enabled modes. The same prompt stream,
++  order, and output-length contract is used in all three modes.
++- Result directories use their actual `Asia/Shanghai` start time with an
++  explicit `+0800` offset and are written only below `bench-results/`.
++
++No performance result is recorded as complete until the configurable runner,
++corpus validation, output parity, per-process VRAM sampling, raw checksums, and
++three per-mode `summary.txt` files have passed.
++
++## Post-Phase 9 formal s48 LRU evaluation
++
++Status: COMPLETE FOR ONE REPETITION at the user's explicit stop point.
++
++The original command requested three independent repetitions. After `run-1`
++completed all 96 requests, the user asked to stop without starting `run-2`.
++The result is therefore a valid single-run measurement with 64 history and 32
++measured requests, not a three-run variance result.
++
++- Beijing start time: `2026-07-22 11:04:55 +0800`.
++- Configuration: LRU demand, 48 slots per layer per bank, two banks,
++  `pp1024`, `tg256`, `n_ctx=2048`, `n_batch=2048`, `n_ubatch=512`, greedy,
++  seed 42, and batch-1 decode.
++- Expert GPU slots consume 6998.41 MiB. Peak target-process VRAM is 9920 MiB,
++  so the 10 GiB gate passes with 320 MiB remaining.
++- The formal runner filters raw-API DEBUG messages. `run-1/stderr.log` contains
++  285 lines instead of the previous million-line CUDA graph reuse stream.
++- Request-scoped runtime deltas separate prefill and decode cache accounting.
++  All 96 request rows conserve `required = hits + misses`; aggregate runtime
++  conservation passes with zero capacity, stale-ticket, transfer, or compute
++  failures and zero early EOG requests.
++- Measured prefill is 84.113 tok/s, 11.889 ms/token, with a 14.0% cache hit
++  rate. Mean TTFT is 12195.0 ms.
++- Measured decode is 30.701 tok/s, 32.572 ms/token wall time, and 32.505 ms
++  mean TPOT with a 73.2% cache hit rate.
++- Prefill/decode demand H2D is 731.52/1251.29 GiB across the 32 measured
++  requests. Host DRAM remains the demand backing store; no inference-time SSD
++  demand path is enabled.
++- Process DRAM high-water is 39.23 GiB, including the mapped model and
++  HostRamStore. This is reported separately from the 9.69 GiB GPU peak.
++
++The v1-style human summary, structured JSON, per-request rows, commands,
++source and data hashes, GPU samples, and full logs are in
++`bench-results/20260722T110455+0800-lru-vram10g-s48-ec6998m-pp1024-tg256-r1/`.
++Because both the slot count and DEBUG logging behavior differ from the earlier
++s32 run, this single run does not isolate the speedup attributable to slots
++alone. A matched no-DEBUG s32 repetition is required for that attribution.
++
++## Post-Phase 9 unified per-layer cache optimization
++
++Status: COMPLETE.
++
++The formal s48 result exposed an avoidable decode-capacity loss. Each layer
++allocates 96 physical expert slots, but the runtime currently divides them
++into two independent 48-slot LRUs. A one-wave batch-1 decode always selects
++bank zero and therefore uses only half of the allocated expert VRAM.
++
++This optimization retains the existing allocation and Prefill wave size but
++changes the cache ownership model:
++
++- Each layer has one shared LRU over all 96 physical slots. The physical IDs
++  published to graph page tables and packed routes are global IDs in `0..95`.
++- `s48` remains the maximum active-expert count in one Prefill wave. Active
++  experts above 48 still use exact router grouping and multiple waves.
++- The two banks remain transfer-staging and event pipelines only. They no
++  longer define disjoint cache address spaces.
++- A wave's cache references remain live until its compute-done event has been
++  inserted as a dependency on the transfer stream. Only then may a later
++  transfer evict and overwrite those slots.
++- Pending references are retired through the pipeline ticket's recorded layer,
++  bank, wave, and generation. They are never released through the layer that
++  happens to be preparing next.
++- A one-wave decode retires both prior Prefill pipelines before planning, so
++  all unreferenced slots in the shared cache can participate in decode LRU.
++- Prefetch admission uses the same shared cache and cannot select a slot held
++  by either compute pipeline.
++- No extra GPU tensor is allocated. HostRamStore remains the backing store;
++  there is no SSD demand path, generic eval callback, device-wide synchronize,
++  or micro-batch reduction.
++
++The implementation gate requires unit coverage for global physical IDs,
++cross-half cache hits, simultaneous wave references, pipeline generation and
++abort faults, and active experts above one wave. It also requires a CUDA build,
++the relevant CTest regression and sanitizers, target-model token/logit parity,
++offload-disabled regression, and an s48 LRU rerun under the same 10 GiB process
++VRAM constraint. Performance claims will be recorded only from that rerun.
++
++### Implementation and gate result
++
++The runtime now owns one shared LRU per layer with 96 entries for `s48` and
++keeps two banks only as transfer/event pipelines. `prepare()` retires a reused
++pipeline by enqueueing its compute-done wait on the transfer backend, then
++releases the pending ticket through the pipeline ticket's recorded layer. A
++one-wave decode retires both prior pipelines before planning. Transfer failure
++uses an abort ticket to invalidate pending loads without discarding valid hit
++references. Page tables, packed routes, and H2D uploads all use global physical
++IDs; no additional GPU buffer is allocated.
++
++Evidence collected after the implementation:
++
++- Fresh CUDA target build completed. Seven MoE CTest cases passed; the
++  ASan/UBSan demand, EAMC, scheduler, and static-slot group passed 4/4.
++- Target Qwen3.6 golden ran with `n_ubatch=512`, reached three Prefill waves,
++  and reported zero capacity, stale-ticket, transfer-failure, or compute-abort
++  counters. Patched-off top-1 matched and logit error stayed below the existing
++  `0.5/0.1/0.12` thresholds.
++- A real Decode smoke generated all 16 requested tokens. Its shared-cache
++  runtime reported 640 one-wave Decode boundaries and metric conservation
++  PASS.
++- The formal s48 LRU run used the existing 96-request corpus, 64 history and
++  32 measured requests, one repetition, and the requested 1024/256 token,
++  2048/2048/512, greedy seed-42 configuration. The run directory is
++  `bench-results/20260722T124549+0800-lru-demand-shared-cache-s48-c96-ec6998m-pp1024-tg256-r1/`.
++- Measured Prefill is 88.963 tok/s and Decode is 50.113 tok/s with mean TPOT
++  19.885 ms. Decode cache hit rate is 87.8%, misses are 319,688 experts, and
++  Decode H2D is 569.06 GiB. The pre-optimization s48 two-LRU baseline was
++  30.701 tok/s, 73.2% hit rate, 702,646 misses, and 1251.29 GiB Decode H2D.
++- Relative to that baseline, Decode throughput improves 63.23%, TPOT falls
++  38.82%, misses fall 54.50%, and H2D falls 54.52%. Prefill improves 5.77%.
++  Peak target-process VRAM remains exactly 9920 MiB and the output-token
++  SHA-256 is exactly `fe5029faf88be1bb44925506c0debea32c83d6e7bf32ace0b9e6c3af1ab0897b`.
++- EAMC-only and EAMC+prefetch s48 target runs retain byte-identical logits and
++  complete two request-level EAM appends with prefill isolation. A shared s8
++  pressure run produced 19,200 future tasks, 148 real speculative H2D
++  submissions/completions, 60 useful hits, and zero transfer or stale-ticket
++  failures. Its useful/wasted bytes are recorded in the gate artifact.
++
++Commands, raw logs, per-request rows, GPU samples, hashes, golden outputs,
++numeric comparisons, and the forbidden-path audit are in
++`docs/benchmarks/moe-v2/unified-cache-gate/`. This correction does not start
++Phase 10: SSD remains an optional later cold tier and HostRamStore is still the
++only inference backing store.
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 43a01b73d..d877260e0 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1883,9 +1883,10 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
+             pimpl->moe_static->host_bytes() / 1024.0 / 1024.0,
+             pimpl->moe_static->gpu_bytes() / 1024.0 / 1024.0);
+     } else {
+-        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_bank=%u banks=2 host=%.2f MiB gpu=%.2f MiB policy=lru-waves-async\n",
++        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_wave=%u shared_cache_slots=%u transfer_pipelines=2 host=%.2f MiB gpu=%.2f MiB policy=shared-lru-waves-async\n",
+             __func__, pimpl->moe_demand->n_layer(), pimpl->moe_demand->n_expert(),
+             pimpl->moe_demand->n_slots(),
++            pimpl->moe_demand->n_cache_slots(),
+             pimpl->moe_demand->host_bytes() / 1024.0 / 1024.0,
+             pimpl->moe_demand->gpu_bytes() / 1024.0 / 1024.0);
+     }
+@@ -2259,6 +2260,10 @@ bool llama_model::moe_demand_slots_enabled() const {
+     return pimpl->moe_demand != nullptr;
+ }
+ 
++llama_moe_demand_metrics llama_model::moe_demand_metrics() const {
++    return pimpl->moe_demand ? pimpl->moe_demand->metrics() : llama_moe_demand_metrics{};
++}
++
+ llama_moe_eamc_corpus * llama_model::moe_eamc_corpus() const {
+     return pimpl->moe_eamc.get();
+ }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 783157920..a882913f3 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -20,6 +20,7 @@ struct llama_model_loader;
+ class llama_moe_static_runtime;
+ class llama_moe_eamc_corpus;
+ class llama_moe_eamc_request;
++struct llama_moe_demand_metrics;
+ 
+ // available models
+ enum llm_type {
+@@ -665,6 +666,7 @@ struct llama_model {
+     llm_moe_graph_config moe_graph_config(int il) const;
+     bool moe_static_slots_enabled() const;
+     bool moe_demand_slots_enabled() const;
++    llama_moe_demand_metrics moe_demand_metrics() const;
+     llama_moe_eamc_corpus * moe_eamc_corpus() const;
+     void moe_eamc_prefetch_cancel(llama_moe_eamc_request & request) const;
+     ggml_status moe_demand_prepare(
+diff --git a/src/llama-moe-demand.cpp b/src/llama-moe-demand.cpp
+index e1a5a2e8b..0a8da4dca 100644
+--- a/src/llama-moe-demand.cpp
++++ b/src/llama-moe-demand.cpp
+@@ -71,8 +71,8 @@ llama_moe_bank_ticket llama_moe_bank_pipeline::begin(uint32_t layer, uint32_t ba
+         throw std::invalid_argument("invalid MoE bank transfer ticket");
+     }
+     auto & state = banks_[bank];
+-    if (state.phase != llama_moe_bank_phase::idle && state.phase != llama_moe_bank_phase::compute_queued) {
+-        throw std::runtime_error("MoE bank reused before its compute ticket was queued");
++    if (state.phase != llama_moe_bank_phase::idle) {
++        throw std::runtime_error("MoE bank reused before its compute ticket was retired");
+     }
+     state.ticket = {state.ticket.generation + 1, layer, bank, wave};
+     state.phase = llama_moe_bank_phase::transfer_pending;
+@@ -95,6 +95,14 @@ bool llama_moe_bank_pipeline::mark_compute_queued(const llama_moe_bank_ticket &
+     return true;
+ }
+ 
++bool llama_moe_bank_pipeline::retire(const llama_moe_bank_ticket & ticket) {
++    if (!matches(ticket, llama_moe_bank_phase::compute_queued)) {
++        return false;
++    }
++    banks_[ticket.bank].phase = llama_moe_bank_phase::idle;
++    return true;
++}
++
+ bool llama_moe_bank_pipeline::cancel(const llama_moe_bank_ticket & ticket) {
+     if (ticket.bank >= banks_.size()) {
+         return false;
+@@ -191,11 +199,10 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
+         const llama_moe_wave_plan & plan,
+         const std::vector<int32_t> & page_table,
+         uint32_t n_expert_used,
+-        uint32_t n_slots,
+-        uint32_t bank,
++        uint32_t n_physical_slots,
+         uint32_t wave_index) {
+     if (logical_ids.empty() || n_expert_used == 0 || logical_ids.size() % n_expert_used != 0 ||
+-            n_slots < n_expert_used || bank >= 2 || wave_index >= plan.max_waves ||
++            n_physical_slots < n_expert_used || wave_index >= plan.max_waves ||
+             page_table.empty()) {
+         throw std::invalid_argument("invalid MoE packed-route dimensions");
+     }
+@@ -206,14 +213,12 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
+     result.token_indices.resize(n_tokens);
+     result.physical_slots.resize(logical_ids.size());
+     result.presence.resize(logical_ids.size());
+-    const int32_t bank_offset = (int32_t) (bank * n_slots);
+-
+     for (size_t token = 0; token < n_tokens; ++token) {
+         result.token_indices[token] = (int32_t) token;
+         for (size_t route = 0; route < n_expert_used; ++route) {
+             const size_t index = token * n_expert_used + route;
+             result.route_indices[index] = (int32_t) index;
+-            result.physical_slots[index] = bank_offset + (int32_t) route;
++            result.physical_slots[index] = (int32_t) route;
+         }
+     }
+     if (wave_index >= plan.waves.size()) {
+@@ -246,7 +251,7 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
+         const bool active_token = packed_token < active_tokens.size();
+         const size_t source_token = active_token ? active_tokens[packed_token] : 0;
+         result.token_indices[packed_token] = (int32_t) source_token;
+-        std::vector<uint8_t> used_slots(n_slots);
++        std::vector<uint8_t> used_slots(n_physical_slots);
+ 
+         for (size_t route = 0; route < n_expert_used; ++route) {
+             const size_t packed = packed_token * n_expert_used + route;
+@@ -260,10 +265,10 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
+                 continue;
+             }
+             const int32_t slot = page_table[logical];
+-            if (slot < 0 || (uint32_t) slot >= n_slots || used_slots[(size_t) slot]) {
++            if (slot < 0 || (uint32_t) slot >= n_physical_slots || used_slots[(size_t) slot]) {
+                 throw std::runtime_error("MoE packed route has an invalid or duplicate active slot");
+             }
+-            result.physical_slots[packed] = bank_offset + slot;
++            result.physical_slots[packed] = slot;
+             result.presence[packed] = 1.0f;
+             used_slots[(size_t) slot] = 1;
+         }
+@@ -280,7 +285,7 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
+             if (dummy_slot == used_slots.size()) {
+                 throw std::runtime_error("MoE packed route has no distinct padding slot");
+             }
+-            result.physical_slots[packed] = bank_offset + (int32_t) dummy_slot;
++            result.physical_slots[packed] = (int32_t) dummy_slot;
+             used_slots[dummy_slot++] = 1;
+         }
+     }
+@@ -564,6 +569,29 @@ bool llama_moe_lru_slot_cache::release(const llama_moe_slot_ticket & ticket) {
+     return true;
+ }
+ 
++bool llama_moe_lru_slot_cache::abort(const llama_moe_slot_ticket & ticket) {
++    if (ticket.id == 0 || !records_match(slots_, ticket)) {
++        return false;
++    }
++    for (const auto & ref : ticket.refs) {
++        auto & record = slots_[ref.slot];
++        if (record.state == llama_moe_slot_state::h2d_pending) {
++            page_table_[(size_t) record.logical_expert] = -1;
++            record.logical_expert = -1;
++            record.generation++;
++            record.references = 0;
++            record.state = llama_moe_slot_state::empty;
++            continue;
++        }
++        record.references--;
++        if (record.references == 0) {
++            record.state = llama_moe_slot_state::resident;
++        }
++    }
++    version_++;
++    return true;
++}
++
+ bool llama_moe_lru_slot_cache::complete_prefetch(const llama_moe_prefetch_slot_ticket & ticket) {
+     if (ticket.slot >= slots_.size()) {
+         return false;
+@@ -633,6 +661,7 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+     n_expert_(n_expert),
+     n_expert_used_(n_expert_used),
+     n_slots_(n_slots),
++    n_cache_slots_(std::min<uint32_t>(n_expert, n_slots > n_expert / 2 ? n_expert : 2 * n_slots)),
+     prefetch_enabled_(prefetch_enabled),
+     predicted_experts_(prefetch_enabled ? (size_t) n_layer * n_expert : 0) {
+     const auto & manifest = store_.manifest();
+@@ -643,6 +672,9 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+     if (n_slots < n_expert_used || n_slots > n_expert) {
+         throw std::runtime_error("Phase 4 slots per layer must cover decode top-k and not exceed expert count");
+     }
++    if (n_cache_slots_ < n_slots_) {
++        throw std::runtime_error("shared demand MoE cache must cover one Prefill wave");
++    }
+     if (prefetch_enabled && prefetch_queue_capacity == 0) {
+         throw std::runtime_error("Phase 9 prefetch requires a bounded non-zero queue");
+     }
+@@ -743,7 +775,7 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+                 ctx_.get(), source.up, n_expert, 2 * n_slots, "blk." + std::to_string(il) + ".ffn_up_demand_slots.weight");
+         }
+         layers_.push_back(slots);
+-        states_.emplace_back(n_expert, n_slots);
++        states_.emplace_back(n_expert, n_cache_slots_);
+     }
+ 
+     buffer_.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_.get(), buft));
+@@ -775,7 +807,7 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
+ llama_moe_demand_runtime::~llama_moe_demand_runtime() {
+     if (prefetch_in_flight_ && prefetch_ready_event_) {
+         ggml_backend_event_synchronize(prefetch_ready_event_.get());
+-        states_[prefetch_in_flight_->task.target_layer].caches[0].complete_prefetch(
++        states_[prefetch_in_flight_->task.target_layer].cache.complete_prefetch(
+             prefetch_in_flight_->slot_ticket);
+         prefetch_in_flight_.reset();
+     }
+@@ -852,6 +884,14 @@ bool llama_moe_demand_runtime::prepare(
+         }
+ 
+         auto & state = states_[il];
++        if (wave_index == 0 && wave_count == 1) {
++            for (uint32_t pipeline_bank = 0; pipeline_bank < 2; ++pipeline_bank) {
++                retire_pipeline_bank(pipeline_bank);
++            }
++            if (state.pending_waves[0] || state.pending_waves[1]) {
++                throw std::runtime_error("one-wave decode found an orphaned Prefill cache ticket");
++            }
++        }
+         const bool staged_current = state.staged_waves[bank] &&
+             state.staged_waves[bank]->wave == wave_index;
+         if (state.staged_waves[bank] && !staged_current) {
+@@ -866,20 +906,7 @@ bool llama_moe_demand_runtime::prepare(
+             metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                 wait_end - wait_start).count();
+         } else if (bank_pipeline_.has_compute_ticket(bank)) {
+-            const auto reuse_start = std::chrono::steady_clock::now();
+-            // The old ready event protects pinned source staging from being
+-            // overwritten while the transfer stream is still reading it.
+-            ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
+-            const auto reuse_end = std::chrono::steady_clock::now();
+-            metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+-                reuse_end - reuse_start).count();
+-            metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+-                reuse_end - reuse_start).count();
+-            // The transfer stream must not overwrite this bank until the
+-            // previous expert split has finished on the compute stream.
+-            ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[bank].get());
+-            metrics_.compute_done_waits++;
+-            metrics_.bank_reuses++;
++            retire_pipeline_bank(bank);
+         }
+ 
+         void * router_data = nullptr;
+@@ -896,9 +923,6 @@ bool llama_moe_demand_runtime::prepare(
+         }
+ 
+         if (wave_index == 0) {
+-            release_pending(state, 0);
+-            release_pending(state, 1);
+-
+             std::vector<int32_t> ids(bytes / sizeof(int32_t));
+             std::memcpy(ids.data(), router_data, bytes);
+             llama_moe_eamc_decision eamc_decision;
+@@ -926,8 +950,6 @@ bool llama_moe_demand_runtime::prepare(
+                 enqueue_prefetch(
+                     eamc_decision, *eamc_request, il);
+             }
+-        } else if (!staged_current) {
+-            release_pending(state, bank);
+         }
+ 
+         if (!state.wave_plan || state.wave_plan->max_waves != (uint32_t) wave_count) {
+@@ -953,7 +975,7 @@ bool llama_moe_demand_runtime::prepare(
+                 for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
+                     wave_ids.push_back((int32_t) logical);
+                 }
+-                cache_plan = state.caches[bank].plan(
++                cache_plan = state.cache.plan(
+                     wave_ids, state.eamc_victim_priorities.empty() ? nullptr : &state.eamc_victim_priorities);
+             }
+         } else if (staged_current) {
+@@ -965,10 +987,10 @@ bool llama_moe_demand_runtime::prepare(
+         if (nonempty) {
+             for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
+                 const int32_t slot = cache_plan.page_table_after[logical];
+-                if (slot < 0 || (uint32_t) slot >= n_slots_) {
++                if (slot < 0 || (uint32_t) slot >= n_cache_slots_) {
+                     throw std::runtime_error("demand MoE wave lost a required expert mapping");
+                 }
+-                safe_page[logical] = slot + (int32_t) (bank * n_slots_);
++                safe_page[logical] = slot;
+                 presence[logical] = 1.0f;
+             }
+         }
+@@ -984,7 +1006,7 @@ bool llama_moe_demand_runtime::prepare(
+             packed = llama_moe_pack_wave_routes(
+                 state.logical_ids, *state.wave_plan,
+                 nonempty ? cache_plan.page_table_after : empty_page,
+-                n_expert_used_, n_slots_, bank, (uint32_t) wave_index);
++                n_expert_used_, n_cache_slots_, (uint32_t) wave_index);
+         }
+ 
+         auto stage_experts = [&](const llama_moe_slot_plan & plan, uint32_t stage_bank) {
+@@ -1018,18 +1040,18 @@ bool llama_moe_demand_runtime::prepare(
+             for (const auto & load : plan.loads) {
+                 result += upload_slice(
+                     transfer_backend_.get(), slots.down, il, load.logical_expert, load.slot,
+-                    stage_bank, llama_moe_expert_kind::down, transfer_data, transfer_size, staging_offset);
++                    llama_moe_expert_kind::down, transfer_data, transfer_size, staging_offset);
+                 if (slots.gate_up != nullptr) {
+                     result += upload_slice(
+                         transfer_backend_.get(), slots.gate_up, il, load.logical_expert, load.slot,
+-                        stage_bank, llama_moe_expert_kind::gate_up, transfer_data, transfer_size, staging_offset);
++                        llama_moe_expert_kind::gate_up, transfer_data, transfer_size, staging_offset);
+                 } else {
+                     result += upload_slice(
+                         transfer_backend_.get(), slots.gate, il, load.logical_expert, load.slot,
+-                        stage_bank, llama_moe_expert_kind::gate, transfer_data, transfer_size, staging_offset);
++                        llama_moe_expert_kind::gate, transfer_data, transfer_size, staging_offset);
+                     result += upload_slice(
+                         transfer_backend_.get(), slots.up, il, load.logical_expert, load.slot,
+-                        stage_bank, llama_moe_expert_kind::up, transfer_data, transfer_size, staging_offset);
++                        llama_moe_expert_kind::up, transfer_data, transfer_size, staging_offset);
+                 }
+             }
+             if (staging_offset != transfer_size || result != transfer_size) {
+@@ -1093,7 +1115,13 @@ bool llama_moe_demand_runtime::prepare(
+ 
+         if (nonempty) {
+             if (!staged_current) {
+-                state.pending_tickets[bank] = state.caches[bank].commit(cache_plan, next_ticket_id_++);
++                if (state.pending_waves[bank]) {
++                    throw std::runtime_error("demand MoE bank already owns a cache ticket");
++                }
++                state.pending_waves[bank] = layer_state::pending_wave{
++                    state.cache.commit(cache_plan, next_ticket_id_++),
++                    current_pipeline_ticket.generation,
++                    wave_index};
+                 metrics_.cache_hits += cache_plan.hits;
+                 metrics_.cache_misses += cache_plan.misses;
+                 metrics_.evictions += cache_plan.evictions;
+@@ -1122,17 +1150,7 @@ bool llama_moe_demand_runtime::prepare(
+                 throw std::runtime_error("duplicate demand MoE staged wave");
+             }
+             if (bank_pipeline_.has_compute_ticket(next_bank)) {
+-                const auto reuse_start = std::chrono::steady_clock::now();
+-                ggml_backend_event_synchronize(transfer_ready_events_[next_bank].get());
+-                const auto reuse_end = std::chrono::steady_clock::now();
+-                metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+-                    reuse_end - reuse_start).count();
+-                metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+-                    reuse_end - reuse_start).count();
+-                ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[next_bank].get());
+-                metrics_.compute_done_waits++;
+-                metrics_.bank_reuses++;
+-                release_pending(state, next_bank);
++                retire_pipeline_bank(next_bank);
+             } else if (bank_pipeline_.phase(next_bank) != llama_moe_bank_phase::idle) {
+                 throw std::runtime_error("next demand MoE bank has no compute completion ticket");
+             }
+@@ -1142,7 +1160,7 @@ bool llama_moe_demand_runtime::prepare(
+             for (uint32_t logical : state.wave_plan->waves[(size_t) next_wave]) {
+                 next_ids.push_back((int32_t) logical);
+             }
+-            auto next_plan = state.caches[next_bank].plan(
++            auto next_plan = state.cache.plan(
+                 next_ids, state.eamc_victim_priorities.empty() ? nullptr : &state.eamc_victim_priorities);
+             const auto next_pipeline_ticket = bank_pipeline_.begin(il, next_bank, next_wave);
+             active_pipeline_tickets.push_back(next_pipeline_ticket);
+@@ -1151,7 +1169,13 @@ bool llama_moe_demand_runtime::prepare(
+             if (!bank_pipeline_.mark_transfer_ready(next_pipeline_ticket)) {
+                 throw std::runtime_error("stale demand MoE lookahead transfer ticket");
+             }
+-            state.pending_tickets[next_bank] = state.caches[next_bank].commit(next_plan, next_ticket_id_++);
++            if (state.pending_waves[next_bank]) {
++                throw std::runtime_error("lookahead demand MoE bank already owns a cache ticket");
++            }
++            state.pending_waves[next_bank] = layer_state::pending_wave{
++                state.cache.commit(next_plan, next_ticket_id_++),
++                next_pipeline_ticket.generation,
++                next_wave};
+             metrics_.cache_hits += next_plan.hits;
+             metrics_.cache_misses += next_plan.misses;
+             metrics_.evictions += next_plan.evictions;
+@@ -1174,7 +1198,9 @@ bool llama_moe_demand_runtime::prepare(
+         for (auto it = active_pipeline_tickets.rbegin(); it != active_pipeline_tickets.rend(); ++it) {
+             ggml_backend_event_record(transfer_ready_events_[it->bank].get(), transfer_backend_.get());
+             ggml_backend_event_synchronize(transfer_ready_events_[it->bank].get());
+-            if (!bank_pipeline_.cancel(*it)) {
++            if (bank_pipeline_.cancel(*it)) {
++                abort_pending(*it);
++            } else {
+                 metrics_.stale_ticket_rejections++;
+             }
+         }
+@@ -1240,6 +1266,10 @@ uint32_t llama_moe_demand_runtime::n_slots() const {
+     return n_slots_;
+ }
+ 
++uint32_t llama_moe_demand_runtime::n_cache_slots() const {
++    return n_cache_slots_;
++}
++
+ size_t llama_moe_demand_runtime::host_bytes() const {
+     return store_.size();
+ }
+@@ -1257,7 +1287,7 @@ void llama_moe_demand_runtime::cancel_prefetch(llama_moe_eamc_request & request)
+     delta.canceled = prefetch_queue_->cancel_epoch(request.epoch());
+     if (prefetch_in_flight_ && prefetch_in_flight_->task.request_epoch == request.epoch()) {
+         ggml_backend_event_synchronize(prefetch_ready_event_.get());
+-        auto & cache = states_[prefetch_in_flight_->task.target_layer].caches[0];
++        auto & cache = states_[prefetch_in_flight_->task.target_layer].cache;
+         if (!cache.complete_prefetch(prefetch_in_flight_->slot_ticket)) {
+             metrics_.stale_ticket_rejections++;
+         }
+@@ -1328,7 +1358,7 @@ void llama_moe_demand_runtime::reconcile_prefetch(
+ 
+     auto & in_flight = *prefetch_in_flight_;
+     ggml_backend_event_synchronize(prefetch_ready_event_.get());
+-    auto & cache = states_[in_flight.task.target_layer].caches[0];
++    auto & cache = states_[in_flight.task.target_layer].cache;
+     delta.completed = 1;
+     const bool valid = cache.complete_prefetch(in_flight.slot_ticket);
+     const bool useful = valid && in_flight.task.request_epoch == request.epoch() &&
+@@ -1409,7 +1439,7 @@ void llama_moe_demand_runtime::submit_prefetch(
+     llama_moe_prefetch_runtime_delta delta;
+     while (const auto next = prefetch_queue_->pop(request.epoch(), current_layer)) {
+         const auto task = *next;
+-        auto & cache = states_[task.target_layer].caches[0];
++        auto & cache = states_[task.target_layer].cache;
+         llama_moe_slot_plan plan;
+         try {
+             plan = cache.plan_prefetch(task.logical_expert);
+@@ -1429,15 +1459,15 @@ void llama_moe_demand_runtime::submit_prefetch(
+             const auto & slots = layers_[task.target_layer];
+             const auto & load = plan.loads.front();
+             upload_slice(transfer_backend_.get(), slots.down, task.target_layer, task.logical_expert,
+-                load.slot, 0, llama_moe_expert_kind::down, data, bytes, offset);
++                load.slot, llama_moe_expert_kind::down, data, bytes, offset);
+             if (slots.gate_up != nullptr) {
+                 upload_slice(transfer_backend_.get(), slots.gate_up, task.target_layer, task.logical_expert,
+-                    load.slot, 0, llama_moe_expert_kind::gate_up, data, bytes, offset);
++                    load.slot, llama_moe_expert_kind::gate_up, data, bytes, offset);
+             } else {
+                 upload_slice(transfer_backend_.get(), slots.gate, task.target_layer, task.logical_expert,
+-                    load.slot, 0, llama_moe_expert_kind::gate, data, bytes, offset);
++                    load.slot, llama_moe_expert_kind::gate, data, bytes, offset);
+                 upload_slice(transfer_backend_.get(), slots.up, task.target_layer, task.logical_expert,
+-                    load.slot, 0, llama_moe_expert_kind::up, data, bytes, offset);
++                    load.slot, llama_moe_expert_kind::up, data, bytes, offset);
+             }
+             if (offset != bytes) {
+                 throw std::runtime_error("prefetch MoE staging byte count mismatch");
+@@ -1487,12 +1517,11 @@ size_t llama_moe_demand_runtime::upload_slice(
+         uint32_t layer,
+         uint32_t expert,
+         uint32_t slot,
+-        uint32_t bank,
+         llama_moe_expert_kind kind,
+         uint8_t * staging,
+         size_t staging_size,
+         size_t & staging_offset) {
+-    if (backend != transfer_backend_.get() || dst == nullptr || slot >= n_slots_ || bank >= 2) {
++    if (backend != transfer_backend_.get() || dst == nullptr || slot >= n_cache_slots_) {
+         throw std::runtime_error("invalid demand MoE upload destination");
+     }
+     const auto & entry = find_entry(layer, expert, kind);
+@@ -1504,9 +1533,8 @@ size_t llama_moe_demand_runtime::upload_slice(
+         throw std::runtime_error("demand MoE pinned staging capacity exceeded");
+     }
+     std::memcpy(staging + staging_offset, slice.first, slice.second);
+-    const size_t physical_slot = (size_t) bank * n_slots_ + slot;
+     ggml_backend_tensor_set_async(
+-        backend, dst, staging + staging_offset, physical_slot * dst->nb[2], slice.second);
++        backend, dst, staging + staging_offset, (size_t) slot * dst->nb[2], slice.second);
+     staging_offset += slice.second;
+     return slice.second;
+ }
+@@ -1524,16 +1552,69 @@ llama_moe_demand_runtime::layer_bank llama_moe_demand_runtime::find_layer_bank(
+     throw std::runtime_error("demand MoE boundary has an unknown page table");
+ }
+ 
+-void llama_moe_demand_runtime::release_pending(layer_state & state, uint32_t bank) {
+-    if (bank >= state.pending_tickets.size() || !state.pending_tickets[bank]) {
++void llama_moe_demand_runtime::release_pending(const llama_moe_bank_ticket & pipeline_ticket) {
++    if (pipeline_ticket.layer >= states_.size() || pipeline_ticket.bank >= 2) {
++        metrics_.stale_ticket_rejections++;
++        throw std::runtime_error("demand MoE pipeline ticket is out of range");
++    }
++    auto & state = states_[pipeline_ticket.layer];
++    auto & pending = state.pending_waves[pipeline_ticket.bank];
++    if (!pending) {
+         return;
+     }
+-    const auto & ticket = *state.pending_tickets[bank];
+-    if (!state.caches[bank].complete(ticket) || !state.caches[bank].release(ticket)) {
++    if (pending->pipeline_generation != pipeline_ticket.generation ||
++            pending->wave != pipeline_ticket.wave) {
++        metrics_.stale_ticket_rejections++;
++        throw std::runtime_error("demand MoE pipeline and cache tickets disagree");
++    }
++    if (!state.cache.complete(pending->slot_ticket) || !state.cache.release(pending->slot_ticket)) {
+         metrics_.stale_ticket_rejections++;
+         throw std::runtime_error("stale demand MoE completion ticket");
+     }
+-    state.pending_tickets[bank].reset();
++    pending.reset();
++}
++
++void llama_moe_demand_runtime::abort_pending(const llama_moe_bank_ticket & pipeline_ticket) {
++    if (pipeline_ticket.layer >= states_.size() || pipeline_ticket.bank >= 2) {
++        metrics_.stale_ticket_rejections++;
++        throw std::runtime_error("demand MoE pipeline ticket is out of range");
++    }
++    auto & pending = states_[pipeline_ticket.layer].pending_waves[pipeline_ticket.bank];
++    if (!pending) {
++        return;
++    }
++    if (pending->pipeline_generation != pipeline_ticket.generation ||
++            pending->wave != pipeline_ticket.wave) {
++        metrics_.stale_ticket_rejections++;
++        throw std::runtime_error("demand MoE pipeline and cache tickets disagree");
++    }
++    if (!states_[pipeline_ticket.layer].cache.abort(pending->slot_ticket)) {
++        metrics_.stale_ticket_rejections++;
++        throw std::runtime_error("stale demand MoE abort ticket");
++    }
++    pending.reset();
++}
++
++void llama_moe_demand_runtime::retire_pipeline_bank(uint32_t bank) {
++    if (bank >= 2 || !bank_pipeline_.has_compute_ticket(bank)) {
++        return;
++    }
++    const auto pipeline_ticket = bank_pipeline_.current(bank);
++    const auto reuse_start = std::chrono::steady_clock::now();
++    ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
++    const auto reuse_end = std::chrono::steady_clock::now();
++    metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++        reuse_end - reuse_start).count();
++    metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
++        reuse_end - reuse_start).count();
++    ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[bank].get());
++    metrics_.compute_done_waits++;
++    metrics_.bank_reuses++;
++    release_pending(pipeline_ticket);
++    if (!bank_pipeline_.retire(pipeline_ticket)) {
++        metrics_.stale_ticket_rejections++;
++        throw std::runtime_error("failed to retire demand MoE pipeline ticket");
++    }
+ }
+ 
+ void llama_moe_demand_runtime::ensure_router_staging(size_t size) {
+diff --git a/src/llama-moe-demand.h b/src/llama-moe-demand.h
+index 842c8b9f7..2ac08ee83 100644
+--- a/src/llama-moe-demand.h
++++ b/src/llama-moe-demand.h
+@@ -98,6 +98,7 @@ public:
+     llama_moe_bank_ticket begin(uint32_t layer, uint32_t bank, int32_t wave);
+     bool mark_transfer_ready(const llama_moe_bank_ticket & ticket);
+     bool mark_compute_queued(const llama_moe_bank_ticket & ticket);
++    bool retire(const llama_moe_bank_ticket & ticket);
+     bool cancel(const llama_moe_bank_ticket & ticket);
+ 
+     bool has_compute_ticket(uint32_t bank) const;
+@@ -126,8 +127,7 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
+         const llama_moe_wave_plan & plan,
+         const std::vector<int32_t> & page_table,
+         uint32_t n_expert_used,
+-        uint32_t n_slots,
+-        uint32_t bank,
++        uint32_t n_physical_slots,
+         uint32_t wave_index);
+ 
+ class llama_moe_lru_slot_cache {
+@@ -143,6 +143,7 @@ public:
+ 
+     bool complete(const llama_moe_slot_ticket & ticket);
+     bool release(const llama_moe_slot_ticket & ticket);
++    bool abort(const llama_moe_slot_ticket & ticket);
+     bool complete_prefetch(const llama_moe_prefetch_slot_ticket & ticket);
+     bool cancel_prefetch(const llama_moe_prefetch_slot_ticket & ticket);
+ 
+@@ -243,6 +244,7 @@ public:
+     uint32_t n_layer() const;
+     uint32_t n_expert() const;
+     uint32_t n_slots() const;
++    uint32_t n_cache_slots() const;
+     size_t host_bytes() const;
+     size_t gpu_bytes() const;
+ 
+@@ -253,15 +255,21 @@ private:
+             llama_moe_slot_plan plan;
+         };
+ 
+-        std::array<llama_moe_lru_slot_cache, 2> caches;
+-        std::array<std::optional<llama_moe_slot_ticket>, 2> pending_tickets;
++        struct pending_wave {
++            llama_moe_slot_ticket slot_ticket;
++            uint64_t pipeline_generation = 0;
++            int32_t wave = -1;
++        };
++
++        llama_moe_lru_slot_cache cache;
++        std::array<std::optional<pending_wave>, 2> pending_waves;
+         std::array<std::optional<staged_wave>, 2> staged_waves;
+         std::optional<llama_moe_wave_plan> wave_plan;
+         std::vector<int32_t> logical_ids;
+         std::vector<float> eamc_victim_priorities;
+ 
+-        layer_state(uint32_t n_expert, uint32_t n_slots) :
+-            caches{llama_moe_lru_slot_cache(n_expert, n_slots), llama_moe_lru_slot_cache(n_expert, n_slots)} {}
++        layer_state(uint32_t n_expert, uint32_t n_cache_slots) :
++            cache(n_expert, n_cache_slots) {}
+     };
+ 
+     struct layer_bank {
+@@ -290,7 +298,6 @@ private:
+             uint32_t layer,
+             uint32_t expert,
+             uint32_t slot,
+-            uint32_t bank,
+             llama_moe_expert_kind kind,
+             uint8_t * staging,
+             size_t staging_size,
+@@ -301,7 +308,9 @@ private:
+     void ensure_route_staging(uint32_t bank, size_t route_capacity);
+     void ensure_transfer_staging(uint32_t bank, size_t size);
+     void ensure_prefetch_staging(size_t size);
+-    void release_pending(layer_state & state, uint32_t bank);
++    void release_pending(const llama_moe_bank_ticket & pipeline_ticket);
++    void abort_pending(const llama_moe_bank_ticket & pipeline_ticket);
++    void retire_pipeline_bank(uint32_t bank);
+     void reconcile_prefetch(
+             uint32_t current_layer,
+             const std::vector<int32_t> & logical_ids,
+@@ -339,6 +348,7 @@ private:
+     uint32_t n_expert_ = 0;
+     uint32_t n_expert_used_ = 0;
+     uint32_t n_slots_ = 0;
++    uint32_t n_cache_slots_ = 0;
+     bool prefetch_enabled_ = false;
+     uint64_t next_ticket_id_ = 1;
+     std::unique_ptr<llama_moe_prefetch_queue> prefetch_queue_;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index fcd1cfa88..032c548cd 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -214,6 +214,8 @@ llama_build(test-moe-eamc.cpp)
+ target_include_directories(test-moe-eamc PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_test(test-moe-eamc)
+ llama_build(test-moe-prefetch-runtime.cpp)
++llama_build(test-moe-benchmark-runtime.cpp)
++target_include_directories(test-moe-benchmark-runtime PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_build(test-moe-scheduler.cpp)
+ llama_test(test-moe-scheduler)
+ llama_build_and_test(test-jinja.cpp)
+diff --git a/tests/test-moe-demand.cpp b/tests/test-moe-demand.cpp
+index a7a5b0bd1..2c5af6f0c 100644
+--- a/tests/test-moe-demand.cpp
++++ b/tests/test-moe-demand.cpp
+@@ -114,6 +114,57 @@ void test_full_capacity_uses_identity_slots() {
+     require(plan.loads[1].logical_expert == 1 && plan.loads[1].slot == 1);
+ }
+ 
++void test_shared_cache_uses_both_physical_halves() {
++    llama_moe_lru_slot_cache cache(256, 96);
++    std::vector<int32_t> first_half;
++    std::vector<int32_t> second_half;
++    for (int32_t expert = 0; expert < 48; ++expert) {
++        first_half.push_back(expert);
++        second_half.push_back(expert + 48);
++    }
++    load_and_release(cache, first_half, 1);
++    load_and_release(cache, second_half, 2);
++
++    const auto hits = cache.plan({0, 95});
++    require(hits.hits == 2 && hits.misses == 0 && hits.loads.empty());
++    require(hits.page_table_after[0] >= 0 && hits.page_table_after[0] < 48);
++    require(hits.page_table_after[95] >= 48 && hits.page_table_after[95] < 96);
++}
++
++void test_concurrent_wave_tickets_protect_shared_slots() {
++    llama_moe_lru_slot_cache cache(6, 4);
++    const auto first = cache.commit(cache.plan({0, 1}), 1);
++    require(cache.complete(first));
++    const auto second = cache.commit(cache.plan({2, 3}), 2);
++    require(cache.complete(second));
++
++    require_throws([&] { cache.plan({4}); });
++    require(cache.release(first));
++    const auto replacement = cache.plan({4});
++    require(replacement.loads.size() == 1);
++    require(replacement.loads[0].slot < 2);
++    require(replacement.loads[0].evicted_expert == 0);
++    const auto third = cache.commit(replacement, 3);
++    require(cache.complete(third));
++    require(cache.release(third));
++    require(cache.release(second));
++}
++
++void test_aborted_transfer_invalidates_only_pending_loads() {
++    llama_moe_lru_slot_cache cache(4, 2);
++    load_and_release(cache, {0}, 1);
++    const auto ticket = cache.commit(cache.plan({0, 1}), 2);
++    require(cache.slots()[(size_t) cache.page_table()[0]].state == llama_moe_slot_state::pinned);
++    const int32_t pending_slot = cache.page_table()[1];
++    require(pending_slot >= 0);
++    require(cache.abort(ticket));
++    require(cache.page_table()[0] >= 0);
++    require(cache.slots()[(size_t) cache.page_table()[0]].state == llama_moe_slot_state::resident);
++    require(cache.page_table()[1] == -1);
++    require(cache.slots()[(size_t) pending_slot].state == llama_moe_slot_state::empty);
++    require(!cache.complete(ticket));
++}
++
+ void test_eamc_priority_changes_only_victim_choice() {
+     llama_moe_lru_slot_cache cache(4, 2);
+     load_and_release(cache, {0, 1}, 1);
+@@ -181,20 +232,21 @@ void test_wave_planner_preserves_routes() {
+ 
+ void test_wave_route_packing() {
+     constexpr uint32_t n_expert_used = 2;
+-    constexpr uint32_t n_slots = 2;
++    constexpr uint32_t n_wave_slots = 2;
++    constexpr uint32_t n_physical_slots = 4;
+     const std::vector<int32_t> ids = {3, 1, 3, 4, 2, 1, 5, 4};
+-    const auto plan = llama_moe_plan_waves(ids, 6, n_slots, 3);
++    const auto plan = llama_moe_plan_waves(ids, 6, n_wave_slots, 3);
+     std::vector<uint32_t> reconstructed(ids.size());
+ 
+     for (uint32_t wave = 0; wave < plan.max_waves; ++wave) {
+         std::vector<int32_t> page_table(6, -1);
+         if (wave < plan.waves.size()) {
+             for (size_t slot = 0; slot < plan.waves[wave].size(); ++slot) {
+-                page_table[plan.waves[wave][slot]] = (int32_t) slot;
++                page_table[plan.waves[wave][slot]] = (int32_t) ((wave + 2 * slot) % n_physical_slots);
+             }
+         }
+         const auto packed = llama_moe_pack_wave_routes(
+-            ids, plan, page_table, n_expert_used, n_slots, wave % 2, wave);
++            ids, plan, page_table, n_expert_used, n_physical_slots, wave);
+         require(packed.route_indices.size() == ids.size());
+         require(packed.token_indices.size() == ids.size() / n_expert_used);
+         require(packed.physical_slots.size() == ids.size());
+@@ -203,12 +255,11 @@ void test_wave_route_packing() {
+         for (size_t token = 0; token < packed.token_indices.size(); ++token) {
+             require(packed.token_indices[token] >= 0 &&
+                 (size_t) packed.token_indices[token] < ids.size() / n_expert_used);
+-            const int32_t bank_offset = (int32_t) ((wave % 2) * n_slots);
+-            std::vector<uint8_t> used(n_slots);
++            std::vector<uint8_t> used(n_physical_slots);
+             for (size_t route = 0; route < n_expert_used; ++route) {
+                 const size_t packed_index = token * n_expert_used + route;
+-                const int32_t physical = packed.physical_slots[packed_index] - bank_offset;
+-                require(physical >= 0 && (uint32_t) physical < n_slots && !used[(size_t) physical]);
++                const int32_t physical = packed.physical_slots[packed_index];
++                require(physical >= 0 && (uint32_t) physical < n_physical_slots && !used[(size_t) physical]);
+                 used[(size_t) physical] = 1;
+                 if (packed.presence[packed_index] == 1.0f) {
+                     const int32_t original = packed.route_indices[packed_index];
+@@ -224,7 +275,7 @@ void test_wave_route_packing() {
+ 
+     require_throws([&] {
+         llama_moe_pack_wave_routes(ids, plan, std::vector<int32_t>(6, -1),
+-            n_expert_used, 1, 0, 0);
++            n_expert_used, 1, 0);
+     });
+ }
+ 
+@@ -239,6 +290,10 @@ void test_bank_pipeline_ordering_and_faults() {
+     require(!pipeline.mark_transfer_ready(first));
+     require(pipeline.mark_compute_queued(first));
+     require(pipeline.has_compute_ticket(0));
++    require_throws([&] { pipeline.begin(4, 0, 2); });
++    require(pipeline.retire(first));
++    require(!pipeline.retire(first));
++    require(pipeline.phase(0) == llama_moe_bank_phase::idle);
+ 
+     const auto second = pipeline.begin(4, 0, 2);
+     require(second.generation == 2 && second.layer == 4 && second.wave == 2);
+@@ -294,6 +349,9 @@ int main() {
+     test_ticket_generation_and_refcount();
+     test_failed_plan_is_not_published();
+     test_full_capacity_uses_identity_slots();
++    test_shared_cache_uses_both_physical_halves();
++    test_concurrent_wave_tickets_protect_shared_slots();
++    test_aborted_transfer_invalidates_only_pending_loads();
+     test_eamc_priority_changes_only_victim_choice();
+     test_speculative_admission_is_unpinned_and_generation_safe();
+     test_wave_planner_preserves_routes();
+diff --git a/tests/test-moe-prefetch-runtime.cpp b/tests/test-moe-prefetch-runtime.cpp
+index a75ada514..4cc8ca774 100644
+--- a/tests/test-moe-prefetch-runtime.cpp
++++ b/tests/test-moe-prefetch-runtime.cpp
+@@ -57,8 +57,8 @@ bool decode_request(
+ } // namespace
+ 
+ int main(int argc, char ** argv) {
+-    if (argc != 5) {
+-        std::fprintf(stderr, "usage: %s MODEL STORE MODE OUTPUT\n", argv[0]);
++    if (argc != 5 && argc != 6) {
++        std::fprintf(stderr, "usage: %s MODEL STORE MODE OUTPUT [SLOTS_PER_PREFILL_WAVE]\n", argv[0]);
+         return 2;
+     }
+     const bool prefetch = std::string(argv[3]) == "prefetch";
+@@ -66,6 +66,11 @@ int main(int argc, char ** argv) {
+         std::fprintf(stderr, "MODE must be eamc-only or prefetch\n");
+         return 2;
+     }
++    const uint32_t slots = argc == 6 ? (uint32_t) std::stoul(argv[5]) : 48;
++    if (slots < 8 || slots > 128) {
++        std::fprintf(stderr, "SLOTS_PER_PREFILL_WAVE must be in [8, 128]\n");
++        return 2;
++    }
+ 
+     ggml_backend_load_all();
+     llama_backend_init();
+@@ -74,7 +79,7 @@ int main(int argc, char ** argv) {
+     model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+     model_params.main_gpu = 0;
+     model_params.moe_demand_slots_path = argv[2];
+-    model_params.moe_slots_per_layer = 48;
++    model_params.moe_slots_per_layer = slots;
+     model_params.moe_eamc_eviction = true;
+     model_params.moe_eamc_prefetch = prefetch;
+     model_params.moe_eamc_capacity = 8;

@@ -1,0 +1,29 @@
+model: Qwen3.6-35B-A3B-UD-Q4_K_M
+workload: 8 categories, 2 history + 1 measured per category, 24 requests/mode, 1 run
+shape: pp256 + tg64, context=512, n_batch=512, n_ubatch=256, decode_batch=1
+cache: 48 slots/Prefill wave, 96 shared slots/layer, 2 transfer pipelines
+sampling: greedy, temperature=0, seed=42
+
+mode               prefill tok/s   decode tok/s   TTFT mean ms   TPOT mean ms   decode hit   decode H2D GiB
+lru-demand                  86.7           30.5         2958.6           32.67        80.5%            56.78
+eamc-only                   87.3           19.7         2937.8           50.76        82.9%            49.91
+eamc-prefetch               65.8            9.5         3901.9          104.74        83.2%            48.96
+
+Relative to LRU:
+- EAMC-only Decode throughput: -35.46%; TPOT: +55.37%; Decode H2D: -12.10%.
+- EAMC+prefetch Decode throughput: -68.79%; TPOT: +220.58%; Decode H2D: -13.77%.
+
+Measured EAMC+prefetch:
+- Future-layer tasks: 614400
+- Submitted/completed: 1606/1606
+- Hits: 246; transfer precision: 15.32%
+- Predictive H2D: 2.860 GiB; useful: 0.438 GiB; wasted: 2.422 GiB
+
+Gates:
+- All three output token SHA-256 values are identical.
+- All three target-process VRAM peaks are 9622 MiB; the 10 GiB gate passes.
+- All demand metric conservation and failure-counter gates pass.
+- EAMC appends one complete L x E matrix per request; prefill isolation passes.
+
+This is a reduced one-run comparison. It is suitable for a quick functional
+and directional check, not for promotion or final statistical conclusions.

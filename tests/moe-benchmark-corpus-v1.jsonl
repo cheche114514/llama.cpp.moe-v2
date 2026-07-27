@@ -1,0 +1,96 @@
+{"id":"software-01","category":"software","split":"history","question":"Design a staged migration from a monolithic order service to independently deployable components while preserving transaction correctness and rollback."}
+{"id":"software-02","category":"software","split":"history","question":"Analyze a latency regression in a distributed cache and propose an evidence-driven debugging and remediation plan."}
+{"id":"software-03","category":"software","split":"history","question":"Specify the invariants, tests, and observability required for an asynchronous job scheduler that may retry work."}
+{"id":"software-04","category":"software","split":"history","question":"Compare event sourcing with conventional relational updates for a regulated inventory system."}
+{"id":"software-05","category":"software","split":"history","question":"Design a zero-downtime database schema migration that changes a heavily used identifier format."}
+{"id":"software-06","category":"software","split":"history","question":"Explain how to diagnose memory growth in a long-running C++ inference server without assuming it is a leak."}
+{"id":"software-07","category":"software","split":"history","question":"Develop a test strategy for a GPU execution pipeline with asynchronous transfers and generation tickets."}
+{"id":"software-08","category":"software","split":"history","question":"Evaluate consistency and availability tradeoffs for a globally replicated account metadata service."}
+{"id":"mathematics-01","category":"mathematics","split":"history","question":"Derive the normal equations for linear least squares and explain conditioning, rank deficiency, and regularization."}
+{"id":"mathematics-02","category":"mathematics","split":"history","question":"Compare the convergence assumptions of gradient descent, Newton's method, and a trust-region method."}
+{"id":"mathematics-03","category":"mathematics","split":"history","question":"Prove a useful form of the law of total variance and illustrate it with a hierarchical sampling example."}
+{"id":"mathematics-04","category":"mathematics","split":"history","question":"Analyze numerical error when summing a large sequence of floating-point values with mixed magnitudes."}
+{"id":"mathematics-05","category":"mathematics","split":"history","question":"Explain eigenvalue decomposition and singular value decomposition, including when each exists and how they differ."}
+{"id":"mathematics-06","category":"mathematics","split":"history","question":"Derive a dynamic programming recurrence for sequence alignment and justify its boundary conditions and complexity."}
+{"id":"mathematics-07","category":"mathematics","split":"history","question":"Explain Bayesian updating for a conjugate beta-binomial model and assess sensitivity to the prior."}
+{"id":"mathematics-08","category":"mathematics","split":"history","question":"Prove that a continuous function on a compact interval is uniformly continuous and discuss why compactness matters."}
+{"id":"medicine-01","category":"medicine","split":"history","question":"Construct a differential diagnosis framework for persistent fatigue and identify history, examination, and testing priorities."}
+{"id":"medicine-02","category":"medicine","split":"history","question":"Explain how sensitivity, specificity, prevalence, and predictive value affect interpretation of a screening test."}
+{"id":"medicine-03","category":"medicine","split":"history","question":"Compare population-level benefits and risks of two strategies for controlling hypertension."}
+{"id":"medicine-04","category":"medicine","split":"history","question":"Describe a safe clinical reasoning approach to acute abdominal pain, including urgent warning signs."}
+{"id":"medicine-05","category":"medicine","split":"history","question":"Analyze the evidence hierarchy used to decide whether a new therapy should change standard practice."}
+{"id":"medicine-06","category":"medicine","split":"history","question":"Explain antimicrobial stewardship and the tradeoffs involved in empiric treatment before culture results."}
+{"id":"medicine-07","category":"medicine","split":"history","question":"Discuss how sleep, medication, mood, and metabolic factors can interact in cognitive complaints."}
+{"id":"medicine-08","category":"medicine","split":"history","question":"Develop a monitoring and communication plan for a chronic disease with fluctuating symptoms."}
+{"id":"law-policy-01","category":"law-policy","split":"history","question":"Evaluate a proposed city facial-recognition policy using necessity, proportionality, oversight, and due-process criteria."}
+{"id":"law-policy-02","category":"law-policy","split":"history","question":"Compare regulatory approaches to platform content moderation while accounting for speech and safety concerns."}
+{"id":"law-policy-03","category":"law-policy","split":"history","question":"Analyze the procedural safeguards needed when an automated system affects eligibility for public benefits."}
+{"id":"law-policy-04","category":"law-policy","split":"history","question":"Design a transparent procurement policy for government use of high-risk artificial intelligence."}
+{"id":"law-policy-05","category":"law-policy","split":"history","question":"Assess competing policy instruments for reducing urban air pollution and their distributional effects."}
+{"id":"law-policy-06","category":"law-policy","split":"history","question":"Explain how jurisdiction and choice of law complicate a cross-border data breach dispute."}
+{"id":"law-policy-07","category":"law-policy","split":"history","question":"Compare prescriptive rules and performance standards for regulating a rapidly changing technology."}
+{"id":"law-policy-08","category":"law-policy","split":"history","question":"Develop an appeals and audit framework for administrative decisions assisted by predictive models."}
+{"id":"finance-01","category":"finance","split":"history","question":"Build a scenario-based cash-flow analysis for a capital investment with uncertain demand and input costs."}
+{"id":"finance-02","category":"finance","split":"history","question":"Explain how duration and convexity describe a bond portfolio's response to interest-rate changes."}
+{"id":"finance-03","category":"finance","split":"history","question":"Analyze working-capital deterioration even when reported revenue and accounting profit are increasing."}
+{"id":"finance-04","category":"finance","split":"history","question":"Compare discounted cash flow and relative valuation, including their most sensitive assumptions."}
+{"id":"finance-05","category":"finance","split":"history","question":"Describe a stress-testing framework for liquidity risk at a non-bank financial company."}
+{"id":"finance-06","category":"finance","split":"history","question":"Explain diversification limits when asset correlations rise during market stress."}
+{"id":"finance-07","category":"finance","split":"history","question":"Assess how inflation changes nominal returns, real purchasing power, and business financing choices."}
+{"id":"finance-08","category":"finance","split":"history","question":"Analyze the incentives and accounting signals that can make earnings quality appear stronger than cash generation."}
+{"id":"history-01","category":"history","split":"history","question":"Compare institutional, economic, and ideological explanations for the decline of a major historical empire."}
+{"id":"history-02","category":"history","split":"history","question":"Explain how historians evaluate conflicting eyewitness accounts of a political crisis."}
+{"id":"history-03","category":"history","split":"history","question":"Analyze how transport and communication technologies changed state capacity during industrialization."}
+{"id":"history-04","category":"history","split":"history","question":"Discuss the roles of local agency and global markets in a nineteenth-century colonial economy."}
+{"id":"history-05","category":"history","split":"history","question":"Compare two interpretations of why a reform movement succeeded in one region but failed in another."}
+{"id":"history-06","category":"history","split":"history","question":"Explain how demographic evidence can revise narratives based mainly on elite written sources."}
+{"id":"history-07","category":"history","split":"history","question":"Analyze continuity and change in public administration across a major regime transition."}
+{"id":"history-08","category":"history","split":"history","question":"Assess the usefulness and limitations of counterfactual reasoning in military history."}
+{"id":"science-01","category":"science","split":"history","question":"Explain the greenhouse effect from molecular absorption through planetary energy balance, including common misconceptions."}
+{"id":"science-02","category":"science","split":"history","question":"Compare natural selection, genetic drift, and gene flow as mechanisms of population change."}
+{"id":"science-03","category":"science","split":"history","question":"Describe how plate tectonics explains multiple geological observations and where uncertainty remains."}
+{"id":"science-04","category":"science","split":"history","question":"Analyze the design of an experiment intended to distinguish correlation from causation in ecology."}
+{"id":"science-05","category":"science","split":"history","question":"Explain entropy using microscopic states, macroscopic constraints, and the limits of everyday analogies."}
+{"id":"science-06","category":"science","split":"history","question":"Compare observational and experimental evidence for a proposed mechanism in neuroscience."}
+{"id":"science-07","category":"science","split":"history","question":"Derive the qualitative behavior of a damped driven oscillator across frequency regimes."}
+{"id":"science-08","category":"science","split":"history","question":"Explain how measurement uncertainty propagates through a multi-stage laboratory calculation."}
+{"id":"writing-01","category":"writing","split":"history","question":"Analyze how an unreliable narrator changes the reader's interpretation of causality and responsibility."}
+{"id":"writing-02","category":"writing","split":"history","question":"Compare the rhetorical effects of parallel structure, repetition, and strategic omission in a public speech."}
+{"id":"writing-03","category":"writing","split":"history","question":"Develop a revision plan for an essay whose evidence is strong but whose argument lacks a clear progression."}
+{"id":"writing-04","category":"writing","split":"history","question":"Explain how imagery and sentence rhythm can establish tension without explicit statements of danger."}
+{"id":"writing-05","category":"writing","split":"history","question":"Analyze how audience assumptions alter the organization and tone of a technical explanation."}
+{"id":"writing-06","category":"writing","split":"history","question":"Compare close reading with historical-contextual interpretation and show how they can support each other."}
+{"id":"writing-07","category":"writing","split":"history","question":"Diagnose common coherence problems in a multi-section report and propose precise revisions."}
+{"id":"writing-08","category":"writing","split":"history","question":"Explain how a writer can acknowledge counterarguments without weakening the central claim."}
+{"id":"software-09","category":"software","split":"measure","question":"Design failure injection experiments for a replicated storage service and define the promotion gates for recovery behavior."}
+{"id":"software-10","category":"software","split":"measure","question":"Compare bounded LRU caching with prediction-assisted replacement in a latency-sensitive inference runtime."}
+{"id":"software-11","category":"software","split":"measure","question":"Propose an architecture for request-scoped state inside a model-scoped accelerator runtime with concurrent teardown."}
+{"id":"software-12","category":"software","split":"measure","question":"Develop a benchmarking protocol that separates cold state, warm state, operating-system cache effects, and asynchronous overlap."}
+{"id":"mathematics-09","category":"mathematics","split":"measure","question":"Derive confidence intervals for a binomial proportion and compare normal, Wilson, and exact constructions."}
+{"id":"mathematics-10","category":"mathematics","split":"measure","question":"Analyze the stability and complexity of solving a linear system by inversion, LU factorization, and QR factorization."}
+{"id":"mathematics-11","category":"mathematics","split":"measure","question":"Explain Markov chain stationary distributions, detailed balance, convergence, and failure of uniqueness."}
+{"id":"mathematics-12","category":"mathematics","split":"measure","question":"Derive the bias-variance decomposition and discuss what changes outside squared-error regression."}
+{"id":"medicine-09","category":"medicine","split":"measure","question":"Explain how to evaluate a medication adverse effect when symptoms have several plausible competing causes."}
+{"id":"medicine-10","category":"medicine","split":"measure","question":"Compare screening, diagnosis, prognosis, and treatment monitoring using one chronic disease as an example."}
+{"id":"medicine-11","category":"medicine","split":"measure","question":"Develop a risk communication approach for a patient deciding between surveillance and an invasive procedure."}
+{"id":"medicine-12","category":"medicine","split":"measure","question":"Analyze why a statistically significant trial result may not produce a clinically meaningful benefit."}
+{"id":"law-policy-09","category":"law-policy","split":"measure","question":"Evaluate data-retention limits for a public safety system using rights, evidence, cost, and accountability."}
+{"id":"law-policy-10","category":"law-policy","split":"measure","question":"Compare licensing, mandatory audit, and liability regimes for high-impact automated decision systems."}
+{"id":"law-policy-11","category":"law-policy","split":"measure","question":"Design meaningful notice and contestability requirements for an algorithmic administrative decision."}
+{"id":"law-policy-12","category":"law-policy","split":"measure","question":"Analyze how emergency powers should expire, renew, and remain subject to legislative and judicial review."}
+{"id":"finance-09","category":"finance","split":"measure","question":"Construct a sensitivity analysis for a leveraged acquisition under changing rates, margins, and exit multiples."}
+{"id":"finance-10","category":"finance","split":"measure","question":"Explain how foreign-exchange exposure enters operating cash flow and compare practical hedging choices."}
+{"id":"finance-11","category":"finance","split":"measure","question":"Analyze a business that is profitable on paper but repeatedly requires external financing to continue operating."}
+{"id":"finance-12","category":"finance","split":"measure","question":"Compare value at risk, expected shortfall, and scenario analysis for communicating portfolio downside."}
+{"id":"history-09","category":"history","split":"measure","question":"Analyze how taxation, record keeping, and transport infrastructure interacted in premodern state formation."}
+{"id":"history-10","category":"history","split":"measure","question":"Compare elite political narratives with social-history evidence when interpreting a revolution."}
+{"id":"history-11","category":"history","split":"measure","question":"Explain how historians distinguish structural causes, triggering events, and contingent decisions in war origins."}
+{"id":"history-12","category":"history","split":"measure","question":"Assess how archival silences shape what can responsibly be claimed about marginalized communities."}
+{"id":"science-09","category":"science","split":"measure","question":"Explain how a scientific model can be predictively useful while relying on deliberately unrealistic assumptions."}
+{"id":"science-10","category":"science","split":"measure","question":"Design a reproducible study of a complex biological system with confounding and measurement noise."}
+{"id":"science-11","category":"science","split":"measure","question":"Compare energy, momentum, and angular momentum conservation and identify the symmetries associated with each."}
+{"id":"science-12","category":"science","split":"measure","question":"Analyze how calibration error, sampling error, and model error produce different kinds of uncertainty."}
+{"id":"writing-09","category":"writing","split":"measure","question":"Analyze how shifts in point of view redistribute sympathy and information across a narrative."}
+{"id":"writing-10","category":"writing","split":"measure","question":"Revise the conceptual structure of a policy report that mixes evidence, recommendations, and implementation details."}
+{"id":"writing-11","category":"writing","split":"measure","question":"Explain how metaphor can clarify an abstract argument while also introducing misleading implications."}
+{"id":"writing-12","category":"writing","split":"measure","question":"Compare concise and expansive prose strategies for presenting uncertainty to a technical audience."}

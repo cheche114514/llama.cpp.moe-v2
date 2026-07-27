@@ -1,0 +1,37 @@
+{
+  "before": {
+    "prefill_tok_s": 84.11253085089793,
+    "decode_tok_s": 30.700872090276786,
+    "decode_hit_rate": 73.19618225097656,
+    "decode_misses": 702646,
+    "decode_h2d_bytes": 1343566331904,
+    "tpot_ms": 32.50495661764706,
+    "vram_mib": 9920,
+    "output_sha256": "fe5029faf88be1bb44925506c0debea32c83d6e7bf32ace0b9e6c3af1ab0897b"
+  },
+  "after": {
+    "prefill_tok_s": 88.96274046420648,
+    "decode_tok_s": 50.11304185797039,
+    "decode_hit_rate": 87.80487060546875,
+    "decode_misses": 319688,
+    "decode_h2d_bytes": 611026640896,
+    "tpot_ms": 19.885448651960786,
+    "vram_mib": 9920,
+    "output_sha256": "fe5029faf88be1bb44925506c0debea32c83d6e7bf32ace0b9e6c3af1ab0897b"
+  },
+  "delta_percent": {
+    "prefill_tok_s": 5.76633417665946,
+    "decode_tok_s": 63.23002718167603,
+    "tpot_ms": -38.823334281378784,
+    "decode_misses": -54.50226714447959,
+    "decode_h2d_bytes": -54.52203390434028
+  },
+  "delta_points": {
+    "decode_hit_rate": 14.608688354492188
+  },
+  "gates": {
+    "same_output": true,
+    "same_vram": true,
+    "decode_faster": true
+  }
+}

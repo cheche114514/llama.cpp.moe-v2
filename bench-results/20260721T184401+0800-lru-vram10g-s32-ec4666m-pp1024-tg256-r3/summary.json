@@ -1,0 +1,68 @@
+{
+  "schema": "moe-v2-formal-summary-v1",
+  "mode": "lru-demand",
+  "config": {
+    "model": "/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+    "store": "build-phase2-data/Qwen3.6-35B-A3B-UD-Q4_K_M.moev2",
+    "corpus": "tests/moe-benchmark-corpus-v1.jsonl",
+    "mode": "lru-demand",
+    "slots_per_layer_per_bank": 32,
+    "banks": 2,
+    "eamc_capacity": 64,
+    "neighbors": 4,
+    "prefetch_layers": 4,
+    "prefetch_queue": 64,
+    "prompt_tokens": 1024,
+    "decode_tokens": 256,
+    "n_ctx": 2048,
+    "n_batch": 2048,
+    "n_ubatch": 512,
+    "decode_batch": 1,
+    "threads": 16,
+    "seed": 42,
+    "request_limit": 96,
+    "prompt_format": "chatml",
+    "sampler": "greedy",
+    "temperature": 0
+  },
+  "runs": 3,
+  "history_requests_per_run": 64,
+  "measured_requests_per_run": 32,
+  "measured_requests_total": 96,
+  "ttft_ms": {
+    "mean": 14458.419572916666,
+    "p50": 14405.813,
+    "p95": 14798.654
+  },
+  "tpot_ms": {
+    "mean": 39.9081529003268,
+    "p50": 37.464,
+    "p95": 64.939
+  },
+  "prefill_tokens_per_second": 70.92634157796667,
+  "decode_tokens_per_second": 25.057536551430104,
+  "demand": {
+    "required_experts": 9298518,
+    "hits": 5117394,
+    "misses": 4181124,
+    "evictions": 4181124,
+    "cache_hit_rate": 0.5503451195125934,
+    "h2d_bytes": 7992965111808,
+    "demand_stall_us": 389253300
+  },
+  "eamc": null,
+  "peak_process_vram_mib": 7590,
+  "vram_sample_sources": [
+    "target-process",
+    "target-process",
+    "target-process"
+  ],
+  "vram_10g_gate": true,
+  "vram_9g_stability_target": true,
+  "output_token_sha256": "428a159eba966962ea7c2cb5bb04cda3132a3a88f89893eae855b883ff5ba4e1",
+  "per_run_output_token_sha256": [
+    "fe5029faf88be1bb44925506c0debea32c83d6e7bf32ace0b9e6c3af1ab0897b",
+    "fe5029faf88be1bb44925506c0debea32c83d6e7bf32ace0b9e6c3af1ab0897b",
+    "fe5029faf88be1bb44925506c0debea32c83d6e7bf32ace0b9e6c3af1ab0897b"
+  ]
+}

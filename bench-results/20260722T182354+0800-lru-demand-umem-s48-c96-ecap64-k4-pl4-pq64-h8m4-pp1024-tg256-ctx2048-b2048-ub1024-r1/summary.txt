@@ -1,0 +1,58 @@
+model: Qwen3.6-35B-A3B-UD-Q4_K_M
+predictor: lru           cache: 6998 MiB GPU expert slots (HostRamStore backing)
+CUDA allocation mode: umem (managed memory; migration/oversubscription is included in timings)
+requests: 64 history + 32 measured, 1 run, 8 balanced categories
+n_prompt: 1024  n_gen: 256  repeats: 1
+context: 2048  n_batch: 2048  decode_batch: 1  sampler: greedy/temp=0/seed=42
+
+ubatch: requested=1024 effective=1024  slots=48/256 per Prefill wave, shared_cache=96/layer, transfer_pipelines=2  mode=streaming-waves
+
+phase     tokens   total_ms   per_token_ms   tok/s
+prefill     1024    21080.6          20.59     48.6
+decode       256     7576.2          29.59     33.8
+
+cache hit rate (prefill): 24.5%
+cache hit rate (decode): 87.0%
+SSD bytes read: 0.00 GiB  (HostRamStore path; store construction excluded)
+TTFT: mean=21158.34 ms p50=21222.02 ms p95=21624.77 ms
+TTFT first measured: 21222.02 ms (after 64 history requests)
+TTFT subsequent measured mean: 21156.28 ms (n=31)
+TPOT: mean=29.33 ms p50=22.50 ms p95=65.69 ms
+total per measured request: 28656.86 ms
+
+I/O breakdown (prefill, mean per token):
+  router_event_wait     6.46 ms
+  staging_wait          9.45 ms
+  demand_stall          9.45 ms
+  demand H2D           0.011 GiB/token
+  mapping H2D          0.000 GiB/token
+
+Profiler breakdown (prefill, mean per token):
+  EAMC telemetry/prediction disabled by design
+  router_boundaries     0.04 /token
+  expert_waves          0.19 /token
+  required_experts      8.04 /token
+  cache_hits            1.97 /token
+  cache_misses          6.07 /token
+
+I/O breakdown (decode, mean per token):
+  router_event_wait     5.77 ms
+  staging_wait          0.45 ms
+  demand_stall          0.45 ms
+  demand H2D           0.074 GiB/token
+  mapping H2D          0.000 GiB/token
+
+Profiler breakdown (decode, mean per token):
+  router_boundaries    40.00 /token
+  expert_waves         40.00 /token
+  required_experts    320.00 /token
+  cache_hits          278.29 /token
+  cache_misses         41.71 /token
+
+Wall/profile reconciliation: GPU compute wall is not separately instrumented; event waits are reported above
+VRAM global: initial=0.00 GiB peak=15.53 GiB min_free=28.87 GiB / total=44.99 GiB (exceeds 10 GiB target; informational)
+VRAM process-reported: 0.36 GiB (known to undercount cudaMallocManaged residency)
+expert slots: 6998 MiB; DRAM peak (process): 39.19 GiB
+demand H2D: prefill=353.66 GiB decode=608.19 GiB
+failures: capacity=0 stale=0 transfer=0 compute=0
+output token SHA-256: 4b56ddddfb802bac23293cee130ed148bb41df93ce5a1d9ff9efe6adadeefc12

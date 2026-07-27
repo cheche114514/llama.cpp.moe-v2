@@ -1,0 +1,19 @@
+mode: lru-demand
+model: Qwen3.6-35B-A3B-UD-Q4_K_M
+requests: 64 history + 32 measured per run, 3 independent runs
+shape: pp1024 + tg256, context=2048, n_batch=2048, n_ubatch=512, decode_batch=1
+cache: s32 per layer per bank, 2 banks, expert cache approximately 4666 MiB
+peak process VRAM: 7590 MiB (10 GiB gate: PASS; 9 GiB target: PASS)
+
+performance over 96 measured requests:
+  prefill: 70.926 tok/s
+  decode:  25.058 tok/s
+  TTFT:    mean=14458.420 ms p50=14405.813 ms p95=14798.654 ms
+  TPOT:    mean=39.908 ms p50=37.464 ms p95=64.939 ms
+
+measured demand-cache accounting:
+  required=9298518 hits=5117394 misses=4181124 evictions=4181124
+  hit rate=55.035%
+  H2D=7444.029 GiB demand_stall=389.253 s
+
+output token SHA-256: 428a159eba966962ea7c2cb5bb04cda3132a3a88f89893eae855b883ff5ba4e1

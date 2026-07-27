@@ -1,0 +1,20 @@
+ M docs/architecture.md
+ M docs/integration-map.md
+ M docs/v2-progress.md
+ M src/llama-model.cpp
+ M src/llama-model.h
+ M src/llama-moe-demand.cpp
+ M src/llama-moe-demand.h
+ M tests/CMakeLists.txt
+ M tests/test-moe-demand.cpp
+ M tests/test-moe-prefetch-runtime.cpp
+?? bench-results/
+?? docs/benchmarks/moe-v2/unified-cache-gate/
+?? scripts/moe-v2/run-formal-lru-benchmark.sh
+?? scripts/moe-v2/run-formal-s32-benchmark.sh
+?? scripts/moe-v2/run-reduced-moe-benchmark.sh
+?? scripts/moe-v2/summarize-formal-benchmark.py
+?? scripts/moe-v2/summarize-formal-lru-benchmark.py
+?? scripts/moe-v2/summarize-reduced-moe-benchmark.py
+?? tests/moe-benchmark-corpus-v1.jsonl
+?? tests/test-moe-benchmark-runtime.cpp

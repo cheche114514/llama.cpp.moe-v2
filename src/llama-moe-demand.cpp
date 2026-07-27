@@ -71,8 +71,8 @@ llama_moe_bank_ticket llama_moe_bank_pipeline::begin(uint32_t layer, uint32_t ba
         throw std::invalid_argument("invalid MoE bank transfer ticket");
     }
     auto & state = banks_[bank];
-    if (state.phase != llama_moe_bank_phase::idle && state.phase != llama_moe_bank_phase::compute_queued) {
-        throw std::runtime_error("MoE bank reused before its compute ticket was queued");
+    if (state.phase != llama_moe_bank_phase::idle) {
+        throw std::runtime_error("MoE bank reused before its compute ticket was retired");
     }
     state.ticket = {state.ticket.generation + 1, layer, bank, wave};
     state.phase = llama_moe_bank_phase::transfer_pending;
@@ -92,6 +92,14 @@ bool llama_moe_bank_pipeline::mark_compute_queued(const llama_moe_bank_ticket & 
         return false;
     }
     banks_[ticket.bank].phase = llama_moe_bank_phase::compute_queued;
+    return true;
+}
+
+bool llama_moe_bank_pipeline::retire(const llama_moe_bank_ticket & ticket) {
+    if (!matches(ticket, llama_moe_bank_phase::compute_queued)) {
+        return false;
+    }
+    banks_[ticket.bank].phase = llama_moe_bank_phase::idle;
     return true;
 }
 
@@ -191,11 +199,10 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
         const llama_moe_wave_plan & plan,
         const std::vector<int32_t> & page_table,
         uint32_t n_expert_used,
-        uint32_t n_slots,
-        uint32_t bank,
+        uint32_t n_physical_slots,
         uint32_t wave_index) {
     if (logical_ids.empty() || n_expert_used == 0 || logical_ids.size() % n_expert_used != 0 ||
-            n_slots < n_expert_used || bank >= 2 || wave_index >= plan.max_waves ||
+            n_physical_slots < n_expert_used || wave_index >= plan.max_waves ||
             page_table.empty()) {
         throw std::invalid_argument("invalid MoE packed-route dimensions");
     }
@@ -206,14 +213,12 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
     result.token_indices.resize(n_tokens);
     result.physical_slots.resize(logical_ids.size());
     result.presence.resize(logical_ids.size());
-    const int32_t bank_offset = (int32_t) (bank * n_slots);
-
     for (size_t token = 0; token < n_tokens; ++token) {
         result.token_indices[token] = (int32_t) token;
         for (size_t route = 0; route < n_expert_used; ++route) {
             const size_t index = token * n_expert_used + route;
             result.route_indices[index] = (int32_t) index;
-            result.physical_slots[index] = bank_offset + (int32_t) route;
+            result.physical_slots[index] = (int32_t) route;
         }
     }
     if (wave_index >= plan.waves.size()) {
@@ -246,7 +251,7 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
         const bool active_token = packed_token < active_tokens.size();
         const size_t source_token = active_token ? active_tokens[packed_token] : 0;
         result.token_indices[packed_token] = (int32_t) source_token;
-        std::vector<uint8_t> used_slots(n_slots);
+        std::vector<uint8_t> used_slots(n_physical_slots);
 
         for (size_t route = 0; route < n_expert_used; ++route) {
             const size_t packed = packed_token * n_expert_used + route;
@@ -260,10 +265,10 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
                 continue;
             }
             const int32_t slot = page_table[logical];
-            if (slot < 0 || (uint32_t) slot >= n_slots || used_slots[(size_t) slot]) {
+            if (slot < 0 || (uint32_t) slot >= n_physical_slots || used_slots[(size_t) slot]) {
                 throw std::runtime_error("MoE packed route has an invalid or duplicate active slot");
             }
-            result.physical_slots[packed] = bank_offset + slot;
+            result.physical_slots[packed] = slot;
             result.presence[packed] = 1.0f;
             used_slots[(size_t) slot] = 1;
         }
@@ -280,7 +285,7 @@ llama_moe_packed_routes llama_moe_pack_wave_routes(
             if (dummy_slot == used_slots.size()) {
                 throw std::runtime_error("MoE packed route has no distinct padding slot");
             }
-            result.physical_slots[packed] = bank_offset + (int32_t) dummy_slot;
+            result.physical_slots[packed] = (int32_t) dummy_slot;
             used_slots[dummy_slot++] = 1;
         }
     }
@@ -564,6 +569,29 @@ bool llama_moe_lru_slot_cache::release(const llama_moe_slot_ticket & ticket) {
     return true;
 }
 
+bool llama_moe_lru_slot_cache::abort(const llama_moe_slot_ticket & ticket) {
+    if (ticket.id == 0 || !records_match(slots_, ticket)) {
+        return false;
+    }
+    for (const auto & ref : ticket.refs) {
+        auto & record = slots_[ref.slot];
+        if (record.state == llama_moe_slot_state::h2d_pending) {
+            page_table_[(size_t) record.logical_expert] = -1;
+            record.logical_expert = -1;
+            record.generation++;
+            record.references = 0;
+            record.state = llama_moe_slot_state::empty;
+            continue;
+        }
+        record.references--;
+        if (record.references == 0) {
+            record.state = llama_moe_slot_state::resident;
+        }
+    }
+    version_++;
+    return true;
+}
+
 bool llama_moe_lru_slot_cache::complete_prefetch(const llama_moe_prefetch_slot_ticket & ticket) {
     if (ticket.slot >= slots_.size()) {
         return false;
@@ -633,6 +661,7 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
     n_expert_(n_expert),
     n_expert_used_(n_expert_used),
     n_slots_(n_slots),
+    n_cache_slots_(std::min<uint32_t>(n_expert, n_slots > n_expert / 2 ? n_expert : 2 * n_slots)),
     prefetch_enabled_(prefetch_enabled),
     predicted_experts_(prefetch_enabled ? (size_t) n_layer * n_expert : 0) {
     const auto & manifest = store_.manifest();
@@ -642,6 +671,9 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
     }
     if (n_slots < n_expert_used || n_slots > n_expert) {
         throw std::runtime_error("Phase 4 slots per layer must cover decode top-k and not exceed expert count");
+    }
+    if (n_cache_slots_ < n_slots_) {
+        throw std::runtime_error("shared demand MoE cache must cover one Prefill wave");
     }
     if (prefetch_enabled && prefetch_queue_capacity == 0) {
         throw std::runtime_error("Phase 9 prefetch requires a bounded non-zero queue");
@@ -743,7 +775,7 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
                 ctx_.get(), source.up, n_expert, 2 * n_slots, "blk." + std::to_string(il) + ".ffn_up_demand_slots.weight");
         }
         layers_.push_back(slots);
-        states_.emplace_back(n_expert, n_slots);
+        states_.emplace_back(n_expert, n_cache_slots_);
     }
 
     buffer_.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_.get(), buft));
@@ -775,7 +807,7 @@ llama_moe_demand_runtime::llama_moe_demand_runtime(
 llama_moe_demand_runtime::~llama_moe_demand_runtime() {
     if (prefetch_in_flight_ && prefetch_ready_event_) {
         ggml_backend_event_synchronize(prefetch_ready_event_.get());
-        states_[prefetch_in_flight_->task.target_layer].caches[0].complete_prefetch(
+        states_[prefetch_in_flight_->task.target_layer].cache.complete_prefetch(
             prefetch_in_flight_->slot_ticket);
         prefetch_in_flight_.reset();
     }
@@ -852,6 +884,14 @@ bool llama_moe_demand_runtime::prepare(
         }
 
         auto & state = states_[il];
+        if (wave_index == 0 && wave_count == 1) {
+            for (uint32_t pipeline_bank = 0; pipeline_bank < 2; ++pipeline_bank) {
+                retire_pipeline_bank(pipeline_bank);
+            }
+            if (state.pending_waves[0] || state.pending_waves[1]) {
+                throw std::runtime_error("one-wave decode found an orphaned Prefill cache ticket");
+            }
+        }
         const bool staged_current = state.staged_waves[bank] &&
             state.staged_waves[bank]->wave == wave_index;
         if (state.staged_waves[bank] && !staged_current) {
@@ -866,20 +906,7 @@ bool llama_moe_demand_runtime::prepare(
             metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                 wait_end - wait_start).count();
         } else if (bank_pipeline_.has_compute_ticket(bank)) {
-            const auto reuse_start = std::chrono::steady_clock::now();
-            // The old ready event protects pinned source staging from being
-            // overwritten while the transfer stream is still reading it.
-            ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
-            const auto reuse_end = std::chrono::steady_clock::now();
-            metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
-                reuse_end - reuse_start).count();
-            metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
-                reuse_end - reuse_start).count();
-            // The transfer stream must not overwrite this bank until the
-            // previous expert split has finished on the compute stream.
-            ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[bank].get());
-            metrics_.compute_done_waits++;
-            metrics_.bank_reuses++;
+            retire_pipeline_bank(bank);
         }
 
         void * router_data = nullptr;
@@ -896,9 +923,6 @@ bool llama_moe_demand_runtime::prepare(
         }
 
         if (wave_index == 0) {
-            release_pending(state, 0);
-            release_pending(state, 1);
-
             std::vector<int32_t> ids(bytes / sizeof(int32_t));
             std::memcpy(ids.data(), router_data, bytes);
             llama_moe_eamc_decision eamc_decision;
@@ -926,8 +950,6 @@ bool llama_moe_demand_runtime::prepare(
                 enqueue_prefetch(
                     eamc_decision, *eamc_request, il);
             }
-        } else if (!staged_current) {
-            release_pending(state, bank);
         }
 
         if (!state.wave_plan || state.wave_plan->max_waves != (uint32_t) wave_count) {
@@ -953,7 +975,7 @@ bool llama_moe_demand_runtime::prepare(
                 for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
                     wave_ids.push_back((int32_t) logical);
                 }
-                cache_plan = state.caches[bank].plan(
+                cache_plan = state.cache.plan(
                     wave_ids, state.eamc_victim_priorities.empty() ? nullptr : &state.eamc_victim_priorities);
             }
         } else if (staged_current) {
@@ -965,10 +987,10 @@ bool llama_moe_demand_runtime::prepare(
         if (nonempty) {
             for (uint32_t logical : state.wave_plan->waves[(size_t) wave_index]) {
                 const int32_t slot = cache_plan.page_table_after[logical];
-                if (slot < 0 || (uint32_t) slot >= n_slots_) {
+                if (slot < 0 || (uint32_t) slot >= n_cache_slots_) {
                     throw std::runtime_error("demand MoE wave lost a required expert mapping");
                 }
-                safe_page[logical] = slot + (int32_t) (bank * n_slots_);
+                safe_page[logical] = slot;
                 presence[logical] = 1.0f;
             }
         }
@@ -984,7 +1006,7 @@ bool llama_moe_demand_runtime::prepare(
             packed = llama_moe_pack_wave_routes(
                 state.logical_ids, *state.wave_plan,
                 nonempty ? cache_plan.page_table_after : empty_page,
-                n_expert_used_, n_slots_, bank, (uint32_t) wave_index);
+                n_expert_used_, n_cache_slots_, (uint32_t) wave_index);
         }
 
         auto stage_experts = [&](const llama_moe_slot_plan & plan, uint32_t stage_bank) {
@@ -1018,18 +1040,18 @@ bool llama_moe_demand_runtime::prepare(
             for (const auto & load : plan.loads) {
                 result += upload_slice(
                     transfer_backend_.get(), slots.down, il, load.logical_expert, load.slot,
-                    stage_bank, llama_moe_expert_kind::down, transfer_data, transfer_size, staging_offset);
+                    llama_moe_expert_kind::down, transfer_data, transfer_size, staging_offset);
                 if (slots.gate_up != nullptr) {
                     result += upload_slice(
                         transfer_backend_.get(), slots.gate_up, il, load.logical_expert, load.slot,
-                        stage_bank, llama_moe_expert_kind::gate_up, transfer_data, transfer_size, staging_offset);
+                        llama_moe_expert_kind::gate_up, transfer_data, transfer_size, staging_offset);
                 } else {
                     result += upload_slice(
                         transfer_backend_.get(), slots.gate, il, load.logical_expert, load.slot,
-                        stage_bank, llama_moe_expert_kind::gate, transfer_data, transfer_size, staging_offset);
+                        llama_moe_expert_kind::gate, transfer_data, transfer_size, staging_offset);
                     result += upload_slice(
                         transfer_backend_.get(), slots.up, il, load.logical_expert, load.slot,
-                        stage_bank, llama_moe_expert_kind::up, transfer_data, transfer_size, staging_offset);
+                        llama_moe_expert_kind::up, transfer_data, transfer_size, staging_offset);
                 }
             }
             if (staging_offset != transfer_size || result != transfer_size) {
@@ -1093,7 +1115,13 @@ bool llama_moe_demand_runtime::prepare(
 
         if (nonempty) {
             if (!staged_current) {
-                state.pending_tickets[bank] = state.caches[bank].commit(cache_plan, next_ticket_id_++);
+                if (state.pending_waves[bank]) {
+                    throw std::runtime_error("demand MoE bank already owns a cache ticket");
+                }
+                state.pending_waves[bank] = layer_state::pending_wave{
+                    state.cache.commit(cache_plan, next_ticket_id_++),
+                    current_pipeline_ticket.generation,
+                    wave_index};
                 metrics_.cache_hits += cache_plan.hits;
                 metrics_.cache_misses += cache_plan.misses;
                 metrics_.evictions += cache_plan.evictions;
@@ -1122,17 +1150,7 @@ bool llama_moe_demand_runtime::prepare(
                 throw std::runtime_error("duplicate demand MoE staged wave");
             }
             if (bank_pipeline_.has_compute_ticket(next_bank)) {
-                const auto reuse_start = std::chrono::steady_clock::now();
-                ggml_backend_event_synchronize(transfer_ready_events_[next_bank].get());
-                const auto reuse_end = std::chrono::steady_clock::now();
-                metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
-                    reuse_end - reuse_start).count();
-                metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
-                    reuse_end - reuse_start).count();
-                ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[next_bank].get());
-                metrics_.compute_done_waits++;
-                metrics_.bank_reuses++;
-                release_pending(state, next_bank);
+                retire_pipeline_bank(next_bank);
             } else if (bank_pipeline_.phase(next_bank) != llama_moe_bank_phase::idle) {
                 throw std::runtime_error("next demand MoE bank has no compute completion ticket");
             }
@@ -1142,7 +1160,7 @@ bool llama_moe_demand_runtime::prepare(
             for (uint32_t logical : state.wave_plan->waves[(size_t) next_wave]) {
                 next_ids.push_back((int32_t) logical);
             }
-            auto next_plan = state.caches[next_bank].plan(
+            auto next_plan = state.cache.plan(
                 next_ids, state.eamc_victim_priorities.empty() ? nullptr : &state.eamc_victim_priorities);
             const auto next_pipeline_ticket = bank_pipeline_.begin(il, next_bank, next_wave);
             active_pipeline_tickets.push_back(next_pipeline_ticket);
@@ -1151,7 +1169,13 @@ bool llama_moe_demand_runtime::prepare(
             if (!bank_pipeline_.mark_transfer_ready(next_pipeline_ticket)) {
                 throw std::runtime_error("stale demand MoE lookahead transfer ticket");
             }
-            state.pending_tickets[next_bank] = state.caches[next_bank].commit(next_plan, next_ticket_id_++);
+            if (state.pending_waves[next_bank]) {
+                throw std::runtime_error("lookahead demand MoE bank already owns a cache ticket");
+            }
+            state.pending_waves[next_bank] = layer_state::pending_wave{
+                state.cache.commit(next_plan, next_ticket_id_++),
+                next_pipeline_ticket.generation,
+                next_wave};
             metrics_.cache_hits += next_plan.hits;
             metrics_.cache_misses += next_plan.misses;
             metrics_.evictions += next_plan.evictions;
@@ -1174,7 +1198,9 @@ bool llama_moe_demand_runtime::prepare(
         for (auto it = active_pipeline_tickets.rbegin(); it != active_pipeline_tickets.rend(); ++it) {
             ggml_backend_event_record(transfer_ready_events_[it->bank].get(), transfer_backend_.get());
             ggml_backend_event_synchronize(transfer_ready_events_[it->bank].get());
-            if (!bank_pipeline_.cancel(*it)) {
+            if (bank_pipeline_.cancel(*it)) {
+                abort_pending(*it);
+            } else {
                 metrics_.stale_ticket_rejections++;
             }
         }
@@ -1240,6 +1266,10 @@ uint32_t llama_moe_demand_runtime::n_slots() const {
     return n_slots_;
 }
 
+uint32_t llama_moe_demand_runtime::n_cache_slots() const {
+    return n_cache_slots_;
+}
+
 size_t llama_moe_demand_runtime::host_bytes() const {
     return store_.size();
 }
@@ -1257,7 +1287,7 @@ void llama_moe_demand_runtime::cancel_prefetch(llama_moe_eamc_request & request)
     delta.canceled = prefetch_queue_->cancel_epoch(request.epoch());
     if (prefetch_in_flight_ && prefetch_in_flight_->task.request_epoch == request.epoch()) {
         ggml_backend_event_synchronize(prefetch_ready_event_.get());
-        auto & cache = states_[prefetch_in_flight_->task.target_layer].caches[0];
+        auto & cache = states_[prefetch_in_flight_->task.target_layer].cache;
         if (!cache.complete_prefetch(prefetch_in_flight_->slot_ticket)) {
             metrics_.stale_ticket_rejections++;
         }
@@ -1328,7 +1358,7 @@ void llama_moe_demand_runtime::reconcile_prefetch(
 
     auto & in_flight = *prefetch_in_flight_;
     ggml_backend_event_synchronize(prefetch_ready_event_.get());
-    auto & cache = states_[in_flight.task.target_layer].caches[0];
+    auto & cache = states_[in_flight.task.target_layer].cache;
     delta.completed = 1;
     const bool valid = cache.complete_prefetch(in_flight.slot_ticket);
     const bool useful = valid && in_flight.task.request_epoch == request.epoch() &&
@@ -1409,7 +1439,7 @@ void llama_moe_demand_runtime::submit_prefetch(
     llama_moe_prefetch_runtime_delta delta;
     while (const auto next = prefetch_queue_->pop(request.epoch(), current_layer)) {
         const auto task = *next;
-        auto & cache = states_[task.target_layer].caches[0];
+        auto & cache = states_[task.target_layer].cache;
         llama_moe_slot_plan plan;
         try {
             plan = cache.plan_prefetch(task.logical_expert);
@@ -1429,15 +1459,15 @@ void llama_moe_demand_runtime::submit_prefetch(
             const auto & slots = layers_[task.target_layer];
             const auto & load = plan.loads.front();
             upload_slice(transfer_backend_.get(), slots.down, task.target_layer, task.logical_expert,
-                load.slot, 0, llama_moe_expert_kind::down, data, bytes, offset);
+                load.slot, llama_moe_expert_kind::down, data, bytes, offset);
             if (slots.gate_up != nullptr) {
                 upload_slice(transfer_backend_.get(), slots.gate_up, task.target_layer, task.logical_expert,
-                    load.slot, 0, llama_moe_expert_kind::gate_up, data, bytes, offset);
+                    load.slot, llama_moe_expert_kind::gate_up, data, bytes, offset);
             } else {
                 upload_slice(transfer_backend_.get(), slots.gate, task.target_layer, task.logical_expert,
-                    load.slot, 0, llama_moe_expert_kind::gate, data, bytes, offset);
+                    load.slot, llama_moe_expert_kind::gate, data, bytes, offset);
                 upload_slice(transfer_backend_.get(), slots.up, task.target_layer, task.logical_expert,
-                    load.slot, 0, llama_moe_expert_kind::up, data, bytes, offset);
+                    load.slot, llama_moe_expert_kind::up, data, bytes, offset);
             }
             if (offset != bytes) {
                 throw std::runtime_error("prefetch MoE staging byte count mismatch");
@@ -1487,12 +1517,11 @@ size_t llama_moe_demand_runtime::upload_slice(
         uint32_t layer,
         uint32_t expert,
         uint32_t slot,
-        uint32_t bank,
         llama_moe_expert_kind kind,
         uint8_t * staging,
         size_t staging_size,
         size_t & staging_offset) {
-    if (backend != transfer_backend_.get() || dst == nullptr || slot >= n_slots_ || bank >= 2) {
+    if (backend != transfer_backend_.get() || dst == nullptr || slot >= n_cache_slots_) {
         throw std::runtime_error("invalid demand MoE upload destination");
     }
     const auto & entry = find_entry(layer, expert, kind);
@@ -1504,9 +1533,8 @@ size_t llama_moe_demand_runtime::upload_slice(
         throw std::runtime_error("demand MoE pinned staging capacity exceeded");
     }
     std::memcpy(staging + staging_offset, slice.first, slice.second);
-    const size_t physical_slot = (size_t) bank * n_slots_ + slot;
     ggml_backend_tensor_set_async(
-        backend, dst, staging + staging_offset, physical_slot * dst->nb[2], slice.second);
+        backend, dst, staging + staging_offset, (size_t) slot * dst->nb[2], slice.second);
     staging_offset += slice.second;
     return slice.second;
 }
@@ -1524,16 +1552,69 @@ llama_moe_demand_runtime::layer_bank llama_moe_demand_runtime::find_layer_bank(
     throw std::runtime_error("demand MoE boundary has an unknown page table");
 }
 
-void llama_moe_demand_runtime::release_pending(layer_state & state, uint32_t bank) {
-    if (bank >= state.pending_tickets.size() || !state.pending_tickets[bank]) {
+void llama_moe_demand_runtime::release_pending(const llama_moe_bank_ticket & pipeline_ticket) {
+    if (pipeline_ticket.layer >= states_.size() || pipeline_ticket.bank >= 2) {
+        metrics_.stale_ticket_rejections++;
+        throw std::runtime_error("demand MoE pipeline ticket is out of range");
+    }
+    auto & state = states_[pipeline_ticket.layer];
+    auto & pending = state.pending_waves[pipeline_ticket.bank];
+    if (!pending) {
         return;
     }
-    const auto & ticket = *state.pending_tickets[bank];
-    if (!state.caches[bank].complete(ticket) || !state.caches[bank].release(ticket)) {
+    if (pending->pipeline_generation != pipeline_ticket.generation ||
+            pending->wave != pipeline_ticket.wave) {
+        metrics_.stale_ticket_rejections++;
+        throw std::runtime_error("demand MoE pipeline and cache tickets disagree");
+    }
+    if (!state.cache.complete(pending->slot_ticket) || !state.cache.release(pending->slot_ticket)) {
         metrics_.stale_ticket_rejections++;
         throw std::runtime_error("stale demand MoE completion ticket");
     }
-    state.pending_tickets[bank].reset();
+    pending.reset();
+}
+
+void llama_moe_demand_runtime::abort_pending(const llama_moe_bank_ticket & pipeline_ticket) {
+    if (pipeline_ticket.layer >= states_.size() || pipeline_ticket.bank >= 2) {
+        metrics_.stale_ticket_rejections++;
+        throw std::runtime_error("demand MoE pipeline ticket is out of range");
+    }
+    auto & pending = states_[pipeline_ticket.layer].pending_waves[pipeline_ticket.bank];
+    if (!pending) {
+        return;
+    }
+    if (pending->pipeline_generation != pipeline_ticket.generation ||
+            pending->wave != pipeline_ticket.wave) {
+        metrics_.stale_ticket_rejections++;
+        throw std::runtime_error("demand MoE pipeline and cache tickets disagree");
+    }
+    if (!states_[pipeline_ticket.layer].cache.abort(pending->slot_ticket)) {
+        metrics_.stale_ticket_rejections++;
+        throw std::runtime_error("stale demand MoE abort ticket");
+    }
+    pending.reset();
+}
+
+void llama_moe_demand_runtime::retire_pipeline_bank(uint32_t bank) {
+    if (bank >= 2 || !bank_pipeline_.has_compute_ticket(bank)) {
+        return;
+    }
+    const auto pipeline_ticket = bank_pipeline_.current(bank);
+    const auto reuse_start = std::chrono::steady_clock::now();
+    ggml_backend_event_synchronize(transfer_ready_events_[bank].get());
+    const auto reuse_end = std::chrono::steady_clock::now();
+    metrics_.staging_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+        reuse_end - reuse_start).count();
+    metrics_.demand_stall_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+        reuse_end - reuse_start).count();
+    ggml_backend_event_wait(transfer_backend_.get(), compute_done_events_[bank].get());
+    metrics_.compute_done_waits++;
+    metrics_.bank_reuses++;
+    release_pending(pipeline_ticket);
+    if (!bank_pipeline_.retire(pipeline_ticket)) {
+        metrics_.stale_ticket_rejections++;
+        throw std::runtime_error("failed to retire demand MoE pipeline ticket");
+    }
 }
 
 void llama_moe_demand_runtime::ensure_router_staging(size_t size) {

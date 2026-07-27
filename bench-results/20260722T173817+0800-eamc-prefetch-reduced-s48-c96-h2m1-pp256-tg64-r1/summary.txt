@@ -1,0 +1,23 @@
+model: Qwen3.6-35B-A3B-UD-Q4_K_M
+mode: eamc-prefetch
+requests: 16 history + 8 measured, 1 run, 8 balanced categories
+shape: pp256 + tg64, context=512, n_batch=512, n_ubatch=256, decode_batch=1
+cache: 48 slots/Prefill wave, 96 shared slots/layer, 2 transfer pipelines
+peak process VRAM: 9622 MiB (10 GiB gate: PASS)
+
+phase     tokens   total_ms   per_token_ms   tok/s
+prefill     2048    31136.9          15.20     65.8
+decode       512    53715.7         104.91      9.5
+
+cache hit rate (prefill): 31.3%
+cache hit rate (decode): 83.2%
+TTFT: mean=3901.91 ms p50=4138.99 ms p95=4722.70 ms
+TPOT: mean=104.74 ms p50=91.78 ms p95=178.66 ms
+demand H2D: prefill=66.47 GiB decode=48.96 GiB
+
+measured decode EAMC:
+  observations=20480 queries=20480 appends=8 replacements=0
+  victim selections=27505 tasks=614400 submitted=1606 hits=246
+  predictive H2D=2.860 GiB useful=0.438 GiB wasted=2.422 GiB
+
+output token SHA-256: aee58a6369fd4fc3be5283172b2d8bddb1b861a1a23e7102355843fa96c76448

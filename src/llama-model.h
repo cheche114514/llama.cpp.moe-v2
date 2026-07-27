@@ -20,6 +20,7 @@ struct llama_model_loader;
 class llama_moe_static_runtime;
 class llama_moe_eamc_corpus;
 class llama_moe_eamc_request;
+struct llama_moe_demand_metrics;
 
 // available models
 enum llm_type {
@@ -665,6 +666,7 @@ struct llama_model {
     llm_moe_graph_config moe_graph_config(int il) const;
     bool moe_static_slots_enabled() const;
     bool moe_demand_slots_enabled() const;
+    llama_moe_demand_metrics moe_demand_metrics() const;
     llama_moe_eamc_corpus * moe_eamc_corpus() const;
     void moe_eamc_prefetch_cancel(llama_moe_eamc_request & request) const;
     ggml_status moe_demand_prepare(

@@ -1,0 +1,9 @@
+196d14623aca5e13e9bc3054b09e414cf3305b276262c5847f236f42d26d6b37  bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3/run-1/result.json
+cabd562cfc46ad15b4262ae7ea6bea761b742e1c9df26f367ec45b87cbe015ce  bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3/run-2/result.json
+aa23e3b872a8b99722119f645954b1bdff460b99145e2426364f38e89b946dd9  bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3/run-3/result.json
+a966701da2b7fbd2f47c250b5e0a3ae6015d1e49d12f37d53b7cdb132ca69949  bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3/run-1/result.json.requests.jsonl
+b06f901e48a131bdfb4c08d255ce7c022dde9df9d2f6b49f5b7cd5162d4bfd1f  bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3/run-2/result.json.requests.jsonl
+297709d6c0fdcb297fe172f78cd668558ae69a5b13183406cec37c927cfc9fed  bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3/run-3/result.json.requests.jsonl
+f2c2ba37184c8a12ffa119eb642985ee05542d1a315175e21a190106fa887eb2  bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3/run-1/gpu-process.csv
+fc5a7bb51596c23fd46a2d34f228a0f697d0756e546a6faf1cb102b616f21ca7  bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3/run-2/gpu-process.csv
+0bdc94eeb21c8b0c741462aaed24ca6a5c37decb29b801af28f58710a0cf01a5  bench-results/20260721T205719+0800-eamc-only-vram10g-s32-ec4666m-ecap64-k4-pp1024-tg256-r3/run-3/gpu-process.csv

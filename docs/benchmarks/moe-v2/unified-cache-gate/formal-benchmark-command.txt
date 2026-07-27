@@ -1,0 +1,1 @@
+sg docker -c 'docker exec -w /workspace llama-moe-v2-dev bash -lc "REPETITIONS=1 SLOTS=48 BUILD_DIR=build-phase9-gate RESULT_ROOT=bench-results scripts/moe-v2/run-formal-lru-benchmark.sh"'

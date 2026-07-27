@@ -1,0 +1,86 @@
+diff --git a/docs/v2-progress.md b/docs/v2-progress.md
+index 63c9ac38f..c2bc01ca0 100644
+--- a/docs/v2-progress.md
++++ b/docs/v2-progress.md
+@@ -989,3 +989,33 @@ require all of these prefill counters to remain zero:
+ - EAMC prefetch tasks
+ - EAMC corpus appends
+ - synchronous EAMC sidecar writes
++
++## Post-Phase 9 formal s32 evaluation
++
++Status: IN PROGRESS.
++
++This evaluation does not change the Phase 9 runtime policy. It adds a
++reproducible, configurable, same-process request harness for the bounded-memory
++comparison requested by the user:
++
++- Model: `Qwen3.6-35B-A3B-UD-Q4_K_M`.
++- Modes: LRU-demand, decode EAMC-only, and decode EAMC+prefetch.
++- Capacity: 32 expert slots per layer per bank, with a 10 GiB process peak
++  gate and a 9 GiB preferred stability ceiling.
++- Corpus: eight semantic categories, twelve requests per category. The first
++  eight requests per category form a 64-request history stage; the remaining
++  four form a 32-request measured stage.
++- Each request presents exactly 1024 model input tokens and performs 256
++  batch-1 decode steps. Context is 2048, `n_batch=2048`, and
++  `n_ubatch=512`; slot pressure must not alter the requested micro-batch.
++- Greedy sampling is deterministic and records seed 42. Each mode runs three
++  independent repetitions, recreating model, context, LRU state, and EAMC
++  corpus for every repetition.
++- Prefill remains outside EAMC in both enabled modes. The same prompt stream,
++  order, and output-length contract is used in all three modes.
++- Result directories use their actual `Asia/Shanghai` start time with an
++  explicit `+0800` offset and are written only below `bench-results/`.
++
++No performance result is recorded as complete until the configurable runner,
++corpus validation, output parity, per-process VRAM sampling, raw checksums, and
++three per-mode `summary.txt` files have passed.
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 43a01b73d..b4adf80b2 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2259,6 +2259,10 @@ bool llama_model::moe_demand_slots_enabled() const {
+     return pimpl->moe_demand != nullptr;
+ }
+ 
++llama_moe_demand_metrics llama_model::moe_demand_metrics() const {
++    return pimpl->moe_demand ? pimpl->moe_demand->metrics() : llama_moe_demand_metrics{};
++}
++
+ llama_moe_eamc_corpus * llama_model::moe_eamc_corpus() const {
+     return pimpl->moe_eamc.get();
+ }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 783157920..a882913f3 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -20,6 +20,7 @@ struct llama_model_loader;
+ class llama_moe_static_runtime;
+ class llama_moe_eamc_corpus;
+ class llama_moe_eamc_request;
++struct llama_moe_demand_metrics;
+ 
+ // available models
+ enum llm_type {
+@@ -665,6 +666,7 @@ struct llama_model {
+     llm_moe_graph_config moe_graph_config(int il) const;
+     bool moe_static_slots_enabled() const;
+     bool moe_demand_slots_enabled() const;
++    llama_moe_demand_metrics moe_demand_metrics() const;
+     llama_moe_eamc_corpus * moe_eamc_corpus() const;
+     void moe_eamc_prefetch_cancel(llama_moe_eamc_request & request) const;
+     ggml_status moe_demand_prepare(
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index fcd1cfa88..032c548cd 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -214,6 +214,8 @@ llama_build(test-moe-eamc.cpp)
+ target_include_directories(test-moe-eamc PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_test(test-moe-eamc)
+ llama_build(test-moe-prefetch-runtime.cpp)
++llama_build(test-moe-benchmark-runtime.cpp)
++target_include_directories(test-moe-benchmark-runtime PRIVATE ${PROJECT_SOURCE_DIR}/src)
+ llama_build(test-moe-scheduler.cpp)
+ llama_test(test-moe-scheduler)
+ llama_build_and_test(test-jinja.cpp)

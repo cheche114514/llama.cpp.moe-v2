@@ -1,0 +1,4 @@
+1a4bb953afc5418270e6ac27c7c4b116b1ba13ebf6c95526c96aeb10d81529d6  docs/benchmarks/moe-v2/unified-cache-gate/lru-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M-prompt.txt
+b5f616d8660c94bedc323b85e61aee6ea2c8a1362975c2155928c5b8dc366eec  docs/benchmarks/moe-v2/unified-cache-gate/lru-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M-tokens.bin
+7f75092834aa8240dc1789016ca0dc574a957490bd32a958df3a459b09e382fa  docs/benchmarks/moe-v2/unified-cache-gate/lru-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.bin
+bb7cb2bdcfcc56b3b14ef31703e29527494dc4d5837af5ebe739665c312d180b  docs/benchmarks/moe-v2/unified-cache-gate/lru-golden/llamacpp-Qwen3.6-35B-A3B-UD-Q4_K_M.txt

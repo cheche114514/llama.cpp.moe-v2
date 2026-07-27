@@ -1,0 +1,58 @@
+model: Qwen3.6-35B-A3B-UD-Q4_K_M
+predictor: lru       cache: 6998 MiB GPU slots   backing: HostRamStore
+n_prompt: 1024  n_gen: 256  repeats: 1
+
+ubatch: requested=512 effective=512  slots=48/256 per bank, banks=2  mode=streaming-waves
+
+phase     tokens   total_ms   per_token_ms   tok/s
+prefill     1024    12174.2         11.89       84
+decode       256     8338.5         32.57       31
+
+cache hit rate (prefill): 14.0%
+cache hit rate (decode): 73.2%
+SSD bytes read (decode): 0.00 GB  (HostRamStore demand path; initial store population excluded)
+TTFT: 12195.0 ms
+TTFT first measured: 12174.1 ms  (n=1; after 64 history requests per run)
+TTFT subsequent: 12195.7 ms  (n=31)
+TPOT: 32.50 ms
+total: 20512.7 ms
+
+I/O breakdown (prefill, mean per token):
+  router_event_wait     4.38 ms
+  staging_wait          2.08 ms
+  demand_stall          2.08 ms
+  H2D bytes            0.022 GiB/token
+  mapping H2D          0.000 GiB/token
+
+Profiler breakdown (prefill, mean per token):
+  predictor_observe     0.00 ms (LRU)
+  predictor_score       0.00 ms (LRU)
+  router_boundaries     0.08 /token
+  expert_waves          0.34 /token
+  required_experts      14.59 /token
+  cache_hits            2.04 /token
+  cache_misses          12.55 /token
+
+I/O breakdown (decode, mean per token):
+  router_event_wait     5.94 ms
+  staging_wait          0.81 ms
+  demand_stall          0.81 ms
+  H2D bytes            0.153 GiB/token
+  mapping H2D          0.000 GiB/token
+
+Profiler breakdown (decode, mean per token):
+  predictor_observe     0.00 ms (LRU)
+  predictor_score       0.00 ms (LRU)
+  router_boundaries     40.00 /token
+  expert_waves          40.00 /token
+  required_experts      320.00 /token
+  cache_hits            234.23 /token
+  cache_misses          85.77 /token
+
+Wall/profile reconciliation: unavailable (v2 runtime reports event waits, not full GPU compute wall)
+VRAM peak: 9.69 GB / 44.99 GB  (10 GiB gate: PASS)
+DRAM peak (process): 39.23 GB
+demand experts: prefill=478066 decode=2621440 total=3099506
+demand H2D: prefill=731.52 GiB decode=1251.29 GiB
+router boundaries: prefill=2560 decode=327680
+output token SHA-256: fe5029faf88be1bb44925506c0debea32c83d6e7bf32ace0b9e6c3af1ab0897b

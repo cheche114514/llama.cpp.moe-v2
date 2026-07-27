@@ -1,0 +1,2 @@
+e44ea848a60a85cb1312216868901e661cbb0db995636f4cf000f87e74a3b92a  docs/benchmarks/moe-v2/unified-cache-gate/eamc-only-logits.bin
+e44ea848a60a85cb1312216868901e661cbb0db995636f4cf000f87e74a3b92a  docs/benchmarks/moe-v2/unified-cache-gate/eamc-prefetch-logits.bin

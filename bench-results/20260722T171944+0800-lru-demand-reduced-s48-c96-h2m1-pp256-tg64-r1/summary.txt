@@ -1,0 +1,18 @@
+model: Qwen3.6-35B-A3B-UD-Q4_K_M
+mode: lru-demand
+requests: 16 history + 8 measured, 1 run, 8 balanced categories
+shape: pp256 + tg64, context=512, n_batch=512, n_ubatch=256, decode_batch=1
+cache: 48 slots/Prefill wave, 96 shared slots/layer, 2 transfer pipelines
+peak process VRAM: 9622 MiB (10 GiB gate: PASS)
+
+phase     tokens   total_ms   per_token_ms   tok/s
+prefill     2048    23609.6          11.53     86.7
+decode       512    16766.4          32.75     30.5
+
+cache hit rate (prefill): 28.7%
+cache hit rate (decode): 80.5%
+TTFT: mean=2958.57 ms p50=2990.61 ms p95=3148.92 ms
+TPOT: mean=32.67 ms p50=26.19 ms p95=84.66 ms
+demand H2D: prefill=68.94 GiB decode=56.78 GiB
+
+output token SHA-256: aee58a6369fd4fc3be5283172b2d8bddb1b861a1a23e7102355843fa96c76448

@@ -1,0 +1,66 @@
+model: Qwen3.6-35B-A3B-UD-Q4_K_M
+predictor: eamc+prefetch cache: 6998 MiB GPU expert slots (HostRamStore backing)
+CUDA allocation mode: umem (managed memory; migration/oversubscription is included in timings)
+requests: 64 history + 32 measured, 1 run, 8 balanced categories
+n_prompt: 1024  n_gen: 256  repeats: 1
+context: 2048  n_batch: 2048  decode_batch: 1  sampler: greedy/temp=0/seed=42
+
+ubatch: requested=1024 effective=1024  slots=48/256 per Prefill wave, shared_cache=96/layer, transfer_pipelines=2  mode=streaming-waves
+
+phase     tokens   total_ms   per_token_ms   tok/s
+prefill     1024    21002.9          20.51     48.8
+decode       256    22370.9          87.39     11.4
+
+cache hit rate (prefill): 26.9%
+cache hit rate (decode): 89.4%
+SSD bytes read: 0.00 GiB  (HostRamStore path; store construction excluded)
+TTFT: mean=21080.29 ms p50=21067.51 ms p95=21515.61 ms
+TTFT first measured: 21202.67 ms (after 64 history requests)
+TTFT subsequent measured mean: 21076.34 ms (n=31)
+TPOT: mean=87.11 ms p50=80.17 ms p95=123.30 ms
+total per measured request: 43373.81 ms
+
+I/O breakdown (prefill, mean per token):
+  router_event_wait     6.46 ms
+  staging_wait          9.41 ms
+  demand_stall          9.41 ms
+  demand H2D           0.010 GiB/token
+  mapping H2D          0.000 GiB/token
+
+Profiler breakdown (prefill, mean per token):
+  EAMC telemetry/prediction disabled by design
+  router_boundaries     0.04 /token
+  expert_waves          0.19 /token
+  required_experts      8.04 /token
+  cache_hits            2.16 /token
+  cache_misses          5.88 /token
+
+I/O breakdown (decode, mean per token):
+  router_event_wait     5.78 ms
+  staging_wait          0.30 ms
+  demand_stall          0.30 ms
+  demand H2D           0.060 GiB/token
+  mapping H2D          0.000 GiB/token
+
+Profiler breakdown (decode, mean per token):
+  router_boundaries    40.00 /token
+  expert_waves         40.00 /token
+  required_experts    320.00 /token
+  cache_hits          286.22 /token
+  cache_misses         33.78 /token
+
+measured decode EAMC:
+  observations=327680 queries=327680 appends=32 replacements=32
+  victim selections=276695 tasks=9830400 submitted=9361 hits=864
+  predictive H2D=16.668 GiB useful=1.536 GiB wasted=15.132 GiB
+  predictor precision=28.67% recall=28.67%
+  materialized useful ratio=9.22% submitted-hit ratio=9.23%
+  canceled=65642 late=61547 queue_peak=32 in_flight_peak=1
+
+Wall/profile reconciliation: GPU compute wall is not separately instrumented; event waits are reported above
+VRAM global: initial=0.08 GiB peak=10.65 GiB min_free=33.75 GiB / total=44.99 GiB (exceeds 10 GiB target; informational)
+VRAM process-reported: 0.36 GiB (known to undercount cudaMallocManaged residency)
+expert slots: 6998 MiB; DRAM peak (process): 39.25 GiB
+demand H2D: prefill=342.51 GiB decode=492.37 GiB
+failures: capacity=0 stale=0 transfer=0 compute=0
+output token SHA-256: 4b56ddddfb802bac23293cee130ed148bb41df93ce5a1d9ff9efe6adadeefc12

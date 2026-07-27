@@ -57,13 +57,18 @@ bool decode_request(
 } // namespace
 
 int main(int argc, char ** argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: %s MODEL STORE MODE OUTPUT\n", argv[0]);
+    if (argc != 5 && argc != 6) {
+        std::fprintf(stderr, "usage: %s MODEL STORE MODE OUTPUT [SLOTS_PER_PREFILL_WAVE]\n", argv[0]);
         return 2;
     }
     const bool prefetch = std::string(argv[3]) == "prefetch";
     if (!prefetch && std::string(argv[3]) != "eamc-only") {
         std::fprintf(stderr, "MODE must be eamc-only or prefetch\n");
+        return 2;
+    }
+    const uint32_t slots = argc == 6 ? (uint32_t) std::stoul(argv[5]) : 48;
+    if (slots < 8 || slots > 128) {
+        std::fprintf(stderr, "SLOTS_PER_PREFILL_WAVE must be in [8, 128]\n");
         return 2;
     }
 
@@ -74,7 +79,7 @@ int main(int argc, char ** argv) {
     model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
     model_params.main_gpu = 0;
     model_params.moe_demand_slots_path = argv[2];
-    model_params.moe_slots_per_layer = 48;
+    model_params.moe_slots_per_layer = slots;
     model_params.moe_eamc_eviction = true;
     model_params.moe_eamc_prefetch = prefetch;
     model_params.moe_eamc_capacity = 8;

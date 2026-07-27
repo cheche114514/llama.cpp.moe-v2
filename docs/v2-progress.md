@@ -989,3 +989,191 @@ require all of these prefill counters to remain zero:
 - EAMC prefetch tasks
 - EAMC corpus appends
 - synchronous EAMC sidecar writes
+
+## Post-Phase 9 formal s32 evaluation
+
+Status: IN PROGRESS.
+
+This evaluation does not change the Phase 9 runtime policy. It adds a
+reproducible, configurable, same-process request harness for the bounded-memory
+comparison requested by the user:
+
+- Model: `Qwen3.6-35B-A3B-UD-Q4_K_M`.
+- Modes: LRU-demand, decode EAMC-only, and decode EAMC+prefetch.
+- Capacity: 32 expert slots per layer per bank, with a 10 GiB process peak
+  gate and a 9 GiB preferred stability ceiling.
+- Corpus: eight semantic categories, twelve requests per category. The first
+  eight requests per category form a 64-request history stage; the remaining
+  four form a 32-request measured stage.
+- Each request presents exactly 1024 model input tokens and performs 256
+  batch-1 decode steps. Context is 2048, `n_batch=2048`, and
+  `n_ubatch=512`; slot pressure must not alter the requested micro-batch.
+- Greedy sampling is deterministic and records seed 42. Each mode runs three
+  independent repetitions, recreating model, context, LRU state, and EAMC
+  corpus for every repetition.
+- Prefill remains outside EAMC in both enabled modes. The same prompt stream,
+  order, and output-length contract is used in all three modes.
+- Result directories use their actual `Asia/Shanghai` start time with an
+  explicit `+0800` offset and are written only below `bench-results/`.
+
+No performance result is recorded as complete until the configurable runner,
+corpus validation, output parity, per-process VRAM sampling, raw checksums, and
+three per-mode `summary.txt` files have passed.
+
+## Post-Phase 9 formal s48 LRU evaluation
+
+Status: COMPLETE FOR ONE REPETITION at the user's explicit stop point.
+
+The original command requested three independent repetitions. After `run-1`
+completed all 96 requests, the user asked to stop without starting `run-2`.
+The result is therefore a valid single-run measurement with 64 history and 32
+measured requests, not a three-run variance result.
+
+- Beijing start time: `2026-07-22 11:04:55 +0800`.
+- Configuration: LRU demand, 48 slots per layer per bank, two banks,
+  `pp1024`, `tg256`, `n_ctx=2048`, `n_batch=2048`, `n_ubatch=512`, greedy,
+  seed 42, and batch-1 decode.
+- Expert GPU slots consume 6998.41 MiB. Peak target-process VRAM is 9920 MiB,
+  so the 10 GiB gate passes with 320 MiB remaining.
+- The formal runner filters raw-API DEBUG messages. `run-1/stderr.log` contains
+  285 lines instead of the previous million-line CUDA graph reuse stream.
+- Request-scoped runtime deltas separate prefill and decode cache accounting.
+  All 96 request rows conserve `required = hits + misses`; aggregate runtime
+  conservation passes with zero capacity, stale-ticket, transfer, or compute
+  failures and zero early EOG requests.
+- Measured prefill is 84.113 tok/s, 11.889 ms/token, with a 14.0% cache hit
+  rate. Mean TTFT is 12195.0 ms.
+- Measured decode is 30.701 tok/s, 32.572 ms/token wall time, and 32.505 ms
+  mean TPOT with a 73.2% cache hit rate.
+- Prefill/decode demand H2D is 731.52/1251.29 GiB across the 32 measured
+  requests. Host DRAM remains the demand backing store; no inference-time SSD
+  demand path is enabled.
+- Process DRAM high-water is 39.23 GiB, including the mapped model and
+  HostRamStore. This is reported separately from the 9.69 GiB GPU peak.
+
+The v1-style human summary, structured JSON, per-request rows, commands,
+source and data hashes, GPU samples, and full logs are in
+`bench-results/20260722T110455+0800-lru-vram10g-s48-ec6998m-pp1024-tg256-r1/`.
+Because both the slot count and DEBUG logging behavior differ from the earlier
+s32 run, this single run does not isolate the speedup attributable to slots
+alone. A matched no-DEBUG s32 repetition is required for that attribution.
+
+## Post-Phase 9 unified per-layer cache optimization
+
+Status: COMPLETE.
+
+The formal s48 result exposed an avoidable decode-capacity loss. Each layer
+allocates 96 physical expert slots, but the runtime currently divides them
+into two independent 48-slot LRUs. A one-wave batch-1 decode always selects
+bank zero and therefore uses only half of the allocated expert VRAM.
+
+This optimization retains the existing allocation and Prefill wave size but
+changes the cache ownership model:
+
+- Each layer has one shared LRU over all 96 physical slots. The physical IDs
+  published to graph page tables and packed routes are global IDs in `0..95`.
+- `s48` remains the maximum active-expert count in one Prefill wave. Active
+  experts above 48 still use exact router grouping and multiple waves.
+- The two banks remain transfer-staging and event pipelines only. They no
+  longer define disjoint cache address spaces.
+- A wave's cache references remain live until its compute-done event has been
+  inserted as a dependency on the transfer stream. Only then may a later
+  transfer evict and overwrite those slots.
+- Pending references are retired through the pipeline ticket's recorded layer,
+  bank, wave, and generation. They are never released through the layer that
+  happens to be preparing next.
+- A one-wave decode retires both prior Prefill pipelines before planning, so
+  all unreferenced slots in the shared cache can participate in decode LRU.
+- Prefetch admission uses the same shared cache and cannot select a slot held
+  by either compute pipeline.
+- No extra GPU tensor is allocated. HostRamStore remains the backing store;
+  there is no SSD demand path, generic eval callback, device-wide synchronize,
+  or micro-batch reduction.
+
+The implementation gate requires unit coverage for global physical IDs,
+cross-half cache hits, simultaneous wave references, pipeline generation and
+abort faults, and active experts above one wave. It also requires a CUDA build,
+the relevant CTest regression and sanitizers, target-model token/logit parity,
+offload-disabled regression, and an s48 LRU rerun under the same 10 GiB process
+VRAM constraint. Performance claims will be recorded only from that rerun.
+
+### Implementation and gate result
+
+The runtime now owns one shared LRU per layer with 96 entries for `s48` and
+keeps two banks only as transfer/event pipelines. `prepare()` retires a reused
+pipeline by enqueueing its compute-done wait on the transfer backend, then
+releases the pending ticket through the pipeline ticket's recorded layer. A
+one-wave decode retires both prior pipelines before planning. Transfer failure
+uses an abort ticket to invalidate pending loads without discarding valid hit
+references. Page tables, packed routes, and H2D uploads all use global physical
+IDs; no additional GPU buffer is allocated.
+
+Evidence collected after the implementation:
+
+- Fresh CUDA target build completed. Seven MoE CTest cases passed; the
+  ASan/UBSan demand, EAMC, scheduler, and static-slot group passed 4/4.
+- Target Qwen3.6 golden ran with `n_ubatch=512`, reached three Prefill waves,
+  and reported zero capacity, stale-ticket, transfer-failure, or compute-abort
+  counters. Patched-off top-1 matched and logit error stayed below the existing
+  `0.5/0.1/0.12` thresholds.
+- A real Decode smoke generated all 16 requested tokens. Its shared-cache
+  runtime reported 640 one-wave Decode boundaries and metric conservation
+  PASS.
+- The formal s48 LRU run used the existing 96-request corpus, 64 history and
+  32 measured requests, one repetition, and the requested 1024/256 token,
+  2048/2048/512, greedy seed-42 configuration. The run directory is
+  `bench-results/20260722T124549+0800-lru-demand-shared-cache-s48-c96-ec6998m-pp1024-tg256-r1/`.
+- Measured Prefill is 88.963 tok/s and Decode is 50.113 tok/s with mean TPOT
+  19.885 ms. Decode cache hit rate is 87.8%, misses are 319,688 experts, and
+  Decode H2D is 569.06 GiB. The pre-optimization s48 two-LRU baseline was
+  30.701 tok/s, 73.2% hit rate, 702,646 misses, and 1251.29 GiB Decode H2D.
+- Relative to that baseline, Decode throughput improves 63.23%, TPOT falls
+  38.82%, misses fall 54.50%, and H2D falls 54.52%. Prefill improves 5.77%.
+  Peak target-process VRAM remains exactly 9920 MiB and the output-token
+  SHA-256 is exactly `fe5029faf88be1bb44925506c0debea32c83d6e7bf32ace0b9e6c3af1ab0897b`.
+- EAMC-only and EAMC+prefetch s48 target runs retain byte-identical logits and
+  complete two request-level EAM appends with prefill isolation. A shared s8
+  pressure run produced 19,200 future tasks, 148 real speculative H2D
+  submissions/completions, 60 useful hits, and zero transfer or stale-ticket
+  failures. Its useful/wasted bytes are recorded in the gate artifact.
+
+Commands, raw logs, per-request rows, GPU samples, hashes, golden outputs,
+numeric comparisons, and the forbidden-path audit are in
+`docs/benchmarks/moe-v2/unified-cache-gate/`. This correction does not start
+Phase 10: SSD remains an optional later cold tier and HostRamStore is still the
+only inference backing store.
+
+## Post-optimization reduced three-mode evaluation
+
+Status: COMPLETE for one reduced repetition per mode.
+
+The user requested a shorter rerun of LRU-demand, EAMC-only, and
+EAMC+prefetch. The balanced workload selects two history requests and one
+measured request from each of the eight existing semantic categories. Each
+mode therefore runs 16 history plus eight measured requests, `pp256`, `tg64`,
+`n_ctx=512`, `n_batch=512`, `n_ubatch=256`, batch-1 Decode, greedy sampling,
+seed 42, `s48`, and the 96-slot shared per-layer cache. The original 96-request
+corpus file is unchanged.
+
+- LRU-demand: 86.744 Prefill tok/s, 30.537 Decode tok/s, 32.673 ms mean
+  TPOT, 80.531% Decode hit rate, and 56.781 GiB measured Decode demand H2D.
+- EAMC-only: 87.326 Prefill tok/s, 19.709 Decode tok/s, 50.763 ms mean
+  TPOT, 82.888% Decode hit rate, and 49.909 GiB Decode demand H2D.
+- EAMC+prefetch: 65.774 Prefill tok/s, 9.532 Decode tok/s, 104.743 ms mean
+  TPOT, 83.212% Decode hit rate, and 48.964 GiB Decode demand H2D.
+- Measured EAMC+prefetch created 614,400 future-layer tasks, submitted and
+  completed 1,606 transfers, and obtained 246 hits. Predictive H2D was
+  2.860 GiB: 0.438 GiB useful and 2.422 GiB wasted.
+- All three modes have the exact same output-token SHA-256. All peak at
+  9622 MiB target-process VRAM and pass demand conservation with zero capacity,
+  stale-ticket, transfer, or compute-abort failures. EAMC appends and Prefill
+  isolation pass.
+
+On this short workload, the additional EAMC scoring cost is larger than the
+H2D savings, and EAMC+prefetch's 15.32% transfer precision adds substantial
+wasted traffic. LRU is the fastest tested mode. Because each mode ran once and
+the Prefill sample contains only eight measured requests, this is directional
+evidence rather than a promotion result. The combined summary is in
+`bench-results/20260722T171944+0800-three-mode-reduced-s48-c96-h2m1-pp256-tg64-r1/`;
+the three mode directories retain raw request rows, GPU samples, hashes, and
+their individual summaries.

@@ -1,0 +1,4 @@
+5b92f2968790d74c3e4be4f1f3ea1b06bb8553696d3847ea1a404a2a7aeec6b6  bench-results/20260722T182354+0800-lru-demand-umem-s48-c96-ecap64-k4-pl4-pq64-h8m4-pp1024-tg256-ctx2048-b2048-ub1024-r1/run-1/result.json
+c7c03ef0081a7a43adeb2548c8ae885ccbeff6eabc7a0f4396b3410d710eab73  bench-results/20260722T182354+0800-lru-demand-umem-s48-c96-ecap64-k4-pl4-pq64-h8m4-pp1024-tg256-ctx2048-b2048-ub1024-r1/run-1/result.json.requests.jsonl
+892ceaeaa8baf0a0be6cbed73e255aa980332a732084a40c1943372924815b6e  bench-results/20260722T182354+0800-lru-demand-umem-s48-c96-ecap64-k4-pl4-pq64-h8m4-pp1024-tg256-ctx2048-b2048-ub1024-r1/run-1/gpu-process.csv
+6e76c8d136416e250e64423873ddc2c37f1a526d9e482e01a5755f6736ab1cda  bench-results/20260722T182354+0800-lru-demand-umem-s48-c96-ecap64-k4-pl4-pq64-h8m4-pp1024-tg256-ctx2048-b2048-ub1024-r1/run-1/gpu-global.csv

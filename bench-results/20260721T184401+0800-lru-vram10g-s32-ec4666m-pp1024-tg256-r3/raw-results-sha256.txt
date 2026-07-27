@@ -1,0 +1,9 @@
+3f3cef95bec75f097bbdc25851981075fa83540213f64a6123d96a3ad02d678a  bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3/run-1/result.json
+98cc58144ac6c4cd67950b35beef77ec26d921f24b1c69b849711e3a4c405e95  bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3/run-2/result.json
+aeeaf0275deeb90371972969c603bd4fd382a5a9abc484874c562d5025cbdc9b  bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3/run-3/result.json
+67b4445356f99d8a79b5543086e31ecf3c4c3f0f640d2fd1f9f9db873b9e85e9  bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3/run-1/result.json.requests.jsonl
+dcea2a1620cce5d74eafed693d81bcdebd5b7a79fb236d7e9a59ddd05a21252b  bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3/run-2/result.json.requests.jsonl
+06df40d9ddf61abefe1c88ab736dd049e738e63d202ae3408eedc29157057dc0  bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3/run-3/result.json.requests.jsonl
+78c746303e3189fb72ffe28e60b73a953705956b3d576a2f0a50b2693eb5e83a  bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3/run-1/gpu-process.csv
+744ac09b428bbcf042b2e1220a783fc80f5683a13aa2761efa389e92cc451fca  bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3/run-2/gpu-process.csv
+6874d74788f7ecd01c279cd00b9a32203c278a9d927df0bfd5891b5bb88783bb  bench-results/20260721T184401+0800-lru-vram10g-s32-ec4666m-pp1024-tg256-r3/run-3/gpu-process.csv

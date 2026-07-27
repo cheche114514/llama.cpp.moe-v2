@@ -191,7 +191,7 @@ Phase 4 replaces the immutable all-expert allocation with a configured number
 of complete expert-group slots per layer. Each model-owned layer state contains
 a deterministic LRU cache, logical-to-physical page table, monotonically
 increasing cache version, per-slot generation/refcount/state, and at most one
-pending compute ticket. Planning is transactional: allocation and eviction are
+pending compute ticket per transfer pipeline. Planning is transactional: allocation and eviction are
 computed on copies, H2D is enqueued, the page table is enqueued after the
 payload, and only then is the new state committed.
 
@@ -205,12 +205,12 @@ router IDs ready
   -> execute page-table GET_ROWS and expert segment
 ```
 
-The router event for the next use of a layer proves that its earlier expert
-segment has completed before the earlier ticket is completed and released.
-Only a matching `(slot, generation)` reference can be completed or released;
-referenced and H2D-pending slots are not eviction candidates. Uploads and the
-page-table update share the concrete compute backend stream, so publication is
-ordered after every required payload without a backend/device-wide barrier.
+The compute-done event for a transfer pipeline is inserted as a dependency on
+the transfer stream before that pipeline's cache ticket is released. Only a
+matching `(slot, generation)` reference can be completed or released;
+referenced and H2D-pending slots are not eviction candidates. Required payload
+and page-table uploads share the transfer stream, so publication remains
+ordered without a backend/device-wide barrier.
 
 Phase 4 intentionally fails when one router boundary has more unique active
 experts than configured slots. It does not split the micro-batch or reduce
@@ -314,10 +314,12 @@ safe slot but are multiplied by exact zero before scatter. Empty graph waves
 use the same safe-ID rule and contribute zero. A single-wave graph bypasses
 packing and uses the Phase 4 page-table path.
 
-The two slot banks are model/device scoped. Expert storage uses global physical
-IDs across the two banks, while each bank has independent cache generations,
-refcounts, LRU state, and page table. Phase 6 moves expert and route-control
-H2D to a second backend instance for the same device. Graph-local route control
+The two transfer pipelines are model/device scoped. Expert storage uses one
+shared per-layer LRU and one global physical-ID page table spanning the whole
+GPU allocation. The pipeline bank selects only staging buffers, route-control
+buffers, and event tickets; it does not select a cache address space. Phase 6
+moves expert and route-control H2D to a second backend instance for the same
+device. Graph-local route control
 tensors remain output-retained leaves; marking them as application inputs
 creates scheduler copies and can publish the mask to a tensor the expert split
 does not read.
@@ -334,23 +336,37 @@ Stale speculative tasks can be canceled before starting or deprioritized after
 new router evidence. Demand waits only for its required tickets. A layer never
 uses a full backend or device synchronization as its dependency mechanism.
 
-Phase 6 uses two event directions per physical bank. `transfer-ready` is
+Phase 6 uses two event directions per transfer pipeline. `transfer-ready` is
 recorded after expert, page-table, presence, and route-control H2D on the
 transfer stream; the compute stream waits on only that bank event. After the
 expert split is submitted, `compute-done` is recorded on the compute stream;
-the transfer stream waits on it before reusing the bank. A generation ticket
-requires `transfer-pending -> transfer-ready -> compute-queued`; stale,
-duplicated, missing, or canceled transitions cannot publish a reusable bank.
+the transfer stream waits on it before reusing the pipeline. The associated
+cache ticket is released only after that wait is enqueued, so a shared-cache
+slot cannot be overwritten while either pipeline still reads it. A generation
+ticket requires `transfer-pending -> transfer-ready -> compute-queued -> idle`;
+stale, duplicated, missing, or canceled transitions cannot publish a reusable
+pipeline.
 
 HostRamStore stays ordinary DRAM. Expert payloads are copied into dynamically
-sized but slot-capacity-bounded pinned staging for the selected bank. The host
-waits only for that bank's old transfer-ready event before overwriting its
+sized but wave-capacity-bounded pinned staging for the selected pipeline. The
+host waits only for that pipeline's old transfer-ready event before overwriting its
 staging source. This wait does not wait for expert compute: the transfer stream
 separately carries the compute-done dependency. Once the current layer's exact
 router result is known, submitting one wave may enqueue the exact next wave's
 expert H2D into the other bank. This deterministic intra-layer lookahead is
 part of the wave pipeline; it does not predict experts and is not EAMC or the
 future multi-layer prefetch queue introduced only in Phase 9.
+
+### Unified per-layer cache correction
+
+The GPU allocation remains `2 * slots_per_prefill_wave` physical expert slots
+per layer, but the cache directory spans that entire allocation. A wave still
+uses at most `slots_per_prefill_wave` distinct experts, while decode batch 1
+can use every physical ID in the shared cache. Two wave tickets may reference
+different halves simultaneously. Before any transfer pipeline is reused, its
+compute-done event is inserted on the transfer stream and its ticket is retired
+through the recorded owning layer. This makes shared-slot eviction safe without
+a backend-wide synchronization.
 
 ### Metrics
 

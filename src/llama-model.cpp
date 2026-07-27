@@ -1883,9 +1883,10 @@ void llama_model_base::init_moe_slots(llama_model_loader & ml) {
             pimpl->moe_static->host_bytes() / 1024.0 / 1024.0,
             pimpl->moe_static->gpu_bytes() / 1024.0 / 1024.0);
     } else {
-        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_bank=%u banks=2 host=%.2f MiB gpu=%.2f MiB policy=lru-waves-async\n",
+        LLAMA_LOG_INFO("%s: demand MoE slots loaded: layers=%u experts=%u slots_per_wave=%u shared_cache_slots=%u transfer_pipelines=2 host=%.2f MiB gpu=%.2f MiB policy=shared-lru-waves-async\n",
             __func__, pimpl->moe_demand->n_layer(), pimpl->moe_demand->n_expert(),
             pimpl->moe_demand->n_slots(),
+            pimpl->moe_demand->n_cache_slots(),
             pimpl->moe_demand->host_bytes() / 1024.0 / 1024.0,
             pimpl->moe_demand->gpu_bytes() / 1024.0 / 1024.0);
     }
@@ -2257,6 +2258,10 @@ bool llama_model::moe_static_slots_enabled() const {
 
 bool llama_model::moe_demand_slots_enabled() const {
     return pimpl->moe_demand != nullptr;
+}
+
+llama_moe_demand_metrics llama_model::moe_demand_metrics() const {
+    return pimpl->moe_demand ? pimpl->moe_demand->metrics() : llama_moe_demand_metrics{};
 }
 
 llama_moe_eamc_corpus * llama_model::moe_eamc_corpus() const {
